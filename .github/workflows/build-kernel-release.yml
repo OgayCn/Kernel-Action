@@ -225,33 +225,29 @@ jobs:
           echo "========================================"
 
       - name: 编译内核
-        uses: nick-fields/retry@v4
-        with:
-          timeout_minutes: 60
-          max_attempts: 3
-          retry_on: timeout
-          command: |
-            set -e
-            cd "$CONFIG"
-            sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/' common/build.config.gki.aarch64
-            sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' common/build.config.gki.aarch64
-            sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' common/build.config.gki.aarch64
-            sed -i 's/-dirty//' common/scripts/setlocalversion
+        timeout-minutes: 240
+        run: |
+          set -e
+          cd "$CONFIG"
+          sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/' common/build.config.gki.aarch64
+          sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' common/build.config.gki.aarch64
+          sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' common/build.config.gki.aarch64
+          sed -i 's/-dirty//' common/scripts/setlocalversion
 
-            # AOSP 固定 Clang 不认识较新 Clang 的警告名时仅忽略该诊断，不放松其他警告
-            grep -qF -- '-Wno-unknown-warning-option' common/build.config.gki.aarch64 || \
-              echo 'KCFLAGS="${KCFLAGS} -Wno-unknown-warning-option"' >> common/build.config.gki.aarch64
+          # AOSP 固定 Clang 不认识较新 Clang 的警告名时仅忽略该诊断，不放松其他警告
+          grep -qF -- '-Wno-unknown-warning-option' common/build.config.gki.aarch64 || \
+            echo 'KCFLAGS="${KCFLAGS} -Wno-unknown-warning-option"' >> common/build.config.gki.aarch64
 
-            # fragment 在上一步只生成一次，重试时不会丢失项目配置
-            # Bazel 使用 repo sync 下来的 AOSP 固定工具链
-            tools/bazel build \
-              --disk_cache="$HOME/.cache/bazel" \
-              --config=fast \
-              --lto=thin \
-              --defconfig_fragment=//common:arch/arm64/configs/ksu.fragment \
-              //common:kernel_aarch64_dist
+          # fragment 在上一步已经生成并校验
+          # Bazel 使用 repo sync 下来的 AOSP 固定工具链
+          tools/bazel build \
+            --disk_cache="$HOME/.cache/bazel" \
+            --config=fast \
+            --lto=thin \
+            --defconfig_fragment=//common:arch/arm64/configs/ksu.fragment \
+            //common:kernel_aarch64_dist
 
-            strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
+          strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
 
       - name: 打包编译产物
         run: |
