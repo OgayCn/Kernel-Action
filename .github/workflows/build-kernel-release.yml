@@ -20,15 +20,20 @@ jobs:
       KBUILD_BUILD_HOST: "Github"
       CONFIG: "android14-6.1-LTS"
       GOOGLE_SOURCE_URL: "https://android.googlesource.com"
+      BAZEL_CACHE_DIR: ${{ github.workspace }}/.cache/bazel
+      BAZEL_TMP_DIR: ${{ github.workspace }}/.cache/tmp
+      BAZEL_CACHE_KEY: bazel-Linux-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
       - name: 初始化构建空间
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 8192
+          # Bazel 磁盘缓存也必须放在工作区所在的大容量卷，根分区需留出足够余量给 runner 日志
+          root-reserve-mb: 16384
           temp-reserve-mb: 2048
           swap-size-mb: 8192
           remove-dotnet: "true"
+          remove-android: "true"
           remove-haskell: "true"
           remove-codeql: "true"
 
@@ -53,13 +58,19 @@ jobs:
           sudo apt-get install -y ccache python3 git curl build-essential libssl-dev bison flex libelf-dev dwarves
 
       - name: 准备 Bazel 磁盘缓存
-        run: mkdir -p "$HOME/.cache/bazel"
+        run: |
+          mkdir -p "$BAZEL_CACHE_DIR" "$BAZEL_TMP_DIR"
+          df -h "$BAZEL_CACHE_DIR" "$HOME"
 
       - name: 恢复 Bazel 磁盘缓存
-        uses: actions/cache@v5
+        id: bazel-cache
+        uses: actions/cache/restore@v5
+        env:
+          TMPDIR: ${{ env.BAZEL_TMP_DIR }}
+          RUNNER_TEMP: ${{ env.BAZEL_TMP_DIR }}
         with:
-          path: ~/.cache/bazel
-          key: bazel-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          path: ${{ env.BAZEL_CACHE_DIR }}
+          key: ${{ env.BAZEL_CACHE_KEY }}
           restore-keys: |
             bazel-${{ runner.os }}-${{ github.ref_name }}-
 
@@ -226,6 +237,8 @@ jobs:
 
       - name: 编译内核
         timeout-minutes: 240
+        env:
+          TMPDIR: ${{ env.BAZEL_TMP_DIR }}
         run: |
           set -e
           cd "$CONFIG"
@@ -241,13 +254,25 @@ jobs:
           # fragment 在上一步已经生成并校验
           # Bazel 使用 repo sync 下来的 AOSP 固定工具链
           tools/bazel build \
-            --disk_cache="$HOME/.cache/bazel" \
+            --disk_cache="$BAZEL_CACHE_DIR" \
             --config=fast \
             --lto=thin \
             --defconfig_fragment=//common:arch/arm64/configs/ksu.fragment \
             //common:kernel_aarch64_dist
 
           strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
+
+      # actions/cache 默认只在任务成功时保存；构建失败或超时也保留已完成的 Bazel 产物，缩短下次冷编译
+      - name: 保存 Bazel 磁盘缓存
+        if: ${{ always() && steps.bazel-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        env:
+          TMPDIR: ${{ env.BAZEL_TMP_DIR }}
+          RUNNER_TEMP: ${{ env.BAZEL_TMP_DIR }}
+        with:
+          path: ${{ env.BAZEL_CACHE_DIR }}
+          key: ${{ env.BAZEL_CACHE_KEY }}
 
       - name: 打包编译产物
         run: |
