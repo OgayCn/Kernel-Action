@@ -226,6 +226,25 @@ jobs:
           sed -i "/stable_scmversion_cmd/s/-maybe-dirty//g" ./build/kernel/kleaf/impl/stamp.bzl
           sed -E -i '/^CONFIG_LOCALVERSION=/ s/(.*)"$/\1"/' ./common/arch/arm64/configs/gki_defconfig
 
+      - name: 准备 Bazel defconfig fragment
+        run: |
+          cd "$CONFIG"
+
+          # 将写入 gki_defconfig 的改动转为 Bazel fragment，避免触发 trim 检查
+          DEFCONFIG="common/arch/arm64/configs/gki_defconfig"
+          FRAG="common/arch/arm64/configs/ksu.fragment"
+          diff "$DEFCONFIG.orig" "$DEFCONFIG" | grep '^>' | sed 's/^> //; s/^[[:space:]]*//' > "$FRAG" || true
+          cp "$DEFCONFIG.orig" "$DEFCONFIG"
+
+          if [ ! -s "$FRAG" ]; then
+            echo "::error::defconfig fragment 为空，拒绝在缺少项目配置的情况下继续构建"
+            exit 1
+          fi
+
+          echo "=== 传给 Bazel 的 defconfig fragment ==="
+          cat "$FRAG"
+          echo "========================================"
+
       - name: 编译内核
         uses: nick-fields/retry@v4
         with:
@@ -239,27 +258,14 @@ jobs:
             sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' common/build.config.gki.aarch64
             sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' common/build.config.gki.aarch64
             sed -i 's/-dirty//' common/scripts/setlocalversion
-            # 将写入 gki_defconfig 的改动转为 Bazel fragment，避免触发 trim 检查
-            DEFCONFIG="common/arch/arm64/configs/gki_defconfig"
-            FRAG="common/arch/arm64/configs/ksu.fragment"
-            diff "$DEFCONFIG.orig" "$DEFCONFIG" | grep '^>' | sed 's/^> //; s/^[[:space:]]*//' > "$FRAG" || true
-            cp "$DEFCONFIG.orig" "$DEFCONFIG"
 
-            echo "=== 传给 Bazel 的 defconfig fragment ==="
-            cat "$FRAG"
-            echo "========================================"
-
-            FRAG_FLAG=""
-            if [ -s "$FRAG" ]; then
-              FRAG_FLAG="--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment"
-            fi
-
+            # fragment 在上一步只生成一次，重试时不会丢失项目配置
             # Bazel 使用 repo sync 下来的 AOSP 固定工具链
             tools/bazel build \
               --disk_cache="$HOME/.cache/bazel" \
               --config=fast \
               --lto=thin \
-              $FRAG_FLAG \
+              --defconfig_fragment=//common:arch/arm64/configs/ksu.fragment \
               //common:kernel_aarch64_dist
 
             strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
