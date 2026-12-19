@@ -238,6 +238,10 @@ jobs:
             sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' common/build.config.gki.aarch64
             sed -i 's/-dirty//' common/scripts/setlocalversion
 
+            # AOSP 固定 Clang 不认识较新 Clang 的警告名时仅忽略该诊断，不放松其他警告
+            grep -qF -- '-Wno-unknown-warning-option' common/build.config.gki.aarch64 || \
+              echo 'KCFLAGS="${KCFLAGS} -Wno-unknown-warning-option"' >> common/build.config.gki.aarch64
+
             # fragment 在上一步只生成一次，重试时不会丢失项目配置
             # Bazel 使用 repo sync 下来的 AOSP 固定工具链
             tools/bazel build \
