@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Run after the standard workflow has finished applying its own patches.
+set -euo pipefail
+series=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+cd -- "${1:?supply the path to the ACK common checkout}"
+
+expected=9025edaf034ac0f9dd9423455934c31b101e807a
+if [[ $(git rev-parse HEAD) != "$expected" ]]; then
+    echo "::error::EEVDF series requires android14-6.1-lts $expected" >&2
+    exit 1
+fi
+
+patches=(
+    0001-sched-android-kabi-storage.patch
+    0002-sched-fair-eevdf.patch
+    0003-sched-fair-delayed-dequeue.patch
+)
+for patch in "${patches[@]}"; do
+    echo "Checking $patch against current sources"
+    # Offset-only moves are fine; never drop context lines or create .rej.
+    git apply --verbose --check --whitespace=error-all "$series/$patch"
+    git apply --whitespace=error-all "$series/$patch"
+done
+
+grep -Fq 'ANDROID_KABI_USE(1, struct eevdf_entity *eevdf)' include/linux/sched.h
+grep -Fq 'se = pick_eevdf(cfs_rq);' kernel/sched/fair.c
+grep -Fq 'requeue_delayed_entity(se);' kernel/sched/fair.c
+grep -Fq 'block_task_eevdf(rq, prev, prev_state);' kernel/sched/core.c
+git diff --check -- include/linux/sched.h include/linux/sched/task.h kernel/fork.c kernel/sched

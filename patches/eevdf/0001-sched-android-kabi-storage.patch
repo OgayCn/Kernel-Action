@@ -1,0 +1,256 @@
+diff --git a/include/linux/sched/task.h b/include/linux/sched/task.h
+index 9b79264..8715702 100644
+--- a/include/linux/sched/task.h
++++ b/include/linux/sched/task.h
+@@ -61,6 +61,8 @@ extern int lockdep_tasklist_lock_is_held(void);
+ extern asmlinkage void schedule_tail(struct task_struct *prev);
+ extern void init_idle(struct task_struct *idle, int cpu);
+ 
++extern int sched_alloc_eevdf(struct task_struct *p, int node);
++extern void sched_free_eevdf(struct task_struct *p);
+ extern int sched_fork(unsigned long clone_flags, struct task_struct *p);
+ extern void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs);
+ extern void sched_post_fork(struct task_struct *p);
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 3bcb021..2dc5d45 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -49,6 +49,7 @@ struct bpf_local_storage;
+ struct bpf_run_ctx;
+ struct capture_control;
+ struct cfs_rq;
++struct eevdf_entity;
+ struct fs_struct;
+ struct futex_pi_state;
+ struct io_context;
+@@ -584,7 +585,7 @@ struct sched_entity {
+ 	struct sched_avg		avg;
+ #endif
+ 
+-	ANDROID_KABI_RESERVE(1);
++	ANDROID_KABI_USE(1, struct eevdf_entity *eevdf);
+ 	ANDROID_KABI_RESERVE(2);
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 77072dc..8f802fd 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -637,6 +637,7 @@ void free_task(struct task_struct *tsk)
+ 	if (tsk->flags & PF_KTHREAD)
+ 		free_kthread_struct(tsk);
+ 	bpf_task_storage_free(tsk);
++	sched_free_eevdf(tsk);
+ 	free_task_struct(tsk);
+ }
+ EXPORT_SYMBOL(free_task);
+@@ -1075,6 +1076,8 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
+ 		return NULL;
+ 
+ 	err = arch_dup_task_struct(tsk, orig);
++	/* Do not let the child borrow or free the parent's scheduler state. */
++	tsk->se.eevdf = NULL;
+ 	if (err)
+ 		goto free_tsk;
+ 
+@@ -2461,6 +2464,11 @@ static __latent_entropy struct task_struct *copy_process(
+ 	p->sequential_io_avg	= 0;
+ #endif
+ 
++	/* All policies can transition to fair. Allocate before any rq lock. */
++	retval = sched_alloc_eevdf(p, node);
++	if (retval)
++		goto bad_fork_cleanup_policy;
++
+ 	/* Perform scheduler related setup. Assign this task to a CPU. */
+ 	retval = sched_fork(clone_flags, p);
+ 	if (retval)
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 3edfdf0..4bb17eb 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -127,6 +127,9 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(sched_stat_blocked);
+ DEFINE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
+ EXPORT_SYMBOL_GPL(runqueues);
+ 
++DEFINE_PER_CPU_SHARED_ALIGNED(struct eevdf_rq, eevdf_root_rq);
++static struct eevdf_entity init_task_eevdf;
++
+ #ifdef CONFIG_SCHED_DEBUG
+ /*
+  * Debugging: various feature bits
+@@ -4546,6 +4549,18 @@ int wake_up_state(struct task_struct *p, unsigned int state)
+ }
+ EXPORT_SYMBOL(wake_up_state);
+ 
++int sched_alloc_eevdf(struct task_struct *p, int node)
++{
++	p->se.eevdf = kzalloc_node(sizeof(*p->se.eevdf), GFP_KERNEL_ACCOUNT, node);
++	return p->se.eevdf ? 0 : -ENOMEM;
++}
++
++void sched_free_eevdf(struct task_struct *p)
++{
++	if (p->se.eevdf != &init_task_eevdf)
++		kfree(p->se.eevdf);
++}
++
+ /*
+  * Perform scheduler related setup for a newly forked process p.
+  * p is forked by current.
+@@ -4562,6 +4577,7 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 	p->se.prev_sum_exec_runtime	= 0;
+ 	p->se.nr_migrations		= 0;
+ 	p->se.vruntime			= 0;
++	eevdf_reset_entity(&p->se);
+ 	INIT_LIST_HEAD(&p->se.group_node);
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+@@ -10022,6 +10038,9 @@ void __init sched_init(void)
+ 	unsigned long ptr = 0;
+ 	int i;
+ 
++	init_task.se.eevdf = &init_task_eevdf;
++	eevdf_reset_entity(&init_task.se);
++
+ 	/* Make sure the linker didn't screw up */
+ 	BUG_ON(&idle_sched_class != &fair_sched_class + 1 ||
+ 	       &fair_sched_class != &rt_sched_class + 1 ||
+@@ -10089,6 +10108,8 @@ void __init sched_init(void)
+ 		rq->nr_running = 0;
+ 		rq->calc_load_active = 0;
+ 		rq->calc_load_update = jiffies + LOAD_FREQ;
++		/* rq->cpu and rq->cfs.rq are not set up yet. */
++		per_cpu(eevdf_root_rq, i) = (struct eevdf_rq) { };
+ 		init_cfs_rq(&rq->cfs);
+ 		init_rt_rq(&rq->rt);
+ 		init_dl_rq(&rq->dl);
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 1a89448..db62b58 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -12321,6 +12321,17 @@ static void task_change_group_fair(struct task_struct *p)
+ 	attach_task_cfs_rq(p);
+ }
+ 
++/*
++ * Keep se and its statistics together. Both group allocations have their
++ * original objects at offset zero, including on the partial failure path.
++ */
++struct eevdf_group_entity {
++	struct sched_entity_stats entity;
++	struct eevdf_entity state;
++} __no_randomize_layout;
++
++static_assert(offsetof(struct eevdf_group_entity, entity.se) == 0);
++
+ void free_fair_sched_group(struct task_group *tg)
+ {
+ 	int i;
+@@ -12338,6 +12349,8 @@ void free_fair_sched_group(struct task_group *tg)
+ 
+ int alloc_fair_sched_group(struct task_group *tg, struct task_group *parent)
+ {
++	struct eevdf_group_entity *group_se;
++	struct eevdf_group_rq *group_rq;
+ 	struct sched_entity *se;
+ 	struct cfs_rq *cfs_rq;
+ 	int i;
+@@ -12354,15 +12367,17 @@ int alloc_fair_sched_group(struct task_group *tg, struct task_group *parent)
+ 	init_cfs_bandwidth(tg_cfs_bandwidth(tg));
+ 
+ 	for_each_possible_cpu(i) {
+-		cfs_rq = kzalloc_node(sizeof(struct cfs_rq),
+-				      GFP_KERNEL, cpu_to_node(i));
+-		if (!cfs_rq)
++		group_rq = kzalloc_node(sizeof(*group_rq), GFP_KERNEL, cpu_to_node(i));
++		if (!group_rq)
+ 			goto err;
++		cfs_rq = &group_rq->cfs;
+ 
+-		se = kzalloc_node(sizeof(struct sched_entity_stats),
+-				  GFP_KERNEL, cpu_to_node(i));
+-		if (!se)
++		group_se = kzalloc_node(sizeof(*group_se), GFP_KERNEL, cpu_to_node(i));
++		if (!group_se)
+ 			goto err_free_rq;
++		se = &group_se->entity.se;
++		se->eevdf = &group_se->state;
++		eevdf_reset_entity(se);
+ 
+ 		init_cfs_rq(cfs_rq);
+ 		init_tg_cfs_entry(tg, cfs_rq, se, i, parent->se[i]);
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index d545b66..2bd006f 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -767,6 +767,36 @@ struct dl_rq {
+ 	u64			bw_ratio;
+ };
+ 
++/* Keep the GKI layout of sched_entity, cfs_rq and the enclosing rq. */
++#define EEVDF_DEFAULT_SLICE_NS	700000ULL
++
++struct eevdf_entity {
++	u64 deadline;
++	u64 min_vruntime;
++	u64 min_slice;
++	u64 slice;
++	s64 vlag;
++	bool sched_delayed;
++	bool rel_deadline;
++	bool custom_slice;
++};
++
++static inline void eevdf_reset_entity(struct sched_entity *se)
++{
++	*se->eevdf = (struct eevdf_entity) {
++		.slice = EEVDF_DEFAULT_SLICE_NS,
++		.min_slice = EEVDF_DEFAULT_SLICE_NS,
++	};
++}
++
++struct eevdf_rq {
++	s64 avg_vruntime;
++	u64 avg_load;
++	unsigned int h_nr_runnable;
++};
++
++static inline struct eevdf_rq *eevdf_rq(struct cfs_rq *cfs_rq);
++
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ /* An entity is a task if it doesn't "own" a runqueue */
+ #define entity_is_task(se)	(!se->my_q)
+@@ -1214,6 +1244,32 @@ static inline int cpu_of(struct rq *rq)
+ #endif
+ }
+ 
++DECLARE_PER_CPU_SHARED_ALIGNED(struct eevdf_rq, eevdf_root_rq);
++
++#ifdef CONFIG_FAIR_GROUP_SCHED
++struct eevdf_group_rq {
++	struct cfs_rq cfs;
++	struct eevdf_rq state;
++} __no_randomize_layout;
++
++static_assert(offsetof(struct eevdf_group_rq, cfs) == 0);
++#endif
++
++/*
++ * Use only after init_tg_cfs_entry() and rq->cpu setup. A remote
++ * enqueue must look up the target CPU's root state, never this_cpu.
++ */
++static inline struct eevdf_rq *eevdf_rq(struct cfs_rq *cfs_rq)
++{
++	struct rq *rq = rq_of(cfs_rq);
++
++#ifdef CONFIG_FAIR_GROUP_SCHED
++	if (cfs_rq != &rq->cfs)
++		return &container_of(cfs_rq, struct eevdf_group_rq, cfs)->state;
++#endif
++	return per_cpu_ptr(&eevdf_root_rq, cpu_of(rq));
++}
++
+ #define MDF_PUSH	0x01
+ 
+ static inline bool is_migration_disabled(struct task_struct *p)
