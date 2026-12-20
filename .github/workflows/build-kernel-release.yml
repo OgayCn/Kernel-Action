@@ -28,13 +28,14 @@ on:
         type: boolean
         default: false
       houji_cfs:
-        description: '小米 14 CFS 对照。tmpfs 补齐配置，trace 同时记录音频探测。需 kernel_patch_only'
+        description: '小米 14 CFS 对照。tmpfs 补齐配置，trace 加音频日志，paired 再提供同次构建的 GKI 模块'
         type: choice
         default: baseline
         options:
           - baseline
           - tmpfs
           - trace
+          - paired
       version:
         description: '自定义版本号后缀/留空默认lz'
         required: false
@@ -72,7 +73,7 @@ jobs:
           [[ "$VERSION" =~ ^[A-Za-z0-9._-]{0,32}$ ]]
           case "$HOUJI_CFS" in
             baseline) ;;
-            tmpfs|trace)
+            tmpfs|trace|paired)
               if [[ "$SCHEDULER" != cfs || "$PATCH_ONLY" != true ]]; then
                 echo "::error::小米 14 音频对照只支持 scheduler=cfs 和 kernel_patch_only=true"
                 exit 1
@@ -248,7 +249,7 @@ jobs:
           src="$GITHUB_WORKSPACE/bundle/patches/houji"
           cd "$CONFIG/common"
           cp "$src/houji.fragment" arch/arm64/configs/houji.fragment
-          if [[ "$HOUJI_CFS" == trace ]]; then
+          if [[ "$HOUJI_CFS" == trace || "$HOUJI_CFS" == paired ]]; then
             patch="$src/0001-houji-audio-trace.patch"
             git apply --check --whitespace=error-all "$patch"
             git apply --whitespace=error-all "$patch"
@@ -488,6 +489,26 @@ jobs:
           cd "$dist"
           sha256sum Image vmlinux abi.stg kernel_aarch64_Module.symvers > "$GITHUB_WORKSPACE/checks/SHA256SUMS"
 
+      - name: 准备同一构建的 GKI 模块并核对受保护导出
+        if: inputs.houji_cfs == 'paired'
+        run: |
+          set -euo pipefail
+          grep -qx 'CONFIG_RFKILL=m' checks/kernel.config
+          grep -qx 'CONFIG_MODULE_SIG=y' checks/kernel.config
+          grep -qx 'CONFIG_MODULE_SIG_PROTECT=y' checks/kernel.config
+          grep -qx 'rfkill_alloc' "$CONFIG/common/android/abi_gki_protected_exports_aarch64"
+          grep -qx 'net/rfkill/rfkill.ko' "$CONFIG/common/android/gki_aarch64_protected_modules"
+          dist="$CONFIG/out/experiment"
+          test -s "$dist/system_dlkm_staging_archive.tar.gz"
+          mkdir -p paired
+          cp "$dist/system_dlkm_staging_archive.tar.gz" paired/
+          python3 bundle/patches/houji/check-staging.py paired/system_dlkm_staging_archive.tar.gz \
+            "$CONFIG/common/android/gki_aarch64_protected_modules" "$RUNNER_TEMP/rfkill.ko" > checks/gki-modules.txt
+          cat checks/gki-modules.txt
+          cp checks/{gki-modules.txt,inputs.txt} paired/
+          (cd paired; sha256sum system_dlkm_staging_archive.tar.gz gki-modules.txt inputs.txt) > paired/SHA256SUMS
+          grep '  Image$' checks/SHA256SUMS >> paired/SHA256SUMS
+
       - name: 在 arm64 QEMU 启动本次对照 Image 并测试调度
         if: inputs.ack_only || inputs.kernel_patch_only
         timeout-minutes: 12
@@ -519,12 +540,21 @@ jobs:
           path: |
             checks/inputs.txt
             checks/manifest.xml
+            checks/gki-modules.txt
             checks/kernel.config
             checks/SHA256SUMS
             checks/serial-*.log
             ${{ env.CONFIG }}/out/experiment/abi_stgdiff/
             ${{ env.CONFIG }}/out/experiment/abi.stg
             ${{ env.CONFIG }}/out/experiment/kernel_aarch64_Module.symvers
+
+      - name: 上传配套的系统模块集供 ROM 集成
+        if: inputs.houji_cfs == 'paired'
+        uses: actions/upload-artifact@v6
+        with:
+          name: SystemDLKM-staging-6.1.195-${{ env.FLAVOR }}-${{ inputs.scheduler }}-${{ github.run_attempt }}
+          path: paired/
+          if-no-files-found: error
 
       - name: 设置 Kernel-Patch 对照包名
         if: inputs.kernel_patch_only

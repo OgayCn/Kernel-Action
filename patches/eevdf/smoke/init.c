@@ -11,6 +11,9 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#ifdef TEST_RFKILL
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #ifdef TEST_TMPFS
 #include <stdint.h>
@@ -56,6 +59,21 @@ static void test_tmpfs(void)
 	      !memcmp(buf, &acl, sizeof(acl)), "read default ACL");
 	check(!umount(dir), "umount tmpfs");
 	puts("TMPFS_XATTR_ACL_PASS");
+}
+#endif
+
+#ifdef TEST_RFKILL
+/* Test the signed module from the exact system_dlkm staging archive. */
+static void test_rfkill(void)
+{
+	int fd = open("/rfkill.ko", O_RDONLY | O_CLOEXEC);
+
+	check(fd >= 0, "open paired rfkill");
+	check(syscall(SYS_finit_module, fd, "", 0) == 0, "load paired rfkill");
+	close(fd);
+	check(!access("/sys/module/rfkill", F_OK), "rfkill module");
+	check(!access("/sys/class/rfkill", F_OK), "rfkill class");
+	puts("GKI_RFKILL_LOAD_PASS");
 }
 #endif
 
@@ -145,6 +163,9 @@ int main(void)
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs");
 #ifdef TEST_TMPFS
 	test_tmpfs();
+#endif
+#ifdef TEST_RFKILL
+	test_rfkill();
 #endif
 	n = sysconf(_SC_NPROCESSORS_ONLN);
 	printf("SCHED_SMOKE_CPUS=%d\n", n);

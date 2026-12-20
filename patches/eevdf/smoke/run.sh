@@ -12,8 +12,12 @@ mkdir -p "$tmp/root"/{dev,proc,sys,cg}
 options=()
 loglevel=5
 case "${HOUJI_CFS:-baseline}" in
-    tmpfs|trace) options+=(-DTEST_TMPFS); loglevel=6 ;;
+    tmpfs|trace|paired) options+=(-DTEST_TMPFS); loglevel=6 ;;
 esac
+if [[ "${HOUJI_CFS:-baseline}" == paired ]]; then
+    options+=(-DTEST_RFKILL)
+    cp "$RUNNER_TEMP/rfkill.ko" "$tmp/root/rfkill.ko"
+fi
 aarch64-linux-gnu-gcc "${options[@]}" -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o "$tmp/root/init"
 (
     cd "$tmp/root"
@@ -41,8 +45,11 @@ grep -Fq 'SCHED_SMOKE_WORKERS=12' "$log"
 grep -Fq 'SCHED_SMOKE_PASS' "$log"
 if (( ${#options[@]} )); then
     grep -Fq 'TMPFS_XATTR_ACL_PASS' "$log"
-    if [[ "$HOUJI_CFS" == trace ]]; then
+    if [[ "$HOUJI_CFS" == trace || "$HOUJI_CFS" == paired ]]; then
         grep -Fq 'HOUJI_AUDIO trace=1' "$log"
+        if [[ "$HOUJI_CFS" == paired ]]; then
+            grep -Fq 'GKI_RFKILL_LOAD_PASS' "$log"
+        fi
     elif grep -Fq 'HOUJI_AUDIO trace=1' "$log"; then
         echo "::error::Unexpected trace in TMPFS control"
         exit 1
