@@ -1,6 +1,6 @@
 # Android 14 GKI 6.1.195 调度器实验
 
-第一阶段只验证 EEVDF 和延迟出队。实验范围为 arm64、KMI 11，纯 ACK 和带设备补丁的对照已通过严格 ABI 检查与 QEMU 基本负载，小米 14 尚未通过开机和音频验收。不要将未验收的镜像作为日常内核或发布版本。
+第一阶段只验证 EEVDF 和延迟出队。实验范围为 arm64、KMI 11，纯 ACK 和带设备补丁的对照已通过严格 ABI 检查与 QEMU 基本负载，普通版小米 14 尚未通过开机和音频验收。[另一套 SUSFS 集成](https://github.com/OgayCn/Kernel-Action/issues/3)虽能进桌面，随后出现三次 WALT 崩溃。参见 [0005 的分析和分组复测](WALT-drain.md)。不要将未验收的镜像作为日常内核或发布版本。
 
 ## 输入和代码来源
 
@@ -15,10 +15,10 @@
 | ack_only | scheduler | 构建内容 | 成功时的测试产物 |
 | --- | --- | --- | --- |
 | true | cfs | 纯 ACK 对照 | Image |
-| true | eevdf | 纯 ACK + 本目录的四个增量 | Image |
+| true | eevdf | 纯 ACK + 本目录的五个增量 | Image |
 | true | eevdf-nodefer | 与 EEVDF 同源，编译时关闭任务和组的延迟出队 | Image |
 | false | cfs | 普通版及原私库补丁，对照 | AnyKernel3 |
-| false | eevdf | 普通版及原私库补丁，再加本目录的四个增量 | AnyKernel3 |
+| false | eevdf | 普通版及原私库补丁，再加本目录的五个增量 | AnyKernel3 |
 | false | eevdf-nodefer | 普通版与原私库补丁，叠加关闭延迟出队的 EEVDF | AnyKernel3 |
 
 ### 只叠加 Kernel-Patch 的对照
@@ -38,9 +38,12 @@
 3. `0003` 将逻辑睡眠与最终出队分开，处理提前唤醒、层级延迟、限流、迁移、策略切换、PSI、PELT、uclamp 和 I/O 记账。`h_nr_running` 表示仍在队列中的任务数，`h_nr_runnable` 表示可运行数。保留 6.1 调度类回调签名，过滤延迟或无资格的厂商候选。
 
 4. `0004` 在持有 rq 锁时先判断当前任务能否延迟出队。立即睡眠沿用 6.1 的 `deactivate_task()` 顺序。仅在任务实际进入或离开队列时发送 Android 任务级回调。延迟期间保留 EEVDF 树中的实体，从 `rq->cfs_tasks` 迁核候选里移除。早醒恢复候选，最终出队不再恢复。迁核和 SAVE/RESTORE 仍按实际进出队列配对通知。
-5. 仅 `eevdf-nodefer` 额外应用 `diagnostic/disable-delay.patch`，只把 `EEVDF_DELAY_DEQUEUE` 从 1 改为 0。通过 `/proc/self/sched` 中的 `eevdf.delay_dequeue` 确认编译选项。`eevdf.delayed` 反映单个实体此刻的状态。诊断版通过也不能代替完整 EEVDF 验收。
+5. `0005` 在切换到 CPU stopper 前清理保留的睡眠任务，防止排空队列时在选择过程中失去最后一个候选。对正在睡眠的任务执行强制迁移时，先在源队列完成睡眠，由唤醒路径重新选核。参见[证据及限制](WALT-drain.md)。
+6. 仅 `eevdf-nodefer` 额外应用 `diagnostic/disable-delay.patch`，只把 `EEVDF_DELAY_DEQUEUE` 从 1 改为 0。通过 `/proc/self/sched` 中的 `eevdf.delay_dequeue` 确认编译选项。`eevdf.delayed` 反映单个实体此刻的状态。诊断版通过也不能代替完整 EEVDF 验收。
 
 ## 启动回归与复测顺序
+
+针对 [Issue #3](https://github.com/OgayCn/Kernel-Action/issues/3) 请按[相同集成条件复测](WALT-drain.md)，依次为 CFS、无延迟 EEVDF 和含 0005 的完整 EEVDF。以下普通版的启动说明对应 Issue #1。
 
 [首次实机反馈](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7884855669)为首屏约 5–10 秒后重启，pstore 为空。旧实现会向模块报告睡眠任务已出队，同时仍让它处于 `on_rq` 状态。此时若变权、重设亲和性再早醒，模块可能看到两次连续出队和两次连续入队。小米公开的 [Android U 版 WALT 回调](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt.c#L4945-L5049)会核对队列和 CPU，[负载均衡代码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt_lb.c#L316-L380)会直接遍历迁核候选。该公开版本用于判断接口预期。后续实机反馈已在旧版历史 kpanic 中确认 `WALT-BUG double dequeue`。未取得该 ROM 对应的 WALT 实现，仍需验证其他路径。
 
