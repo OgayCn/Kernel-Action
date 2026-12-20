@@ -1,32 +1,15 @@
 diff --git a/drivers/base/dd.c b/drivers/base/dd.c
-index e61bdfa..0591882 100644
+index e61bdfa..e8dc1db 100644
 --- a/drivers/base/dd.c
 +++ b/drivers/base/dd.c
-@@ -22,6 +22,7 @@
- #include <linux/dma-map-ops.h>
- #include <linux/init.h>
- #include <linux/module.h>
-+#include <linux/of.h>
- #include <linux/kthread.h>
- #include <linux/wait.h>
- #include <linux/async.h>
-@@ -559,6 +560,26 @@ static int call_driver_probe(struct device *dev, struct device_driver *drv)
+@@ -559,6 +559,17 @@ static int call_driver_probe(struct device *dev, struct device_driver *drv)
  	else if (drv->probe)
  		ret = drv->probe(dev);
  
 +	/* Record the driver's result before really_probe() translates it. */
 +	if (dev->of_node && !strcmp(drv->name, "pineapple-asoc-snd")) {
 +		struct device_node *np = dev->of_node;
-+		u32 wsa = 0;
-+		int err = of_property_read_u32(np, "qcom,wsa-max-devs", &wsa);
 +
-+		dev_notice_once(dev,
-+			"HOUJI_AUDIO dt node=%pOF wsa_ret=%d wsa=%u codecs=%d names=%d model=%d sku=%d routes=%d\n",
-+			np, err, wsa, of_property_count_u32_elems(np, "asoc-codec"),
-+			of_property_count_strings(np, "asoc-codec-names"),
-+			of_property_count_strings(np, "qcom,model"),
-+			of_property_count_strings(np, "qcom,sku-model"),
-+			of_property_count_strings(np, "qcom,audio-routing"));
 +		if (ret)
 +			dev_notice_ratelimited(dev, "HOUJI_AUDIO probe node=%pOF ret=%d\n",
 +					       np, ret);
@@ -38,18 +21,31 @@ index e61bdfa..0591882 100644
  	case 0:
  		break;
 diff --git a/drivers/nvmem/core.c b/drivers/nvmem/core.c
-index a3ab482..a789338 100644
+index a3ab482..83fd7db 100644
 --- a/drivers/nvmem/core.c
 +++ b/drivers/nvmem/core.c
-@@ -1226,6 +1226,7 @@ struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id)
+@@ -1226,23 +1226,47 @@ struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id)
  	struct nvmem_device *nvmem;
  	struct nvmem_cell_entry *cell_entry;
  	struct nvmem_cell *cell;
 +	bool audio = id && !strcmp(id, "adsp_variant");
  	int index = 0;
  
++	if (audio && np) {
++		u32 wsa = 0;
++		int err = of_property_read_u32(np, "qcom,wsa-max-devs", &wsa);
++
++		pr_notice_once(
++			"HOUJI_AUDIO dt node=%pOF wsa_ret=%d wsa=%u codecs=%d names=%d model=%d sku=%d routes=%d\n",
++			np, err, wsa, of_property_count_u32_elems(np, "asoc-codec"),
++			of_property_count_strings(np, "asoc-codec-names"),
++			of_property_count_strings(np, "qcom,model"),
++			of_property_count_strings(np, "qcom,sku-model"),
++			of_property_count_strings(np, "qcom,audio-routing"));
++	}
++
  	/* if cell name exists, find index to the name */
-@@ -1233,16 +1234,26 @@ struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id)
+ 	if (id)
  		index = of_property_match_string(np, "nvmem-cell-names", id);
  
  	cell_np = of_parse_phandle(np, "nvmem-cells", index);
@@ -77,7 +73,7 @@ index a3ab482..a789338 100644
  	of_node_put(nvmem_np);
  	if (IS_ERR(nvmem)) {
  		of_node_put(cell_np);
-@@ -1250,6 +1261,9 @@ struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id)
+@@ -1250,6 +1274,9 @@ struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id)
  	}
  
  	cell_entry = nvmem_find_cell_entry_by_node(nvmem, cell_np);
@@ -87,7 +83,7 @@ index a3ab482..a789338 100644
  	of_node_put(cell_np);
  	if (!cell_entry) {
  		__nvmem_device_put(nvmem);
-@@ -1291,7 +1305,11 @@ struct nvmem_cell *nvmem_cell_get(struct device *dev, const char *id)
+@@ -1291,7 +1318,11 @@ struct nvmem_cell *nvmem_cell_get(struct device *dev, const char *id)
  	if (!id)
  		return ERR_PTR(-EINVAL);
  
@@ -100,7 +96,7 @@ index a3ab482..a789338 100644
  }
  EXPORT_SYMBOL_GPL(nvmem_cell_get);
  
-@@ -1460,6 +1478,10 @@ void *nvmem_cell_read(struct nvmem_cell *cell, size_t *len)
+@@ -1460,6 +1491,10 @@ void *nvmem_cell_read(struct nvmem_cell *cell, size_t *len)
  		return ERR_PTR(-ENOMEM);
  
  	rc = __nvmem_cell_read(nvmem, cell->entry, buf, len, cell->id);
