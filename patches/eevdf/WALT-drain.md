@@ -36,6 +36,29 @@
 
 两组串口和先前的纯 ACK CFS 一样，仍有内核 X.509 证书列表解析提示。这里没有验证真实 ROM 的证书与模块配套。
 
+## 最终 0005 的早醒、亲和性与排空回归
+
+[OgayCn 已核对 boot 3902–3904](https://github.com/OgayCn/Kernel-Action/issues/3#issuecomment-7888471899)，三份原始记录均未保留 WALT-BUG 和队列转储。3883–3886 的双出队属于旧版本。现有资料无法确定这次的被摘任务，无需重复检查上述日志。
+
+[独立诊断构建 50637143799](https://github.com/Sophiellea/Kernel-Action/actions/runs/50637143799)对最终候选 `cf91700` 应用[观察代码](https://github.com/Sophiellea/Kernel-Action/tree/73037a0ea539a878ea66963f90fb3888ce621223/ci/mixed-observer)，在四核 QEMU 中独立启动三次。[串口及构建记录](https://github.com/Sophiellea/Kernel-Action/actions/runs/50637143799/artifacts/17371920928)中的事件数如下。
+
+| 启动 | stopper 回调 | 实际早醒 | 延迟改亲和性 | 排空时清理 A | 同时清理 A、B | 清理 A 后仅余 stopper | 用户态迁核成功 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 96 | 24 | 24 | 48 | 24 | 48 | 144 |
+| 2 | 96 | 23 | 24 | 47 | 24 | 47 | 144 |
+| 3 | 96 | 23 | 24 | 47 | 23 | 46 | 144 |
+| 合计 | 288 | 70 | 72 | 142 | 71 | 141 | 432 |
+
+每轮由同一 CPU 的两个 fair 线程 A、B 配合。A 先阻塞，B 分别触发早醒、改 A 的单核亲和性或直接排队 stopper 后阻塞。测试只在 A 的实际内核路径留下相符标记时计数。72 次改亲和性后 A 均在目标核恢复。4 轮未命中指定延迟路径，保留在总轮次内。双清理和仅余 stopper 分别是 142 次清理 A 的子集，至少 70 轮两者同时成立。有 1 次清理 A 后未同时满足仅余 stopper 的全部判据，未触发队列检查错误。
+
+每次启动还执行 12 个工作进程、128 次跨进程变权和亲和性更新，以及三路各 48 轮 futex 与迁核压力。432 次目标核核对全部通过，实际唤起 418 次 futex 等待者。全系统观察到 4,703 次切出后仍保留的睡眠样本，队列成员不符、重复通知、出入队 CPU 不一致、睡眠任务仍在迁移候选链表、私有链表检查异常五项计数均为 0。全系统计数覆盖内核线程和用户负载，不能单独算到 futex 工作者名下。
+
+[无延迟组 50637321803](https://github.com/Sophiellea/Kernel-Action/actions/runs/50637321803)使用 `a733bd4`，与 `cf91700` 的调度补丁及应用脚本相同。重放五份补丁后，诊断增量只把 `EEVDF_DELAY_DEQUEUE` 从 1 改为 0。该组通过严格 KMI、ABI、单核与四核 QEMU。两次均读取到 `eevdf-nodefer`，各 128 轮采样的延迟数均为 0。未插桩的完整组相应为 32 和 50。无延迟组 [Image](https://github.com/Sophiellea/Kernel-Action/actions/runs/50637321803/artifacts/17371254915) 的 SHA-256 为 `56525bba52a427e89ce5e8eb8e6a8bf696c7371cfbda9ba4e8c899070dd2ee93`。
+
+已对比 CFS、完整组、无延迟组及独立观察组的 17 项 manifest、8,968 条模块符号记录与 ABI STG，均逐字节一致。STG 也与固定 ACK 基准一致。三个无观察代码的组配置相同，各有五项空差异报告。观察组通过 ABI 构建目标，归档中缺少五项差异报告，已[修正后续上传路径](https://github.com/Sophiellea/Kernel-Action/commit/edbcfa9db67d72d4cd2bd1616362ac2139b29027)。观察组没有上传内核镜像。
+
+这些测试验证 ACK 调度队列和回调的一致性，未加载实机 WALT 模块，也未测量其累计负载。早醒会走 `ttwu_runnable()` 快速路径，队列成员关系配对通过仍不足以验证[厂商的唤醒统计](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt.c#L5096-L5115)。该回调会自行获取 rq 锁，不应在持有同一锁时补调。未据此更改候选补丁。
+
 ## 同配置实机对照
 
 [上游测试分支的应用脚本](https://github.com/OgayCn/Kernel-Action/blob/0db190e7d8f7af0ea3a527e013514e6a5c84c299/patches/eevdf/apply.sh#L8-L12)会拒绝非 `9025edaf034ac0f9dd9423455934c31b101e807a` 的 ACK HEAD。此次成功运行已通过该检查。现有记录不能证明 Kleaf 和外部补丁层完全一致。内核版本里的 `ge703eb7d7f42` 也不能作为源码提交号使用。
