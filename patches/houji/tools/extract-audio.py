@@ -26,10 +26,19 @@ PRIVATE = re.compile(r"@[^\s/]*\.|(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|\d{1,3}(?:\.\d{
 PROPS = {"sys.boot_completed", "init.svc.bootanim", "init.svc.audioserver",
          "init.svc.vendor.audio-hal", "init.svc.vendor.audio-hal-aidl"}
 PROP = re.compile(r"^\s*(?:\[([\w.-]+)\]:\s*\[([\w-]*)\]|([\w.-]+)\s*=\s*([\w-]*))\s*$")
-MODULE = re.compile(r"\b(?:nvmem[-_]qcom[-_]spmi[-_]sdam|qcom[-_]spmi[-_]sdam|"
+MODULE = re.compile(r"\b(?:cfg80211|btpower|rfkill|btfmcodec|bt_fm_slim|bt_fm_swr|btfm_slim_codec|nvmem[-_]qcom[-_]spmi[-_]sdam|qcom[-_]spmi[-_]sdam|"
                     r"pineapple[-_]asoc[-_]snd|snd[-_]soc[-_][\w-]+|"
                     r"q6apm|q6prm|q6afe|audio[-_]prm|wsa\d{2,4}|wcd\d{2,4})\b", re.I)
 RULES = [(re.compile(pattern, re.I), label) for pattern, label in (
+    (r"\brfkill: exports protected symbol rfkill_alloc\b", "rfkill protected export rejected"),
+    (r"\bWCN BT support present\b", "WCN BT link selected"),
+    (r"spf_core_platform:sound: deferred probe pending", "ASoC sound deferred probe pending"),
+    (r"\bAPM is up\b", "APM up"),
+    (r"\bQ6 is up\b", "Q6 up"),
+    (r"\b(?:WCD9395|wcd939x)[^\n]{0,90}\bbound\b", "WCD939x binding message"),
+    (r"\bAGM:.*Not found any SND card online", "AGM no online card"),
+    (r"\bAGM:.*agm_init:.*failed with -5\b", "AGM init failed -5"),
+    (r"\bSTHAL:.*failed to load audio hal, status = -22\b", "STHAL audio HAL init failed -22"),
     (r"\bno soundcards found", "ALSA no soundcards"),
     (r"\b(?:alsa|asoc|sound|snd|audio).{0,200}\b(?:registered|added) (?:sound )?card\b|"
      r"\b(?:sound ?card|alsa card)\b.{0,200}\b(?:registered|probed successfully)\b", "ALSA registration message"),
@@ -107,6 +116,13 @@ def event(line):
     tag = TAG.search(line)
     if tag:
         return diagnostic(line, tag)
+    if re.fullmatch(r"\s*sys\.boot_completed\s*=\s*\(empty\)\s*", line):
+        return "sys.boot_completed=<empty>"
+    missing = re.search(r"\b(btpower|cfg80211): Unknown symbol (rfkill_[a-z_]{1,40}) \(err -2\)", line)
+    if missing and missing[2] in {"rfkill_alloc", "rfkill_init_sw_state", "rfkill_destroy",
+                                 "rfkill_unregister", "rfkill_register", "rfkill_blocked",
+                                 "rfkill_set_hw_state_reason", "rfkill_resume_polling"}:
+        return missing[1] + " missing " + missing[2] + " (-2)"
     prop = PROP.match(line)
     if prop:
         key, val = prop.groups()[:2] if prop[1] else prop.groups()[2:]
@@ -115,9 +131,11 @@ def event(line):
         return None
     wsa = WSA.search(line)
     if wsa:
-        return "unexpected number of WSAs; wsa_max_devs=" + (wsa[1] or "?")
+        return "unexpected number of WSAs, wsa_max_devs=" + (wsa[1] or "?")
     if re.fullmatch(r"\s*Service media\.audio_policy:\s*found\s*", line, re.I):
         return "media.audio_policy found"
+    if re.search(r"\brfkill\.ko\b.{0,100}permission denied", line, re.I):
+        return "rfkill module permission denied"
     error = LOAD_ERR.search(line)
     if error:
         module = MODULE.search(line)
@@ -129,7 +147,7 @@ def event(line):
     for regex, label in RULES:
         if regex.search(line):
             if label.startswith("media.audio_policy") and re.search(
-                    r"waiting|timeout|timed out|not found|does not exist|not registered|failed to find|cannot find", line, re.I):
+                    r"waited for|waiting|timeout|timed out|not found|does not exist|not registered|failed to find|cannot find", line, re.I):
                 return "media.audio_policy unavailable/wait"
             return ("Watchdog " if "Watchdog" in line and label.startswith("Audio") else "") + label
     return None
@@ -163,7 +181,8 @@ def summarize(raw):
                 mode, alsa = "history", 0
             if not card and not any(t in lower for t in
                                     ("audio", "watchdog", "wsa", "wcd", "nvmem", "alsa", "asoc",
-                                     "sound", "snd", "bootanim", "boot_completed", "sdam", "q6")):
+                                     "sound", "snd", "bootanim", "boot_completed", "sdam", "q6", "rfkill",
+                                     "btfm", "bt_fm", "btpower", "cfg80211", "apm is up", "agm:", "sthal:")):
                 continue
             msg = "ALSA listed card #" + card[1] if card else event(line)
             if not msg:

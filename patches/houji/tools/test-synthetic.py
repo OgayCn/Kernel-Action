@@ -46,6 +46,17 @@ ServiceManager: Waiting for service media.audio_policy
 ServiceManager: Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS: AudioService
 Watchdog: AudioProductStrategy.native_list_audio_product_strategies()
 Watchdog: AudioSystem.setRttEnabled()
+rfkill: exports protected symbol rfkill_alloc
+modprobe: Failed to insmod '/system_dlkm/THIS_IS_PRIVATE/rfkill.ko': Permission denied
+btpower: Unknown symbol rfkill_alloc (err -2)
+cfg80211: Unknown symbol rfkill_register (err -2)
+pineapple-asoc-snd: WCN BT support present
+platform soc:spf_core_platform:sound: deferred probe pending
+AGM: device: Not found any SND card online
+AGM: API: agm_init: 128: Session_obj_init failed with -5
+STHAL: SoundTriggerDevice: Init: 504: failed to load audio hal, status = -22
+Waited for media.audio_policy exit, total retry 300
+sys.boot_completed = (empty)
 ------ DUMP OF SERVICE DROPBOX ------
 HOUJI_AUDIO probe node=/soc/foo ret=-41
 ------ KERNEL LOG (logcat -L -b kernel) ------
@@ -78,7 +89,11 @@ with tempfile.TemporaryDirectory(dir=here) as d:
                      'Watchdog AudioService', 'media.audio_policy unavailable', 'media.audio_policy found',
                      'module=nvmem_qcom_spmi_sdam disagrees about version',
                      'AudioProductStrategy.native_list_audio_product_strategies', 'AudioSystem.setRttEnabled',
-                     'stage=registered ret=0', 'name=<filtered> node=<filtered>'):
+                     'ASoC sound deferred probe pending', 'rfkill protected export rejected',
+                     'btpower missing rfkill_alloc (-2)', 'cfg80211 missing rfkill_register (-2)',
+                     'rfkill module permission denied', 'AGM no online card', 'AGM init failed -5',
+                     'STHAL audio HAL init failed -22', 'WCN BT link selected',
+                     'x2 media.audio_policy unavailable/wait', 'stage=registered ret=0', 'name=<filtered> node=<filtered>'):
         assert fragment in expected, fragment
     for ret,status in [(-41,'unknown'),(-42,'history'),(-43,'history')]:
         assert any(f'ret={ret}' in row and row.startswith('['+status+']') for row in expected.splitlines())
