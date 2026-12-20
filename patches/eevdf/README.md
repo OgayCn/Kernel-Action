@@ -10,14 +10,16 @@
 
 ## Actions 验证
 
-在普通版工作流选择本次评审分支，通过 `workflow_dispatch` 手动运行。每组先跑 CFS，再以同一参数跑 EEVDF。两种镜像相互独立，回退需要切回已验证的镜像。
+在普通版工作流选择本次评审分支，通过 `workflow_dispatch` 手动运行。对照与实验镜像使用相同参数单独构建。回退需要切回已验证的镜像。
 
 | ack_only | scheduler | 构建内容 | 成功时的测试产物 |
 | --- | --- | --- | --- |
 | true | cfs | 纯 ACK 对照 | Image |
-| true | eevdf | 纯 ACK + 本目录的三个增量 | Image |
+| true | eevdf | 纯 ACK + 本目录的四个增量 | Image |
+| true | eevdf-nodefer | 与 EEVDF 同源，编译时关闭任务和组的延迟出队 | Image |
 | false | cfs | 普通版及原私库补丁，对照 | AnyKernel3 |
-| false | eevdf | 普通版及原私库补丁，再加本目录的三个增量 | AnyKernel3 |
+| false | eevdf | 普通版及原私库补丁，再加本目录的四个增量 | AnyKernel3 |
+| false | eevdf-nodefer | 普通版与原私库补丁，叠加关闭延迟出队的 EEVDF | AnyKernel3 |
 
 普通版使用原有的私库获取方式。请上游在审查后用可信分支运行，不向外部 fork 提供密钥。两组均停用 BBRv3 和 Re-Kernel，不自动发布。SUSFS 工作流不在本次范围。
 
@@ -26,6 +28,20 @@
 1. `0001` 用 `sched_entity` 第一个 KABI 预留槽保存私有状态指针。原字段声明保持为 `u64`，内部读写函数处理指针转换，构建时断言指针宽度和槽位偏移。此槽必须由该实验独占，升级 ACK 或增加其他补丁时要重新核对。在 `sched_fork` 前分配，失败回滚。初始任务静态持有，组实体连同统计信息分配。根队列使用每 CPU 数据，子队列独立分配扩展。
 2. `0002` 实现加权虚拟时间、资格、截止期增强红黑树、lag、变权、放置、时间片保护、组片长传播、抢占和调度选择。保留 6.1 的用户态调度属性接口，未引入 fair 自定义时间片。保留原调度特性数组布局，实验策略固定启用。
 3. `0003` 将逻辑睡眠与最终出队分开，处理提前唤醒、层级延迟、限流、迁移、策略切换、PSI、PELT、uclamp 和 I/O 记账。`h_nr_running` 表示仍在队列中的任务数，`h_nr_runnable` 表示可运行数。保留 6.1 调度类回调签名，过滤延迟或无资格的厂商候选。
+
+4. `0004` 在持有 rq 锁时先判断当前任务能否延迟出队。立即睡眠沿用 6.1 的 `deactivate_task()` 顺序。仅在任务实际进入或离开队列时发送 Android 任务级回调。延迟期间保留 EEVDF 树中的实体，从 `rq->cfs_tasks` 迁核候选里移除。早醒恢复候选，最终出队不再恢复。迁核和 SAVE/RESTORE 仍按实际进出队列配对通知。
+5. 仅 `eevdf-nodefer` 额外应用 `diagnostic/disable-delay.patch`，只把 `EEVDF_DELAY_DEQUEUE` 从 1 改为 0。通过 `/proc/self/sched` 中的 `eevdf.delay_dequeue` 确认编译选项。`eevdf.delayed` 反映单个实体此刻的状态。诊断版通过也不能代替完整 EEVDF 验收。
+
+## 启动回归与复测顺序
+
+[首次实机反馈](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7884855669)为首屏约 5–10 秒后重启，pstore 为空。旧实现会向模块报告睡眠任务已出队，同时仍让它处于 `on_rq` 状态。此时若变权、重设亲和性再早醒，模块可能看到两次连续出队和两次连续入队。小米公开的 [Android U 版 WALT 回调](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt.c#L4945-L5049)会核对队列和 CPU，[负载均衡代码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt_lb.c#L316-L380)会直接遍历迁核候选。该公开版本用于判断接口预期。实际 ROM 的二进制与重启原因仍待确认。
+
+纯 ACK 通过 ABI 检查后，Actions 在单核和四核 arm64 QEMU 启动本次构建的 Image，核对 CPU 数、调度器类型及延迟出队配置。测试包含 12 个工作进程、CPU cgroup、迁核、变权、短睡、唤醒及 128 轮管道同步的跨进程 nice 和亲和性修改。串口输出保存在检查产物的 `checks/serial-*.log`。采样数可能为零，不能单凭循环次数推断覆盖了多少次延迟出队。QEMU 只运行最小用户态，未加载目标设备的厂商模块。
+
+1. 保留可恢复的已知正常镜像。匹配相同基线、页大小和打包方式。记录 Image 与打包后 boot 的摘要，避免用版本字符串区分。
+2. 已确认 CFS 能启动时，优先测 `eevdf-nodefer`。若也重启，停止重复尝试，优先排查两个 EEVDF 版本共有的存储、选取、抢占及厂商交互。
+3. 诊断版正常后再测 `eevdf`。若仅完整版失败，重点检查延迟睡眠、早醒、WALT 的 MVP 选取、RT 返回和迁核。保存能获取的 pstore、启动原因和上一轮串口日志。pstore 为空本身不能证明早期 panic。
+4. 两者能启动后继续下面的完整验收。普通版私库叠加需在上游单独验证。
 
 ## 验收记录
 
