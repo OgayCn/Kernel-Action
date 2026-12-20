@@ -24,7 +24,7 @@ on:
         type: boolean
         default: false
       kernel_patch_only:
-        description: 'ACK 加 Kernel-Patch 和所选调度器，无 BakaSU、BBG 或其他定制，与 ack_only 互斥'
+        description: '使用仓库内 Kernel-Patch 和所选调度器，无需私库，与 ack_only 互斥'
         type: boolean
         default: false
       version:
@@ -75,17 +75,31 @@ jobs:
           remove-codeql: "true"
 
       - name: 克隆外部依赖
-        if: ${{ !inputs.ack_only }}
+        if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
         run: |
-          if [[ "$PATCH_ONLY" != true ]]; then
-            git clone https://github.com/ShirkNeko/SukiSU_patch.git --depth 1
-          fi
+          git clone https://github.com/ShirkNeko/SukiSU_patch.git --depth 1
           git clone https://${{ secrets.PATCH_ACCESS_TOKEN }}@github.com/OgayCn/Kernel-Patch.git --depth 1 kernel-patch
           cd kernel-patch
-          if [[ "$PATCH_ONLY" == true ]]; then
-            echo "PATCH_REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          fi
           cp -r AnyKernel3 ../
+
+      - name: 检出当前提交的 Kernel-Patch 对照文件
+        if: inputs.kernel_patch_only
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: bundle
+          persist-credentials: false
+          sparse-checkout: patches/kernel-patch
+
+      - name: 核对设备补丁和打包工具
+        if: inputs.kernel_patch_only
+        run: |
+          set -euo pipefail
+          cd bundle/patches/kernel-patch
+          sha256sum --strict -c SHA256SUMS
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "PATCH_REVISION=$(git rev-parse HEAD:patches/kernel-patch)" >> "$GITHUB_ENV"
+          cp -a AnyKernel3 "$GITHUB_WORKSPACE/AnyKernel3"
 
       - name: 配置环境变量
         if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
@@ -157,7 +171,7 @@ jobs:
           if [[ "$PATCH_ONLY" == true ]]; then
             # Preserve the original ordinary build below. The paired control
             # must match all patch contexts on the pinned ACK without fuzz.
-            patch_dir="$GITHUB_WORKSPACE/kernel-patch/patches"
+            patch_dir="$GITHUB_WORKSPACE/bundle/patches/kernel-patch/patches"
             patches=(
               drm_revert_valid_clones_check.patch
               of_address_revert_3cell_support.patch
@@ -477,6 +491,7 @@ jobs:
           cp "$CONFIG/out/experiment/Image" ./AnyKernel3/
           cd ./AnyKernel3
           zip -qr "../$BOOTNAME.zip" ./*
+          unzip -tq "../$BOOTNAME.zip"
           unzip -p "../$BOOTNAME.zip" Image | cmp - Image
 
       - name: 上传普通版测试包

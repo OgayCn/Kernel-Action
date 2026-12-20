@@ -25,9 +25,9 @@
 
 [最新实机反馈](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7885407810)确认纯 ACK CFS 和 EEVDF 修订版都能到达第二屏，但未进入系统。下一轮以相同的私库补丁验证两者。
 
-在有私库访问权限的可信分支设置 `ack_only=false` 和 `kernel_patch_only=true`。分别选择 `scheduler=cfs` 与 `scheduler=eevdf`。如仅后者失败，再选择 `eevdf-nodefer`。两个布尔选项同时开启时，工作流在下载依赖前停止。
+在含有[设备补丁快照](../kernel-patch/README.md)的分支设置 `ack_only=false` 和 `kernel_patch_only=true`。分别选择 `scheduler=cfs` 与 `scheduler=eevdf`。如仅后者失败，再选择 `eevdf-nodefer`。两个布尔选项同时开启时，工作流在下载依赖前停止。
 
-该模式沿用原有私库来源，仅应用普通版的八份 Kernel-Patch 补丁及所选调度器。保持 ACK 的最终配置、版本和严格 ABI 检查，不运行 BakaSU、BBG 或自定义版本步骤。针对固定 ACK 中 `__pi_clear_page` 使用的宏，在临时副本修正补丁上下文后逐份严格应用。检查 `checks/inputs.txt` 中两次的 `kernel_patch_revision` 和 `kernel_patch_count`，修订不同时需先对齐输入。QEMU 启动通过后提供原始 Image 和 AnyKernel3。使用同一打包方式与启动组件作对照，勿将 Image 当作完整 boot 分区镜像。
+该模式从运行提交的 `patches/kernel-patch/` 检出并核对 20 个文件，无需私库权限。仅应用普通版的八份 Kernel-Patch 补丁及所选调度器。保持 ACK 的最终配置、版本和严格 ABI 检查，不运行 BakaSU、BBG 或自定义版本步骤。针对固定 ACK 中 `__pi_clear_page` 使用的宏，在临时副本修正补丁上下文后逐份严格应用。检查 `checks/inputs.txt` 中两次的 `kernel_patch_revision`（设备补丁目录的 Git 树哈希）和 `kernel_patch_count`，修订不同时需先对齐输入。QEMU 启动通过后提供原始 Image 和 AnyKernel3。使用同一打包方式与启动组件作对照，勿将 Image 当作完整 boot 分区镜像。
 
 普通版使用原有的私库获取方式。请上游在审查后用可信分支运行，不向外部 fork 提供密钥。两组均停用 BBRv3 和 Re-Kernel，不自动发布。SUSFS 工作流不在本次范围。
 
