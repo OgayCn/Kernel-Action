@@ -126,7 +126,7 @@ index bba3622..817c188 100644
  {
  	if (!task_delayed(p)) {
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index d9e292d..822137a 100644
+index d9e292d..a03dbd8 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
 @@ -2612,6 +2612,18 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
@@ -140,7 +140,7 @@ index d9e292d..822137a 100644
 +	 * while that stopper temporarily drops the target rq lock.
 +	 */
 +	if (task_delayed(p)) {
-+		update_rq_clock(rq);
++		/* Both migration and affinity callers updated the source clock. */
 +		finish_delayed_task_fair(rq, p);
 +		return rq;
 +	}
