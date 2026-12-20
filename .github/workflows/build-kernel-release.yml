@@ -4,6 +4,9 @@ permissions:
   contents: write
   actions: write
 
+env:
+  BBRV3_PATCH_COMMIT: 14baf6a7b405cb60405cbbed4dfa6909003cca33
+
 on:
   workflow_dispatch:
     inputs:
@@ -133,41 +136,47 @@ jobs:
             grep "baseband_guard" common/security/Kconfig
           fi
 
-      - name: 应用 Re-Kernel
+      - name: 应用 BBRv3 补丁
         run: |
-          cd "$CONFIG"
-          
-          set -e
-          echo "Integrating Re-Kernel..."
-          TMP_REKERNEL=/tmp/rekernel
-          rm -rf "$TMP_REKERNEL"
-          git clone --depth 1 https://github.com/Sakion-Team/Re-Kernel.git "$TMP_REKERNEL"
+          set -euo pipefail
+          cd "$CONFIG/common"
 
-          # 同步上游拆分后的完整驱动源码
-          rm -rf common/drivers/rekernel
-          mkdir -p common/drivers/rekernel
-          cp -a "$TMP_REKERNEL/LKM-Source/." common/drivers/rekernel/
+          BBR3_COMMIT="${{ env.BBRV3_PATCH_COMMIT }}"
+          BBR3_PATCH=/tmp/bbrv3-android14-6.1.patch
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/WildKernels/kernel_patches/${BBR3_COMMIT}/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android14-6.1.patch" \
+            -o "$BBR3_PATCH"
+          sed -i 's/\r$//' "$BBR3_PATCH"
 
-          # 将上游外置模块配置适配为内核内置驱动
-          REKERNEL_MAKEFILE="common/drivers/rekernel/Makefile"
-          sed -i 's/^obj-m := rekernel\.o$/obj-$(CONFIG_REKERNEL) += rekernel.o/' "$REKERNEL_MAKEFILE"
-          grep -qF 'ccflags-$(CONFIG_REKERNEL_LEGACY_NETLINK) += -DLEGACY_NETLINK' "$REKERNEL_MAKEFILE" || \
-            echo 'ccflags-$(CONFIG_REKERNEL_LEGACY_NETLINK) += -DLEGACY_NETLINK' >> "$REKERNEL_MAKEFILE"
-          sed -i '/^[[:space:]]*depends on MODULES[[:space:]]*$/d' common/drivers/rekernel/Kconfig
-
-          # 挂载到驱动树
-          if ! grep -qF 'source "drivers/rekernel/Kconfig"' common/drivers/Kconfig; then
-            sed -i '/^endmenu$/i source "drivers/rekernel/Kconfig"' common/drivers/Kconfig
+          # 6.1.192+ 在 sysctl_net_ipv4.c 新增 tcp_min_rcvbuf；月度上游补丁的 hunk 会因此失配。
+          # 只在这种失配且该行后有空行时临时移走，打完补丁后原位恢复。
+          SYSCTL_C=net/ipv4/sysctl_net_ipv4.c
+          MINRCV_LINE=""
+          restore_minrcv() {
+            if [ -n "$MINRCV_LINE" ] && ! grep -qF "$MINRCV_LINE" "$SYSCTL_C"; then
+              sed -i "0,/^\/\* obsolete \*\/\$/s||${MINRCV_LINE}\n\n/* obsolete */|" "$SYSCTL_C"
+              grep -qF "$MINRCV_LINE" "$SYSCTL_C" || {
+                echo "::error::恢复 tcp_min_rcvbuf 失败" >&2
+                exit 1
+              }
+            fi
+          }
+          if ! patch -p1 --dry-run < "$BBR3_PATCH" >/dev/null 2>&1 \
+            && grep -A1 '^static int tcp_min_rcvbuf = [0-9]*;$' "$SYSCTL_C" 2>/dev/null | sed -n 2p | grep -q '^$'; then
+            MINRCV_LINE=$(grep -m1 '^static int tcp_min_rcvbuf = [0-9]*;$' "$SYSCTL_C")
+            sed -i '/^static int tcp_min_rcvbuf = [0-9]*;$/{N;d}' "$SYSCTL_C"
+            echo "[*] 临时移走 tcp_min_rcvbuf 以匹配 BBRv3 补丁"
           fi
-          if ! grep -qF 'obj-$(CONFIG_REKERNEL) += rekernel/' common/drivers/Makefile; then
-            echo 'obj-$(CONFIG_REKERNEL) += rekernel/' >> common/drivers/Makefile
-          fi
 
-          # 修正头文件包含路径（适配 in-tree 编译）
-          sed -i 's|#include <../android/binder_internal.h>|#include "../android/binder_internal.h"|g' common/drivers/rekernel/rekernel_binder.c
-          # 补齐 5.10 binder_internal.h 使用 DEFINE_SHOW_ATTRIBUTE 所需的定义
-          grep -qF '#include <linux/seq_file.h>' common/drivers/rekernel/rekernel_binder.c || \
-            sed -i '/#include <linux\/kprobes.h>/a #include <linux/seq_file.h>' common/drivers/rekernel/rekernel_binder.c
+          if ! patch -p1 --dry-run < "$BBR3_PATCH"; then
+            restore_minrcv
+            echo "::error::BBRv3 补丁无法应用到当前 6.1 源码" >&2
+            exit 1
+          fi
+          patch -p1 --no-backup-if-mismatch < "$BBR3_PATCH"
+          restore_minrcv
+          grep -q '^config TCP_CONG_BBR3$' net/ipv4/Kconfig
+          echo "[+] BBRv3 补丁已应用"
 
       - name: 添加内核配置
         run: |
@@ -184,6 +193,24 @@ jobs:
           echo "CONFIG_OVERLAY_FS=y" >> "$CONFIG_FILE"
           echo "CONFIG_TMPFS_XATTR=y" >> "$CONFIG_FILE"
           echo "CONFIG_TMPFS_POSIX_ACL=y" >> "$CONFIG_FILE"
+
+          set_config() {
+            local key="$1" value="$2"
+            if grep -q "^$key=" "$CONFIG_FILE"; then
+              sed -i "s|^$key=.*|$key=$value|g" "$CONFIG_FILE"
+            elif grep -q "^# $key is not set" "$CONFIG_FILE"; then
+              sed -i "s|^# $key is not set|$key=$value|g" "$CONFIG_FILE"
+            else
+              echo "$key=$value" >> "$CONFIG_FILE"
+            fi
+          }
+
+          echo "Add BBRv3 configuration settings..."
+          for cfg in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC TCP_CONG_BBR3; do
+            set_config "CONFIG_$cfg" y
+          done
+          set_config CONFIG_DEFAULT_BBR3 y
+          set_config CONFIG_DEFAULT_TCP_CONG '"bbr3"'
 
           echo "Remove check_defconfig..."
           sed -i 's/check_defconfig//' $CONFIG/common/build.config.gki
@@ -261,6 +288,19 @@ jobs:
             //common:kernel_aarch64_dist
 
           strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
+
+      - name: 验证 BBRv3 稳定配置
+        run: |
+          set -euo pipefail
+          cd "$CONFIG"
+          common/scripts/extract-ikconfig bazel-bin/common/kernel_aarch64/Image > /tmp/stable-kernel.config
+          grep -qx 'CONFIG_TCP_CONG_BBR3=y' /tmp/stable-kernel.config
+          grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr3"' /tmp/stable-kernel.config
+          if grep -qx 'CONFIG_REKERNEL=y' /tmp/stable-kernel.config; then
+            echo "::error::Re-Kernel 意外启用" >&2
+            exit 1
+          fi
+          echo "验证通过：BBRv3 已编译并设为默认拥塞控制；Re-Kernel 未启用"
 
       # actions/cache 默认只在任务成功时保存；构建失败或超时也保留已完成的 Bazel 产物，缩短下次冷编译
       - name: 保存 Bazel 磁盘缓存
@@ -366,7 +406,7 @@ jobs:
           
           ### 功能:
           -> Tp Hook 支持
-          -> ReKernel 支持
+          -> BBRv3 支持（默认 TCP 拥塞控制）
           -> Wireguard 支持
           -> BBG 内核防格机支持
           -> LTS 分支小米系修复
@@ -375,6 +415,7 @@ jobs:
       
           ### 发布提交Hash:
           -> ReSukiSU: [${{ env.SukiSU_REF }}](${{ env.SukiSU_REF }})
+          -> BBRv3 补丁: [WildKernels/kernel_patches@${{ env.BBRV3_PATCH_COMMIT }}](https://github.com/WildKernels/kernel_patches/commit/${{ env.BBRV3_PATCH_COMMIT }})
           EOF
 
       - name: 设置 Release 标题
