@@ -206,7 +206,9 @@ jobs:
           }
 
           echo "Add BBRv3 configuration settings..."
-          for cfg in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC TCP_CONG_BBR3; do
+          # Bazel 的 module_outs 未列出这些可选算法，必须内置编译以避免模块打包失败。
+          for cfg in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_BBR3 TCP_CONG_CUBIC \
+            TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP; do
             set_config "CONFIG_$cfg" y
           done
           set_config CONFIG_DEFAULT_BBR3 y
