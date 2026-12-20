@@ -1,5 +1,5 @@
 name: 6.1.195 调度器实验
-run-name: 6.1.195 / ${{ inputs.ack_only && 'ACK' || '普通版' }} / ${{ inputs.scheduler }}
+run-name: 6.1.195 / ${{ inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }}
 
 permissions:
   contents: read
@@ -23,6 +23,10 @@ on:
         description: '仅构建 ACK 和所选调度器，跳过私库、所有定制补丁及 AnyKernel3'
         type: boolean
         default: false
+      kernel_patch_only:
+        description: 'ACK 加 Kernel-Patch 和所选调度器，无 BakaSU、BBG 或其他定制，与 ack_only 互斥'
+        type: boolean
+        default: false
       version:
         description: '自定义版本号后缀/留空默认lz'
         required: false
@@ -39,7 +43,8 @@ jobs:
       KLEAF_COMMIT: 8d85f3153a14cf38afdec1fc6346eb3dc0a34aea
       SCHEDULER: ${{ inputs.scheduler }}
       ACK_ONLY: ${{ inputs.ack_only }}
-      FLAVOR: ${{ inputs.ack_only && 'ack' || 'custom' }}
+      PATCH_ONLY: ${{ inputs.kernel_patch_only }}
+      FLAVOR: ${{ inputs.ack_only && 'ack' || inputs.kernel_patch_only && 'kernel-patch' || 'custom' }}
       GOOGLE_SOURCE_URL: "https://android.googlesource.com"
       BAZEL_CACHE_DIR: ${{ github.workspace }}/.cache/bazel
       BAZEL_TMP_DIR: ${{ github.workspace }}/.cache/tmp
@@ -50,6 +55,10 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
+          if [[ "$ACK_ONLY" == true && "$PATCH_ONLY" == true ]]; then
+            echo "::error::ack_only 与 kernel_patch_only 不能同时开启" >&2
+            exit 1
+          fi
           [[ "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
           [[ "$VERSION" =~ ^[A-Za-z0-9._-]{0,32}$ ]]
 
@@ -68,13 +77,18 @@ jobs:
       - name: 克隆外部依赖
         if: ${{ !inputs.ack_only }}
         run: |
-          git clone https://github.com/ShirkNeko/SukiSU_patch.git --depth 1
+          if [[ "$PATCH_ONLY" != true ]]; then
+            git clone https://github.com/ShirkNeko/SukiSU_patch.git --depth 1
+          fi
           git clone https://${{ secrets.PATCH_ACCESS_TOKEN }}@github.com/OgayCn/Kernel-Patch.git --depth 1 kernel-patch
           cd kernel-patch
+          if [[ "$PATCH_ONLY" == true ]]; then
+            echo "PATCH_REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          fi
           cp -r AnyKernel3 ../
 
       - name: 配置环境变量
-        if: ${{ !inputs.ack_only }}
+        if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
         run: |
           CHASH=$(date +%s%N | sha1sum | cut -c1-12)
           echo "本次构建哈希:$CHASH"
@@ -129,7 +143,7 @@ jobs:
             "$GITHUB_SHA" "$ACK_COMMIT" "$KLEAF_COMMIT" "$SCHEDULER" "$FLAVOR" > "$GITHUB_WORKSPACE/checks/inputs.txt"
 
       - name: 添加 BakaSU
-        if: ${{ !inputs.ack_only }}
+        if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
         run: |
           echo "开始安装 BakaSU..."
           cd "$CONFIG"
@@ -139,6 +153,38 @@ jobs:
         if: ${{ !inputs.ack_only }}
         run: |
           cd "$CONFIG/common"
+
+          if [[ "$PATCH_ONLY" == true ]]; then
+            # Preserve the original ordinary build below. The paired control
+            # must match all patch contexts on the pinned ACK without fuzz.
+            patch_dir="$GITHUB_WORKSPACE/kernel-patch/patches"
+            patches=(
+              drm_revert_valid_clones_check.patch
+              of_address_revert_3cell_support.patch
+              dwc3_revert_endpoint_allocation.patch
+              optimized_mem_operations.patch
+              file_struct_8bytes_align.patch
+              reduce_cache_pressure.patch
+              clear_page_16bytes_align.patch
+              unicode_bypass_fix_6.1+.patch
+            )
+            for name in "${patches[@]}"; do
+              file="$patch_dir/$name"
+              test -s "$file"
+              if [[ "$name" == clear_page_16bytes_align.patch ]]; then
+                sed 's/SYM_FUNC_START_PI(clear_page)/SYM_FUNC_START(__pi_clear_page)/' \
+                  "$file" > "$RUNNER_TEMP/$name"
+                file="$RUNNER_TEMP/$name"
+              fi
+              git apply --check "$file"
+              git apply "$file"
+              echo "Applied $name"
+            done
+            git diff --quiet -- kernel/sched include/linux/sched.h include/linux/sched/task.h kernel/fork.c
+            echo "kernel_patch_revision=$PATCH_REVISION" >> "$GITHUB_WORKSPACE/checks/inputs.txt"
+            echo "kernel_patch_count=${#patches[@]}" >> "$GITHUB_WORKSPACE/checks/inputs.txt"
+            exit 0
+          fi
 
           # 应用 6.1 LTS / Mi-Patch 回退补丁
           for patch_file in \
@@ -160,7 +206,7 @@ jobs:
           patch -p1 --forward < "../../kernel-patch/patches/unicode_bypass_fix_6.1+.patch"
 
       - name: 防格机补丁
-        if: ${{ !inputs.ack_only }}
+        if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
         run: |
           cd "$CONFIG"
           echo "Adding BBG..."
@@ -232,7 +278,7 @@ jobs:
       #     echo "[+] BBRv3 补丁已应用"
 
       - name: 检出本次运行提交中的调度器补丁与启动测试
-        if: inputs.ack_only || inputs.scheduler != 'cfs'
+        if: inputs.ack_only || inputs.kernel_patch_only || inputs.scheduler != 'cfs'
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -245,7 +291,7 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/experiment/patches/eevdf/apply.sh" "$GITHUB_WORKSPACE/$CONFIG/common" "$SCHEDULER"
 
       - name: 添加内核配置
-        if: ${{ !inputs.ack_only }}
+        if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
         run: |
           CONFIG_FILE="$CONFIG/common/arch/arm64/configs/gki_defconfig"
           cp "$CONFIG_FILE" "$CONFIG_FILE.orig"
@@ -282,7 +328,7 @@ jobs:
       #     set_config CONFIG_DEFAULT_TCP_CONG '"bbr3"'
 
       - name: 设置内核信息
-        if: ${{ !inputs.ack_only }}
+        if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -303,7 +349,7 @@ jobs:
           sed -i "/stable_scmversion_cmd/s/-maybe-dirty//g" ./build/kernel/kleaf/impl/stamp.bzl
 
       - name: 准备 Bazel defconfig fragment
-        if: ${{ !inputs.ack_only }}
+        if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
         run: |
           cd "$CONFIG"
 
@@ -334,7 +380,7 @@ jobs:
           test -s common/android/abi_gki_aarch64.stg
           test -s common/android/abi_gki_protected_exports_aarch64
           args=(--disk_cache="$BAZEL_CACHE_DIR" --lto=thin)
-          if [[ "$ACK_ONLY" != true ]]; then
+          if [[ "$FLAVOR" == custom ]]; then
             args+=(--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment)
           fi
 
@@ -373,15 +419,18 @@ jobs:
             echo "::error::实验内核意外启用了 BBRv3、Re-Kernel 或 BORE"
             exit 1
           fi
-          if [[ "$ACK_ONLY" != true ]]; then
+          if [[ "$FLAVOR" == custom ]]; then
             grep -qx 'CONFIG_KSU=y' "$cfg"
             grep -qx 'CONFIG_BBG=y' "$cfg"
+          elif grep -Eq '^CONFIG_(KSU|BBG)=[ym]$' "$cfg"; then
+            echo "::error::对照组意外启用 KSU 或 BBG" >&2
+            exit 1
           fi
           cd "$dist"
           sha256sum Image vmlinux abi.stg kernel_aarch64_Module.symvers > "$GITHUB_WORKSPACE/checks/SHA256SUMS"
 
-      - name: 在 arm64 QEMU 启动本次纯 ACK Image 并测试调度
-        if: inputs.ack_only
+      - name: 在 arm64 QEMU 启动本次对照 Image 并测试调度
+        if: inputs.ack_only || inputs.kernel_patch_only
         timeout-minutes: 12
         run: |
           set -euo pipefail
@@ -418,25 +467,30 @@ jobs:
             ${{ env.CONFIG }}/out/experiment/abi.stg
             ${{ env.CONFIG }}/out/experiment/kernel_aarch64_Module.symvers
 
+      - name: 设置 Kernel-Patch 对照包名
+        if: inputs.kernel_patch_only
+        run: echo "BOOTNAME=6.1.195-android14-11-kernel-patch-$SCHEDULER-${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+
       - name: 打包普通版 AnyKernel3
         if: ${{ !inputs.ack_only }}
         run: |
           cp "$CONFIG/out/experiment/Image" ./AnyKernel3/
           cd ./AnyKernel3
-          zip -r "../$BOOTNAME.zip" ./*
+          zip -qr "../$BOOTNAME.zip" ./*
+          unzip -p "../$BOOTNAME.zip" Image | cmp - Image
 
       - name: 上传普通版测试包
         if: ${{ !inputs.ack_only }}
         uses: actions/upload-artifact@v6
         with:
-          name: AnyKernel3-6.1.195-custom-${{ inputs.scheduler }}-${{ github.run_attempt }}
+          name: AnyKernel3-6.1.195-${{ env.FLAVOR }}-${{ inputs.scheduler }}-${{ github.run_attempt }}
           path: ${{ env.BOOTNAME }}.zip
           if-no-files-found: error
 
-      - name: 上传 ACK 测试镜像
-        if: inputs.ack_only
+      - name: 上传对照测试镜像
+        if: inputs.ack_only || inputs.kernel_patch_only
         uses: actions/upload-artifact@v6
         with:
-          name: Image-6.1.195-ack-${{ inputs.scheduler }}-${{ github.run_attempt }}
+          name: Image-6.1.195-${{ env.FLAVOR }}-${{ inputs.scheduler }}-${{ github.run_attempt }}
           path: ${{ env.CONFIG }}/out/experiment/Image
           if-no-files-found: error

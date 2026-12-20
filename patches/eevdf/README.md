@@ -10,7 +10,7 @@
 
 ## Actions 验证
 
-在普通版工作流选择本次评审分支，通过 `workflow_dispatch` 手动运行。对照与实验镜像使用相同参数单独构建。回退需要切回已验证的镜像。
+在普通版工作流选择本次评审分支，通过 `workflow_dispatch` 手动运行。下表默认 `kernel_patch_only=false`。对照与实验镜像使用相同参数单独构建。回退需要切回已验证的镜像。
 
 | ack_only | scheduler | 构建内容 | 成功时的测试产物 |
 | --- | --- | --- | --- |
@@ -20,6 +20,14 @@
 | false | cfs | 普通版及原私库补丁，对照 | AnyKernel3 |
 | false | eevdf | 普通版及原私库补丁，再加本目录的四个增量 | AnyKernel3 |
 | false | eevdf-nodefer | 普通版与原私库补丁，叠加关闭延迟出队的 EEVDF | AnyKernel3 |
+
+### 只叠加 Kernel-Patch 的对照
+
+[最新实机反馈](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7885407810)确认纯 ACK CFS 和 EEVDF 修订版都能到达第二屏，但未进入系统。下一轮以相同的私库补丁验证两者。
+
+在有私库访问权限的可信分支设置 `ack_only=false` 和 `kernel_patch_only=true`。分别选择 `scheduler=cfs` 与 `scheduler=eevdf`。如仅后者失败，再选择 `eevdf-nodefer`。两个布尔选项同时开启时，工作流在下载依赖前停止。
+
+该模式沿用原有私库来源，仅应用普通版的八份 Kernel-Patch 补丁及所选调度器。保持 ACK 的最终配置、版本和严格 ABI 检查，不运行 BakaSU、BBG 或自定义版本步骤。针对固定 ACK 中 `__pi_clear_page` 使用的宏，在临时副本修正补丁上下文后逐份严格应用。检查 `checks/inputs.txt` 中两次的 `kernel_patch_revision` 和 `kernel_patch_count`，修订不同时需先对齐输入。QEMU 启动通过后提供原始 Image 和 AnyKernel3。使用同一打包方式与启动组件作对照，勿将 Image 当作完整 boot 分区镜像。
 
 普通版使用原有的私库获取方式。请上游在审查后用可信分支运行，不向外部 fork 提供密钥。两组均停用 BBRv3 和 Re-Kernel，不自动发布。SUSFS 工作流不在本次范围。
 
@@ -39,8 +47,8 @@
 纯 ACK 通过 ABI 检查后，Actions 在单核和四核 arm64 QEMU 启动本次构建的 Image，核对 CPU 数、调度器类型及延迟出队配置。测试包含 12 个工作进程、CPU cgroup、迁核、变权、短睡、唤醒及 128 轮管道同步的跨进程 nice 和亲和性修改。串口输出保存在检查产物的 `checks/serial-*.log`。采样数可能为零，不能单凭循环次数推断覆盖了多少次延迟出队。QEMU 只运行最小用户态，未加载目标设备的厂商模块。
 
 1. 保留可恢复的已知正常镜像。匹配相同基线、页大小和打包方式。记录 Image 与打包后 boot 的摘要，避免用版本字符串区分。
-2. 已确认 CFS 能启动时，优先测 `eevdf-nodefer`。若也重启，停止重复尝试，优先排查两个 EEVDF 版本共有的存储、选取、抢占及厂商交互。
-3. 诊断版正常后再测 `eevdf`。若仅完整版失败，重点检查延迟睡眠、早醒、WALT 的 MVP 选取、RT 返回和迁核。保存能获取的 pstore、启动原因和上一轮串口日志。pstore 为空本身不能证明早期 panic。
+2. 先测带相同 Kernel-Patch 的 CFS 和 EEVDF。若两者仍不能进入系统，优先核对设备补丁、启动组件、厂商模块和日志。
+3. 若只有 EEVDF 失败，再用相同补丁的 `eevdf-nodefer` 诊断。若仅完整版失败，重点检查延迟睡眠、早醒、WALT 的 MVP 选取、RT 返回和迁核。保存能获取的 pstore、启动原因和上一轮串口日志。pstore 为空本身不能证明早期 panic。
 4. 两者能启动后继续下面的完整验收。普通版私库叠加需在上游单独验证。
 
 ## 验收记录
