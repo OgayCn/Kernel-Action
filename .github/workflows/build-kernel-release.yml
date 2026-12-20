@@ -1,5 +1,5 @@
 name: 6.1.195 调度器实验
-run-name: 6.1.195 / ${{ inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }}
+run-name: 6.1.195 / ${{ inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
 
 permissions:
   contents: read
@@ -27,6 +27,14 @@ on:
         description: '使用仓库内 Kernel-Patch 和所选调度器，无需私库，与 ack_only 互斥'
         type: boolean
         default: false
+      houji_cfs:
+        description: '小米 14 CFS 对照。tmpfs 补齐配置，trace 同时记录音频探测。需 kernel_patch_only'
+        type: choice
+        default: baseline
+        options:
+          - baseline
+          - tmpfs
+          - trace
       version:
         description: '自定义版本号后缀/留空默认lz'
         required: false
@@ -44,6 +52,7 @@ jobs:
       SCHEDULER: ${{ inputs.scheduler }}
       ACK_ONLY: ${{ inputs.ack_only }}
       PATCH_ONLY: ${{ inputs.kernel_patch_only }}
+      HOUJI_CFS: ${{ inputs.houji_cfs }}
       FLAVOR: ${{ inputs.ack_only && 'ack' || inputs.kernel_patch_only && 'kernel-patch' || 'custom' }}
       GOOGLE_SOURCE_URL: "https://android.googlesource.com"
       BAZEL_CACHE_DIR: ${{ github.workspace }}/.cache/bazel
@@ -61,6 +70,17 @@ jobs:
           fi
           [[ "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
           [[ "$VERSION" =~ ^[A-Za-z0-9._-]{0,32}$ ]]
+          case "$HOUJI_CFS" in
+            baseline) ;;
+            tmpfs|trace)
+              if [[ "$SCHEDULER" != cfs || "$PATCH_ONLY" != true ]]; then
+                echo "::error::小米 14 音频对照只支持 scheduler=cfs 和 kernel_patch_only=true"
+                exit 1
+              fi
+              echo "FLAVOR=kernel-patch-$HOUJI_CFS" >> "$GITHUB_ENV"
+              ;;
+            *) exit 1 ;;
+          esac
 
       - name: 初始化构建空间
         uses: easimon/maximize-build-space@master
@@ -89,7 +109,9 @@ jobs:
           ref: ${{ github.sha }}
           path: bundle
           persist-credentials: false
-          sparse-checkout: patches/kernel-patch
+          sparse-checkout: |
+            patches/kernel-patch
+            patches/houji
 
       - name: 核对设备补丁和打包工具
         if: inputs.kernel_patch_only
@@ -218,6 +240,22 @@ jobs:
           cat "../../kernel-patch/patches/clear_page_16bytes_align.patch" | sed -e 's/SYM_FUNC_START_PI(clear_page)/SYM_FUNC_START_PI(__pi_clear_page)/' | patch -p1 -F3 --forward
           echo "Unicode patches complete..."
           patch -p1 --forward < "../../kernel-patch/patches/unicode_bypass_fix_6.1+.patch"
+
+      - name: 补齐小米 14 CFS 的 TMPFS 配置，按需启用音频日志
+        if: inputs.houji_cfs != 'baseline'
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/bundle/patches/houji"
+          cd "$CONFIG/common"
+          cp "$src/houji.fragment" arch/arm64/configs/houji.fragment
+          if [[ "$HOUJI_CFS" == trace ]]; then
+            patch="$src/0001-houji-audio-trace.patch"
+            git apply --check --whitespace=error-all "$patch"
+            git apply --whitespace=error-all "$patch"
+            git diff --check -- drivers/base/dd.c drivers/nvmem/core.c sound/soc/soc-core.c
+          fi
+          git diff --exit-code -- kernel/sched kernel/fork.c include/linux/sched.h include/linux/sched/task.h
+          echo "houji_cfs=$HOUJI_CFS" >> "$GITHUB_WORKSPACE/checks/inputs.txt"
 
       - name: 防格机补丁
         if: ${{ !inputs.ack_only && !inputs.kernel_patch_only }}
@@ -396,6 +434,8 @@ jobs:
           args=(--disk_cache="$BAZEL_CACHE_DIR" --lto=thin)
           if [[ "$FLAVOR" == custom ]]; then
             args+=(--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment)
+          elif [[ "$HOUJI_CFS" != baseline ]]; then
+            args+=(--defconfig_fragment=//common:arch/arm64/configs/houji.fragment)
           fi
 
           # 该目标同时构建 Image、vmlinux 和模块，复制 ABI 报告后返回差异检测的退出码。
@@ -440,6 +480,11 @@ jobs:
             echo "::error::对照组意外启用 KSU 或 BBG" >&2
             exit 1
           fi
+          if [[ "$HOUJI_CFS" != baseline ]]; then
+            for symbol in TMPFS TMPFS_XATTR TMPFS_POSIX_ACL FS_POSIX_ACL OVERLAY_FS SND_SOC NVMEM; do
+              grep -qx "CONFIG_${symbol}=y" "$cfg"
+            done
+          fi
           cd "$dist"
           sha256sum Image vmlinux abi.stg kernel_aarch64_Module.symvers > "$GITHUB_WORKSPACE/checks/SHA256SUMS"
 
@@ -483,7 +528,7 @@ jobs:
 
       - name: 设置 Kernel-Patch 对照包名
         if: inputs.kernel_patch_only
-        run: echo "BOOTNAME=6.1.195-android14-11-kernel-patch-$SCHEDULER-${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+        run: echo "BOOTNAME=6.1.195-android14-11-$FLAVOR-$SCHEDULER-${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
 
       - name: 打包普通版 AnyKernel3
         if: ${{ !inputs.ack_only }}

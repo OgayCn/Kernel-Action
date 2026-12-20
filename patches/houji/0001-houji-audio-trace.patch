@@ -1,0 +1,355 @@
+diff --git a/drivers/base/dd.c b/drivers/base/dd.c
+index e61bdfa..0591882 100644
+--- a/drivers/base/dd.c
++++ b/drivers/base/dd.c
+@@ -22,6 +22,7 @@
+ #include <linux/dma-map-ops.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/kthread.h>
+ #include <linux/wait.h>
+ #include <linux/async.h>
+@@ -559,6 +560,26 @@ static int call_driver_probe(struct device *dev, struct device_driver *drv)
+ 	else if (drv->probe)
+ 		ret = drv->probe(dev);
+ 
++	/* Record the driver's result before really_probe() translates it. */
++	if (dev->of_node && !strcmp(drv->name, "pineapple-asoc-snd")) {
++		struct device_node *np = dev->of_node;
++		u32 wsa = 0;
++		int err = of_property_read_u32(np, "qcom,wsa-max-devs", &wsa);
++
++		dev_notice_once(dev,
++			"HOUJI_AUDIO dt node=%pOF wsa_ret=%d wsa=%u codecs=%d names=%d model=%d sku=%d routes=%d\n",
++			np, err, wsa, of_property_count_u32_elems(np, "asoc-codec"),
++			of_property_count_strings(np, "asoc-codec-names"),
++			of_property_count_strings(np, "qcom,model"),
++			of_property_count_strings(np, "qcom,sku-model"),
++			of_property_count_strings(np, "qcom,audio-routing"));
++		if (ret)
++			dev_notice_ratelimited(dev, "HOUJI_AUDIO probe node=%pOF ret=%d\n",
++					       np, ret);
++		else
++			dev_notice(dev, "HOUJI_AUDIO probe node=%pOF ret=0\n", np);
++	}
++
+ 	switch (ret) {
+ 	case 0:
+ 		break;
+diff --git a/drivers/nvmem/core.c b/drivers/nvmem/core.c
+index a3ab482..a789338 100644
+--- a/drivers/nvmem/core.c
++++ b/drivers/nvmem/core.c
+@@ -1226,6 +1226,7 @@ struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id)
+ 	struct nvmem_device *nvmem;
+ 	struct nvmem_cell_entry *cell_entry;
+ 	struct nvmem_cell *cell;
++	bool audio = id && !strcmp(id, "adsp_variant");
+ 	int index = 0;
+ 
+ 	/* if cell name exists, find index to the name */
+@@ -1233,16 +1234,26 @@ struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id)
+ 		index = of_property_match_string(np, "nvmem-cell-names", id);
+ 
+ 	cell_np = of_parse_phandle(np, "nvmem-cells", index);
+-	if (!cell_np)
++	if (!cell_np) {
++		if (audio)
++			pr_notice_ratelimited("HOUJI_AUDIO nvmem node=%pOF stage=%s index=%d ret=%d\n",
++					      np, index < 0 ? "name" : "phandle", index, -ENOENT);
+ 		return ERR_PTR(-ENOENT);
++	}
+ 
+ 	nvmem_np = of_get_parent(cell_np);
+ 	if (!nvmem_np) {
++		if (audio)
++			pr_notice_ratelimited("HOUJI_AUDIO nvmem stage=parent cell=%pOF ret=%d\n",
++					      cell_np, -EINVAL);
+ 		of_node_put(cell_np);
+ 		return ERR_PTR(-EINVAL);
+ 	}
+ 
+ 	nvmem = __nvmem_device_get(nvmem_np, device_match_of_node);
++	if (audio)
++		pr_notice_ratelimited("HOUJI_AUDIO nvmem stage=provider cell=%pOF provider=%pOF ret=%d\n",
++				      cell_np, nvmem_np, PTR_ERR_OR_ZERO(nvmem));
+ 	of_node_put(nvmem_np);
+ 	if (IS_ERR(nvmem)) {
+ 		of_node_put(cell_np);
+@@ -1250,6 +1261,9 @@ struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id)
+ 	}
+ 
+ 	cell_entry = nvmem_find_cell_entry_by_node(nvmem, cell_np);
++	if (audio && !cell_entry)
++		pr_notice_ratelimited("HOUJI_AUDIO nvmem stage=cell cell=%pOF ret=%d\n",
++				      cell_np, -ENOENT);
+ 	of_node_put(cell_np);
+ 	if (!cell_entry) {
+ 		__nvmem_device_put(nvmem);
+@@ -1291,7 +1305,11 @@ struct nvmem_cell *nvmem_cell_get(struct device *dev, const char *id)
+ 	if (!id)
+ 		return ERR_PTR(-EINVAL);
+ 
+-	return nvmem_cell_get_from_lookup(dev, id);
++	cell = nvmem_cell_get_from_lookup(dev, id);
++	if (!strcmp(id, "adsp_variant"))
++		dev_notice_ratelimited(dev, "HOUJI_AUDIO nvmem stage=lookup ret=%d\n",
++				       PTR_ERR_OR_ZERO(cell));
++	return cell;
+ }
+ EXPORT_SYMBOL_GPL(nvmem_cell_get);
+ 
+@@ -1460,6 +1478,10 @@ void *nvmem_cell_read(struct nvmem_cell *cell, size_t *len)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	rc = __nvmem_cell_read(nvmem, cell->entry, buf, len, cell->id);
++	if (cell->id && !strcmp(cell->id, "adsp_variant"))
++		dev_notice_ratelimited(&nvmem->dev,
++				       "HOUJI_AUDIO nvmem stage=read bytes=%d ret=%d\n",
++				       cell->entry->bytes, rc);
+ 	if (rc) {
+ 		kfree(buf);
+ 		return ERR_PTR(rc);
+diff --git a/sound/soc/soc-core.c b/sound/soc/soc-core.c
+index 8e833de..3917f6b 100644
+--- a/sound/soc/soc-core.c
++++ b/sound/soc/soc-core.c
+@@ -824,6 +824,24 @@ struct snd_soc_dai *snd_soc_find_dai_with_mutex(
+ }
+ EXPORT_SYMBOL_GPL(snd_soc_find_dai_with_mutex);
+ 
++static bool houji_audio_card(struct snd_soc_card *card)
++{
++	struct device *dev = card->dev;
++
++	return dev && dev->of_node && (!strcmp(dev_driver_string(dev), "pineapple-asoc-snd") ||
++		       of_device_is_compatible(dev->of_node, "qcom,pineapple-asoc-snd"));
++}
++
++static void houji_missing_component(struct snd_soc_card *card, const char *kind,
++				    const char *link, struct snd_soc_dai_link_component *dlc)
++{
++	if (houji_audio_card(card))
++		dev_notice_ratelimited(card->dev,
++			"HOUJI_AUDIO missing kind=%s link=%s name=%s node=%pOF dai=%s ret=%d\n",
++			kind, link ?: "-", dlc->name ?: "-", dlc->of_node,
++			dlc->dai_name ?: "-", -EPROBE_DEFER);
++}
++
+ static int soc_dai_link_sanity_check(struct snd_soc_card *card,
+ 				     struct snd_soc_dai_link *link)
+ {
+@@ -853,6 +871,7 @@ static int soc_dai_link_sanity_check(struct snd_soc_card *card,
+ 		 * component list.
+ 		 */
+ 		if (!soc_find_component(codec)) {
++			houji_missing_component(card, "codec", link->name, codec);
+ 			dev_dbg(card->dev,
+ 				"ASoC: codec component %s not found for link %s\n",
+ 				codec->name, link->name);
+@@ -878,6 +897,7 @@ static int soc_dai_link_sanity_check(struct snd_soc_card *card,
+ 		 * component list.
+ 		 */
+ 		if (!soc_find_component(platform)) {
++			houji_missing_component(card, "platform", link->name, platform);
+ 			dev_dbg(card->dev,
+ 				"ASoC: platform component %s not found for link %s\n",
+ 				platform->name, link->name);
+@@ -904,6 +924,7 @@ static int soc_dai_link_sanity_check(struct snd_soc_card *card,
+ 		 */
+ 		if ((cpu->of_node || cpu->name) &&
+ 		    !soc_find_component(cpu)) {
++			houji_missing_component(card, "cpu", link->name, cpu);
+ 			dev_dbg(card->dev,
+ 				"ASoC: cpu component %s not found for link %s\n",
+ 				cpu->name, link->name);
+@@ -997,6 +1018,7 @@ int snd_soc_add_pcm_runtime(struct snd_soc_card *card,
+ 	for_each_link_cpus(dai_link, i, cpu) {
+ 		asoc_rtd_to_cpu(rtd, i) = snd_soc_find_dai(cpu);
+ 		if (!asoc_rtd_to_cpu(rtd, i)) {
++			houji_missing_component(card, "cpu-dai", dai_link->name, cpu);
+ 			dev_info(card->dev, "ASoC: CPU DAI %s not registered\n",
+ 				 cpu->dai_name);
+ 			goto _err_defer;
+@@ -1008,6 +1030,7 @@ int snd_soc_add_pcm_runtime(struct snd_soc_card *card,
+ 	for_each_link_codecs(dai_link, i, codec) {
+ 		asoc_rtd_to_codec(rtd, i) = snd_soc_find_dai(codec);
+ 		if (!asoc_rtd_to_codec(rtd, i)) {
++			houji_missing_component(card, "codec-dai", dai_link->name, codec);
+ 			dev_info(card->dev, "ASoC: CODEC DAI %s not registered\n",
+ 				 codec->dai_name);
+ 			goto _err_defer;
+@@ -1540,8 +1563,10 @@ static int soc_bind_aux_dev(struct snd_soc_card *card)
+ 	for_each_card_pre_auxs(card, i, aux) {
+ 		/* codecs, usually analog devices */
+ 		component = soc_find_component(&aux->dlc);
+-		if (!component)
++		if (!component) {
++			houji_missing_component(card, "aux", NULL, &aux->dlc);
+ 			return -EPROBE_DEFER;
++		}
+ 
+ 		/* for snd_soc_component_init() */
+ 		snd_soc_component_set_aux(component, aux);
+@@ -1941,6 +1966,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	struct snd_soc_pcm_runtime *rtd;
+ 	struct snd_soc_component *component;
+ 	struct snd_soc_dai_link *dai_link;
++	const char *stage;
+ 	int ret, i;
+ 
+ 	mutex_lock(&client_mutex);
+@@ -1952,6 +1978,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	soc_check_tplg_fes(card);
+ 
+ 	/* bind aux_devs too */
++	stage = "soc_bind_aux_dev";
+ 	ret = soc_bind_aux_dev(card);
+ 	if (ret < 0)
+ 		goto probe_end;
+@@ -1959,12 +1986,14 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	/* add predefined DAI links to the list */
+ 	card->num_rtd = 0;
+ 	for_each_card_prelinks(card, i, dai_link) {
++		stage = "snd_soc_add_pcm_runtime";
+ 		ret = snd_soc_add_pcm_runtime(card, dai_link);
+ 		if (ret < 0)
+ 			goto probe_end;
+ 	}
+ 
+ 	/* card bind complete so register a sound card */
++	stage = "snd_card_new";
+ 	ret = snd_card_new(card->dev, SNDRV_DEFAULT_IDX1, SNDRV_DEFAULT_STR1,
+ 			card->owner, 0, &card->snd_card);
+ 	if (ret < 0) {
+@@ -1978,22 +2007,26 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 
+ 	soc_resume_init(card);
+ 
++	stage = "snd_soc_dapm_new_controls";
+ 	ret = snd_soc_dapm_new_controls(&card->dapm, card->dapm_widgets,
+ 					card->num_dapm_widgets);
+ 	if (ret < 0)
+ 		goto probe_end;
+ 
++	stage = "snd_soc_dapm_new_controls";
+ 	ret = snd_soc_dapm_new_controls(&card->dapm, card->of_dapm_widgets,
+ 					card->num_of_dapm_widgets);
+ 	if (ret < 0)
+ 		goto probe_end;
+ 
+ 	/* initialise the sound card only once */
++	stage = "snd_soc_card_probe";
+ 	ret = snd_soc_card_probe(card);
+ 	if (ret < 0)
+ 		goto probe_end;
+ 
+ 	/* probe all components used by DAI links on this card */
++	stage = "soc_probe_link_components";
+ 	ret = soc_probe_link_components(card);
+ 	if (ret < 0) {
+ 		dev_err(card->dev,
+@@ -2002,6 +2035,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	}
+ 
+ 	/* probe auxiliary components */
++	stage = "soc_probe_aux_devices";
+ 	ret = soc_probe_aux_devices(card);
+ 	if (ret < 0) {
+ 		dev_err(card->dev,
+@@ -2010,6 +2044,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	}
+ 
+ 	/* probe all DAI links on this card */
++	stage = "soc_probe_link_dais";
+ 	ret = soc_probe_link_dais(card);
+ 	if (ret < 0) {
+ 		dev_err(card->dev,
+@@ -2018,6 +2053,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	}
+ 
+ 	for_each_card_rtds(card, rtd) {
++		stage = "soc_init_pcm_runtime";
+ 		ret = soc_init_pcm_runtime(card, rtd);
+ 		if (ret < 0)
+ 			goto probe_end;
+@@ -2026,11 +2062,13 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	snd_soc_dapm_link_dai_widgets(card);
+ 	snd_soc_dapm_connect_dai_link_widgets(card);
+ 
++	stage = "snd_soc_add_card_controls";
+ 	ret = snd_soc_add_card_controls(card, card->controls,
+ 					card->num_controls);
+ 	if (ret < 0)
+ 		goto probe_end;
+ 
++	stage = "snd_soc_dapm_add_routes";
+ 	ret = snd_soc_dapm_add_routes(&card->dapm, card->dapm_routes,
+ 				      card->num_dapm_routes);
+ 	if (ret < 0) {
+@@ -2046,6 +2084,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 		}
+ 	}
+ 
++	stage = "snd_soc_dapm_add_routes";
+ 	ret = snd_soc_dapm_add_routes(&card->dapm, card->of_dapm_routes,
+ 				      card->num_of_dapm_routes);
+ 	if (ret < 0)
+@@ -2066,6 +2105,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 		/* multiple components in the string separated by space, */
+ 		/* but the string collision (identical string) check might */
+ 		/* not work correctly */
++		stage = "snd_component_add";
+ 		ret = snd_component_add(card->snd_card, card->components);
+ 		if (ret < 0) {
+ 			dev_err(card->dev, "ASoC: %s snd_component_add() failed: %d\n",
+@@ -2074,6 +2114,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 		}
+ 	}
+ 
++	stage = "snd_soc_card_late_probe";
+ 	ret = snd_soc_card_late_probe(card);
+ 	if (ret < 0)
+ 		goto probe_end;
+@@ -2081,6 +2122,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	snd_soc_dapm_new_widgets(card);
+ 	snd_soc_card_fixup_controls(card);
+ 
++	stage = "snd_card_register";
+ 	ret = snd_card_register(card->snd_card);
+ 	if (ret < 0) {
+ 		dev_err(card->dev, "ASoC: failed to register soundcard %d\n",
+@@ -2098,6 +2140,13 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 			pinctrl_pm_select_sleep_state(component->dev);
+ 
+ probe_end:
++	if (houji_audio_card(card)) {
++		if (ret < 0)
++			dev_notice_ratelimited(card->dev,
++				"HOUJI_AUDIO bind stage=%s ret=%d\n", stage, ret);
++		else
++			dev_notice(card->dev, "HOUJI_AUDIO bind stage=registered ret=0\n");
++	}
+ 	if (ret < 0)
+ 		soc_cleanup_card_resources(card);
+ 
+@@ -2731,6 +2780,10 @@ int snd_soc_of_parse_card_name(struct snd_soc_card *card,
+ 	np = card->dev->of_node;
+ 
+ 	ret = of_property_read_string_index(np, propname, 0, &card->name);
++	if (houji_audio_card(card))
++		dev_notice_ratelimited(card->dev,
++				       "HOUJI_AUDIO model prop=%s ret=%d present=%d\n",
++				       propname, ret, !!card->name);
+ 	/*
+ 	 * EINVAL means the property does not exist. This is fine providing
+ 	 * card->name was previously set, which is checked later in
+@@ -3531,6 +3584,7 @@ static int __init snd_soc_init(void)
+ {
+ 	int ret;
+ 
++	pr_notice("HOUJI_AUDIO trace=1\n");
+ 	snd_soc_debugfs_init();
+ 	ret = snd_soc_util_init();
+ 	if (ret)

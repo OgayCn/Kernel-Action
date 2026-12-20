@@ -12,6 +12,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef TEST_TMPFS
+#include <stdint.h>
+#include <sys/xattr.h>
+#endif
 
 static void stop(int ok)
 {
@@ -28,6 +32,32 @@ static void check(int ok, const char *msg)
 		stop(0);
 	}
 }
+
+#ifdef TEST_TMPFS
+static void test_tmpfs(void)
+{
+	/* Linux xattr ACL v2, little-endian arm64, three base entries. */
+	const struct {
+		uint32_t version;
+		struct { uint16_t tag, perm; uint32_t id; } entry[3];
+	} acl = { 2, {{1, 7, UINT32_MAX}, {4, 5, UINT32_MAX}, {32, 0, UINT32_MAX}} };
+	unsigned char buf[sizeof(acl)];
+	const char *dir = "/tmpfs";
+	const char *attr = "trusted.houji";
+	const char *def = "system.posix_acl_default";
+
+	check(!mkdir(dir, 0700), "mkdir tmpfs");
+	check(!mount("tmpfs", dir, "tmpfs", 0, "size=1M"), "mount tmpfs");
+	check(!setxattr(dir, attr, "ok", 2, 0), "set trusted xattr");
+	check(getxattr(dir, attr, buf, sizeof(buf)) == 2 && !memcmp(buf, "ok", 2),
+	      "read trusted xattr");
+	check(!setxattr(dir, def, &acl, sizeof(acl), 0), "set default ACL");
+	check(getxattr(dir, def, buf, sizeof(buf)) == (ssize_t)sizeof(acl) &&
+	      !memcmp(buf, &acl, sizeof(acl)), "read default ACL");
+	check(!umount(dir), "umount tmpfs");
+	puts("TMPFS_XATTR_ACL_PASS");
+}
+#endif
 
 static void write_file(const char *path, const char *text)
 {
@@ -113,6 +143,9 @@ int main(void)
 	puts("\nSCHED_SMOKE_INIT");
 	check(mount("proc", "/proc", "proc", 0, NULL) == 0, "mount proc");
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs");
+#ifdef TEST_TMPFS
+	test_tmpfs();
+#endif
 	n = sysconf(_SC_NPROCESSORS_ONLN);
 	printf("SCHED_SMOKE_CPUS=%d\n", n);
 	check(n > 0, "cpu count");

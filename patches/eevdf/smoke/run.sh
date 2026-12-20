@@ -9,7 +9,12 @@ source_dir=$(cd "$(dirname "$0")" && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/root"/{dev,proc,sys,cg}
-aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o "$tmp/root/init"
+options=()
+loglevel=5
+case "${HOUJI_CFS:-baseline}" in
+    tmpfs|trace) options+=(-DTEST_TMPFS); loglevel=6 ;;
+esac
+aarch64-linux-gnu-gcc "${options[@]}" -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o "$tmp/root/init"
 (
     cd "$tmp/root"
     sudo mknod -m 600 dev/console c 5 1
@@ -22,7 +27,7 @@ timeout --kill-after=10s 240s qemu-system-aarch64 \
     -machine virt,gic-version=3 -cpu cortex-a57 -accel tcg,thread=multi \
     -smp "$cpus" -m 2048 -nodefaults -nic none -no-reboot -display none -monitor none -serial stdio \
     -kernel "$image" -initrd "$tmp/initrd.gz" \
-    -append 'earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 loglevel=5 panic=1 rdinit=/init' \
+    -append "earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 loglevel=$loglevel panic=1 rdinit=/init" \
     > "$log" 2>&1 || rc=$?
 tail -110 "$log"
 if (( rc != 0 )) || grep -Eq 'Kernel panic|BUG:|Oops:|WARNING: CPU:|SCHED_SMOKE_FAIL|Unable to handle kernel|soft lockup|rcu.*stall|KASAN:|UBSAN:' "$log"; then
@@ -34,3 +39,12 @@ grep -Eq "^SCHED_SMOKE_ENGINE=$engine[[:space:]]*$" "$log"
 grep -Fq 'SCHED_SMOKE_REMOTE_UPDATES=128' "$log"
 grep -Fq 'SCHED_SMOKE_WORKERS=12' "$log"
 grep -Fq 'SCHED_SMOKE_PASS' "$log"
+if (( ${#options[@]} )); then
+    grep -Fq 'TMPFS_XATTR_ACL_PASS' "$log"
+    if [[ "$HOUJI_CFS" == trace ]]; then
+        grep -Fq 'HOUJI_AUDIO trace=1' "$log"
+    elif grep -Fq 'HOUJI_AUDIO trace=1' "$log"; then
+        echo "::error::Unexpected trace in TMPFS control"
+        exit 1
+    fi
+fi
