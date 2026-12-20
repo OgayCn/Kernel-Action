@@ -11,6 +11,11 @@ on:
         description: '自定义版本号后缀/留空默认lz'
         required: false
         type: string
+      benchmark:
+        description: '受控 A/B 实验：固定构建元数据、关闭 Re-Kernel 并跳过 Release'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build-kernel:
@@ -46,11 +51,19 @@ jobs:
           cp -r AnyKernel3 ../
 
       - name: 配置环境变量
+        env:
+          BENCHMARK_MODE: ${{ inputs.benchmark }}
         run: |
-          CHASH=$(date +%s%N | sha1sum | cut -c1-12)
+          if [ "$BENCHMARK_MODE" = "true" ]; then
+            CHASH="ab1200000000"
+            TIMESTAMP="Sat Dec 19 11:36:25 UTC 2026"
+            echo "受控 A/B 实验：固定构建元数据"
+          else
+            CHASH=$(date +%s%N | sha1sum | cut -c1-12)
+            TIMESTAMP=$(date -u '+%a %b %e %T %Z %Y')
+          fi
           echo "本次构建哈希:$CHASH"
           echo "BOOTHASH=$CHASH" >> $GITHUB_ENV
-          TIMESTAMP=$(date -u '+%a %b %e %T %Z %Y')
           echo "TIMESTAMP=$TIMESTAMP" >> $GITHUB_ENV
 
       - name: 安装环境依赖
@@ -86,11 +99,35 @@ jobs:
           $GITHUB_WORKSPACE/./git-repo/repo init --depth=1 -u $GOOGLE_SOURCE_URL/kernel/manifest -b common-android14-6.1-lts --repo-rev=v2.16
           $GITHUB_WORKSPACE/./git-repo/repo --trace sync -c -j$(nproc --all) --no-tags --fail-fast
 
+      - name: 记录内核源码修订
+        run: |
+          cd "$CONFIG"
+          echo "=== Pinned manifest snapshot (repo manifest -r) ==="
+          $GITHUB_WORKSPACE/./git-repo/repo manifest -r
+          echo "=== Key repository HEADs before local patches ==="
+          for repo in common build/kernel prebuilts/clang/host/linux-x86; do
+            if [ -d "$repo/.git" ]; then
+              printf '%s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)"
+            fi
+          done
+
       - name: 添加 BakaSU
         run: |
           echo "开始安装 BakaSU..."
           cd "$CONFIG"
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+
+      - name: 记录外部依赖修订
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          for repo in SukiSU_patch kernel-patch susfs4ksu; do
+            if [ -d "$repo/.git" ]; then
+              printf '%s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)"
+            fi
+          done
+          if [ -d "$CONFIG/KernelSU/.git" ]; then
+            printf 'BakaSU/KernelSU %s\n' "$(git -C "$CONFIG/KernelSU" rev-parse HEAD)"
+          fi
 
       - name: 应用内核补丁
         run: |
@@ -176,6 +213,8 @@ jobs:
             sed -i '/#include <linux\/kprobes.h>/a #include <linux/seq_file.h>' common/drivers/rekernel/rekernel_binder.c
 
       - name: 添加内核配置
+        env:
+          BENCHMARK_MODE: ${{ inputs.benchmark }}
         run: |
           CONFIG_FILE="$CONFIG/common/arch/arm64/configs/gki_defconfig"
           cp "$CONFIG_FILE" "$CONFIG_FILE.orig"
@@ -203,8 +242,10 @@ jobs:
           echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> "$CONFIG_FILE"
           echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> "$CONFIG_FILE"
           
-          grep -q '^CONFIG_REKERNEL=y$' "$CONFIG_FILE" || echo "CONFIG_REKERNEL=y" >> "$CONFIG_FILE"
-          grep -q '^CONFIG_REKERNEL_NETWORK=y$' "$CONFIG_FILE" || echo "CONFIG_REKERNEL_NETWORK=y" >> "$CONFIG_FILE"
+          if [ "$BENCHMARK_MODE" != "true" ]; then
+            grep -q '^CONFIG_REKERNEL=y$' "$CONFIG_FILE" || echo "CONFIG_REKERNEL=y" >> "$CONFIG_FILE"
+            grep -q '^CONFIG_REKERNEL_NETWORK=y$' "$CONFIG_FILE" || echo "CONFIG_REKERNEL_NETWORK=y" >> "$CONFIG_FILE"
+          fi
 
           echo "Remove check_defconfig..."
           sed -i 's/check_defconfig//' $CONFIG/common/build.config.gki
@@ -310,6 +351,7 @@ jobs:
             *.zip
 
   trigger-release:
+    if: ${{ !inputs.benchmark }}
     runs-on: ubuntu-24.04
     needs:
       - build-kernel
