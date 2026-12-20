@@ -1,5 +1,5 @@
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index 5f34edb..69b01f5 100644
+index a84376d..d48e0e8 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
 @@ -252,7 +252,7 @@ void sched_core_enqueue(struct rq *rq, struct task_struct *p)
@@ -138,7 +138,7 @@ index 5f34edb..69b01f5 100644
  		ttwu_do_wakeup(rq, p, wake_flags, &rf);
  		ret = 1;
  	}
-@@ -6734,9 +6800,6 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+@@ -6739,9 +6805,6 @@ static void __sched notrace __schedule(unsigned int sched_mode)
  				!(prev_state & TASK_NOLOAD) &&
  				!(prev_state & TASK_FROZEN);
  
@@ -148,7 +148,7 @@ index 5f34edb..69b01f5 100644
  			/*
  			 * __schedule()			ttwu()
  			 *   prev_state = prev->state;    if (p->on_rq && ...)
-@@ -6748,7 +6811,7 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+@@ -6753,7 +6816,7 @@ static void __sched notrace __schedule(unsigned int sched_mode)
  			 *
  			 * After this, schedule() must not care about p->state any more.
  			 */
@@ -157,7 +157,7 @@ index 5f34edb..69b01f5 100644
  
  			if (prev->in_iowait) {
  				atomic_inc(&rq->nr_iowait);
-@@ -6792,7 +6855,8 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+@@ -6797,7 +6860,8 @@ static void __sched notrace __schedule(unsigned int sched_mode)
  
  		migrate_disable_switch(rq, prev);
  		psi_account_irqtime(rq, prev, next);
@@ -167,7 +167,7 @@ index 5f34edb..69b01f5 100644
  
  		trace_sched_switch(sched_mode & SM_MASK_PREEMPT, prev, next, prev_state);
  
-@@ -7231,6 +7295,8 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
+@@ -7236,6 +7300,8 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
  		queue_flag &= ~DEQUEUE_MOVE;
  
  	prev_class = p->sched_class;
@@ -176,7 +176,7 @@ index 5f34edb..69b01f5 100644
  	queued = task_on_rq_queued(p);
  	running = task_current(rq, p);
  	if (queued)
-@@ -7946,6 +8012,8 @@ change:
+@@ -7951,6 +8017,8 @@ change:
  			queue_flags &= ~DEQUEUE_MOVE;
  	}
  
@@ -185,7 +185,7 @@ index 5f34edb..69b01f5 100644
  	queued = task_on_rq_queued(p);
  	running = task_current(rq, p);
  	if (queued)
-@@ -10634,6 +10702,8 @@ void sched_move_task(struct task_struct *tsk)
+@@ -10639,6 +10707,8 @@ void sched_move_task(struct task_struct *tsk)
  	rq = task_rq_lock(tsk, &rf);
  	update_rq_clock(rq);
  
@@ -195,7 +195,7 @@ index 5f34edb..69b01f5 100644
  	queued = task_on_rq_queued(tsk);
  
 diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
-index 905774b..107a38d 100644
+index 359a49b..04f5281 100644
 --- a/kernel/sched/debug.c
 +++ b/kernel/sched/debug.c
 @@ -627,6 +627,8 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
@@ -211,18 +211,18 @@ index 905774b..107a38d 100644
  
  	PN(se.exec_start);
  	PN(se.vruntime);
-+	if (p->se.eevdf) {
++	if (eevdf_state(&p->se)) {
 +		SEQ_printf(m, "%-45s:%21llu\n", "eevdf.deadline",
-+			   READ_ONCE(p->se.eevdf->deadline));
++			   READ_ONCE(eevdf_state(&p->se)->deadline));
 +		SEQ_printf(m, "%-45s:%21llu\n", "eevdf.slice",
-+			   READ_ONCE(p->se.eevdf->slice));
++			   READ_ONCE(eevdf_state(&p->se)->slice));
 +		SEQ_printf(m, "%-45s:%21d\n", "eevdf.delayed", task_delayed(p));
 +	}
  	PN(se.sum_exec_runtime);
  
  	nr_switches = p->nvcsw + p->nivcsw;
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index 7e06598..c8d71ee 100644
+index a1fb419..b19283b 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
 @@ -2192,7 +2192,7 @@ static void update_numa_stats(struct task_numa_env *env,
@@ -239,7 +239,7 @@ index 7e06598..c8d71ee 100644
  
  	check_schedstat_required();
 -	update_stats_enqueue_fair(cfs_rq, se, flags);
-+	if (!se->eevdf->sched_delayed)
++	if (!eevdf_state(se)->sched_delayed)
 +		update_stats_enqueue_fair(cfs_rq, se, flags);
  	check_spread(cfs_rq, se);
  	if (!curr)
@@ -254,8 +254,8 @@ index 7e06598..c8d71ee 100644
 +/* Called with the rq lock. Queued weight stays in the EEVDF average. */
 +static void set_entity_delayed(struct sched_entity *se, bool delayed)
 +{
-+	WARN_ON_ONCE(se->eevdf->sched_delayed == delayed);
-+	WRITE_ONCE(se->eevdf->sched_delayed, delayed);
++	WARN_ON_ONCE(eevdf_state(se)->sched_delayed == delayed);
++	WRITE_ONCE(eevdf_state(se)->sched_delayed, delayed);
 +	if (!entity_is_task(se))
 +		return;
 +
@@ -303,7 +303,7 @@ index 7e06598..c8d71ee 100644
  	se_update_runnable(se);
  
 -	update_stats_dequeue_fair(cfs_rq, se, flags);
-+	if (!se->eevdf->sched_delayed)
++	if (!eevdf_state(se)->sched_delayed)
 +		update_stats_dequeue_fair(cfs_rq, se, flags);
  
  	update_entity_lag(cfs_rq, se);
@@ -314,8 +314,8 @@ index 7e06598..c8d71ee 100644
  
 +	if (flags & DEQUEUE_DELAYED) {
 +		set_entity_delayed(se, false);
-+		if (se->eevdf->vlag > 0)
-+			se->eevdf->vlag = 0;
++		if (eevdf_state(se)->vlag > 0)
++			eevdf_state(se)->vlag = 0;
 +	}
 +
  	if (cfs_rq->nr_running == 0)
@@ -331,11 +331,11 @@ index 7e06598..c8d71ee 100644
 +	WARN_ON_ONCE(!se->on_rq);
 +	update_curr(cfs_rq);
 +	update_entity_lag(cfs_rq, se);
-+	if (se->eevdf->vlag > 0) {
++	if (eevdf_state(se)->vlag > 0) {
 +		cfs_rq->nr_running--;
 +		if (se != cfs_rq->curr)
 +			__dequeue_entity(cfs_rq, se);
-+		se->eevdf->vlag = 0;
++		eevdf_state(se)->vlag = 0;
 +		place_entity(cfs_rq, se, 0);
 +		if (se != cfs_rq->curr)
 +			__enqueue_entity(cfs_rq, se);
@@ -348,7 +348,7 @@ index 7e06598..c8d71ee 100644
  
  void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 @@ -5517,6 +5587,8 @@ static bool eevdf_valid_hint(struct cfs_rq *cfs_rq, struct sched_entity *se)
- 	       !se->eevdf->sched_delayed && entity_eligible(cfs_rq, se);
+ 	       !eevdf_state(se)->sched_delayed && entity_eligible(cfs_rq, se);
  }
  
 +static void dequeue_entities(struct rq *rq, struct sched_entity *se, int flags);
@@ -360,12 +360,12 @@ index 7e06598..c8d71ee 100644
  	trace_android_rvh_pick_next_entity(cfs_rq, curr, &hint);
  	se = pick_eevdf(cfs_rq);
  	/* A delayed winner must be retired even if a hint was supplied. */
--	if (se && !se->eevdf->sched_delayed) {
+-	if (se && !eevdf_state(se)->sched_delayed) {
 -		if (eevdf_valid_hint(cfs_rq, hint))
 -			return hint;
 -		if (eevdf_valid_hint(cfs_rq, cfs_rq->next))
 -			return cfs_rq->next;
-+	if (se && se->eevdf->sched_delayed) {
++	if (se && eevdf_state(se)->sched_delayed) {
 +		dequeue_entities(rq_of(cfs_rq), se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 +		/* The task may already be on another CPU. Restart at root. */
 +		return NULL;
@@ -382,7 +382,7 @@ index 7e06598..c8d71ee 100644
  
  	if (prev->on_rq) {
 -		update_stats_wait_start_fair(cfs_rq, prev);
-+		if (!prev->eevdf->sched_delayed)
++		if (!eevdf_state(prev)->sched_delayed)
 +			update_stats_wait_start_fair(cfs_rq, prev);
  		/* Put 'current' back into the tree. */
  		__enqueue_entity(cfs_rq, prev);
@@ -393,7 +393,7 @@ index 7e06598..c8d71ee 100644
  
 -		dequeue_entity(qcfs_rq, se, DEQUEUE_SLEEP);
 +		dequeue_entity(qcfs_rq, se, DEQUEUE_SLEEP |
-+			       (se->eevdf->sched_delayed ? DEQUEUE_DELAYED : 0));
++			       (eevdf_state(se)->sched_delayed ? DEQUEUE_DELAYED : 0));
  
  		if (cfs_rq_is_idle(group_cfs_rq(se)))
  			idle_task_delta = cfs_rq->h_nr_running;
@@ -423,7 +423,7 @@ index 7e06598..c8d71ee 100644
  
 -		if (se->on_rq)
 +		if (se->on_rq) {
-+			if (se->eevdf->sched_delayed)
++			if (eevdf_state(se)->sched_delayed)
 +				requeue_delayed_entity(se);
  			break;
 +		}
@@ -457,7 +457,7 @@ index 7e06598..c8d71ee 100644
  
 -	if (rq->cfs.h_nr_running > 1) {
 +	if (READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable) > 1) {
- 		u64 slice = se->eevdf->slice;
+ 		u64 slice = eevdf_state(se)->slice;
  		u64 ran = se->sum_exec_runtime - se->prev_sum_exec_runtime;
  		s64 delta = slice - ran;
 @@ -6584,6 +6670,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
@@ -496,7 +496,7 @@ index 7e06598..c8d71ee 100644
  	for_each_sched_entity(se) {
 -		if (se->on_rq)
 +		if (se->on_rq) {
-+			if (se->eevdf->sched_delayed)
++			if (eevdf_state(se)->sched_delayed)
 +				requeue_delayed_entity(se);
  			break;
 +		}
@@ -833,10 +833,10 @@ index 7e06598..c8d71ee 100644
 -			remove_entity_load_avg(tg->se[cpu]);
 +		struct sched_entity *se = tg->se[cpu];
 +
-+		if (se && READ_ONCE(se->eevdf->sched_delayed)) {
++		if (se && READ_ONCE(eevdf_state(se)->sched_delayed)) {
 +			rq = cpu_rq(cpu);
 +			raw_spin_rq_lock_irqsave(rq, flags);
-+			if (se->eevdf->sched_delayed) {
++			if (eevdf_state(se)->sched_delayed) {
 +				update_rq_clock(rq);
 +				dequeue_entities(rq, se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 +			}
@@ -870,10 +870,10 @@ index c467050..d02235e 100644
  
  		___update_load_avg(&cfs_rq->avg, 1);
 diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
-index 5a720ce..adf6ec3 100644
+index 74daece..3000492 100644
 --- a/kernel/sched/sched.h
 +++ b/kernel/sched/sched.h
-@@ -804,11 +804,14 @@ static inline struct eevdf_rq *eevdf_rq(struct cfs_rq *cfs_rq);
+@@ -823,11 +823,14 @@ static inline struct eevdf_rq *eevdf_rq(struct cfs_rq *cfs_rq);
  static inline void se_update_runnable(struct sched_entity *se)
  {
  	if (!entity_is_task(se))
@@ -883,23 +883,23 @@ index 5a720ce..adf6ec3 100644
  
  static inline long se_runnable(struct sched_entity *se)
  {
-+	if (se->eevdf->sched_delayed)
++	if (eevdf_state(se)->sched_delayed)
 +		return 0;
 +
  	if (entity_is_task(se))
  		return !!se->on_rq;
  	else
-@@ -822,6 +825,9 @@ static inline void se_update_runnable(struct sched_entity *se) {}
+@@ -841,6 +844,9 @@ static inline void se_update_runnable(struct sched_entity *se) {}
  
  static inline long se_runnable(struct sched_entity *se)
  {
-+	if (se->eevdf->sched_delayed)
++	if (eevdf_state(se)->sched_delayed)
 +		return 0;
 +
  	return !!se->on_rq;
  }
  #endif
-@@ -2265,7 +2271,25 @@ extern const u32		sched_prio_to_wmult[40];
+@@ -2284,7 +2290,25 @@ extern const u32		sched_prio_to_wmult[40];
  #endif
  
  #define ENQUEUE_WAKEUP_SYNC	0x80
@@ -918,7 +918,7 @@ index 5a720ce..adf6ec3 100644
 +
 +static inline bool task_delayed(const struct task_struct *p)
 +{
-+	return p->se.eevdf && READ_ONCE(p->se.eevdf->sched_delayed);
++	return eevdf_state(&p->se) && READ_ONCE(eevdf_state(&p->se)->sched_delayed);
 +}
 +
 +void finish_delayed_task_fair(struct rq *rq, struct task_struct *p);

@@ -1,5 +1,5 @@
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index 4bb17eb..5f34edb 100644
+index f966915..a84376d 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
 @@ -1315,7 +1315,8 @@ static void set_load_weight(struct task_struct *p, bool update_load)
@@ -12,7 +12,7 @@ index 4bb17eb..5f34edb 100644
  		load->weight = scale_load(WEIGHT_IDLEPRIO);
  		load->inv_weight = WMULT_IDLEPRIO;
  		return;
-@@ -4943,7 +4944,8 @@ void wake_up_new_task(struct task_struct *p)
+@@ -4948,7 +4949,8 @@ void wake_up_new_task(struct task_struct *p)
  	post_init_entity_util_avg(p);
  	trace_android_rvh_new_task_stats(p);
  
@@ -23,7 +23,7 @@ index 4bb17eb..5f34edb 100644
  	check_preempt_curr(rq, p, WF_FORK);
  #ifdef CONFIG_SMP
 diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
-index 3ceee0e..905774b 100644
+index 3ceee0e..359a49b 100644
 --- a/kernel/sched/debug.c
 +++ b/kernel/sched/debug.c
 @@ -582,10 +582,10 @@ static void print_rq(struct seq_file *m, struct rq *rq, int rq_cpu)
@@ -51,9 +51,9 @@ index 3ceee0e..905774b 100644
 +	if (rb_first_cached(&cfs_rq->tasks_timeline)) {
 +		root = rb_entry(cfs_rq->tasks_timeline.rb_root.rb_node,
 +				struct sched_entity, run_node);
-+		MIN_vruntime = root->eevdf->min_vruntime;
-+		min_deadline = __pick_first_entity(cfs_rq)->eevdf->deadline;
-+		max_deadline = __pick_last_entity(cfs_rq)->eevdf->deadline;
++		MIN_vruntime = eevdf_state(root)->min_vruntime;
++		min_deadline = eevdf_state(__pick_first_entity(cfs_rq))->deadline;
++		max_deadline = eevdf_state(__pick_last_entity(cfs_rq))->deadline;
 +	}
  	min_vruntime = cfs_rq->min_vruntime;
  	rq0_min_vruntime = cpu_rq(0)->cfs.min_vruntime;
@@ -76,7 +76,7 @@ index 3ceee0e..905774b 100644
  	spread0 = min_vruntime - rq0_min_vruntime;
  	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", "spread0",
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index db62b58..7e06598 100644
+index f9ffa1f..a1fb419 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
 @@ -47,6 +47,8 @@
@@ -179,7 +179,7 @@ index db62b58..7e06598 100644
 +	 * Tiebreak on vruntime seems unnecessary since it can
 +	 * hardly happen.
 +	 */
-+	return (s64)(a->eevdf->deadline - b->eevdf->deadline) < 0;
++	return (s64)(eevdf_state(a)->deadline - eevdf_state(b)->deadline) < 0;
 +}
 +
 +static inline s64 entity_key(struct cfs_rq *cfs_rq, struct sched_entity *se)
@@ -337,7 +337,7 @@ index db62b58..7e06598 100644
 +	s64 vlag, limit;
 +
 +	vlag = avruntime - se->vruntime;
-+	limit = calc_delta_fair(max_t(u64, 2*se->eevdf->slice, TICK_NSEC), se);
++	limit = calc_delta_fair(max_t(u64, 2*eevdf_state(se)->slice, TICK_NSEC), se);
 +
 +	return clamp(vlag, -limit, limit);
 +}
@@ -346,7 +346,7 @@ index db62b58..7e06598 100644
 +{
 +	SCHED_WARN_ON(!se->on_rq);
 +
-+	se->eevdf->vlag = entity_lag(avg_vruntime(cfs_rq), se);
++	eevdf_state(se)->vlag = entity_lag(avg_vruntime(cfs_rq), se);
 +}
 +
 +/*
@@ -426,10 +426,10 @@ index db62b58..7e06598 100644
 +	if (se) {
  		if (!curr)
 -			vruntime = se->vruntime;
-+			vruntime = se->eevdf->min_vruntime;
++			vruntime = eevdf_state(se)->min_vruntime;
  		else
 -			vruntime = min_vruntime(vruntime, se->vruntime);
-+			vruntime = min_vruntime(vruntime, se->eevdf->min_vruntime);
++			vruntime = min_vruntime(vruntime, eevdf_state(se)->min_vruntime);
  	}
  
  	/* ensure we never gain time by being placed backwards. */
@@ -445,10 +445,10 @@ index db62b58..7e06598 100644
 +	u64 min_slice = ~0ULL;
 +
 +	if (curr && curr->on_rq)
-+		min_slice = curr->eevdf->slice;
++		min_slice = eevdf_state(curr)->slice;
 +
 +	if (root)
-+		min_slice = min(min_slice, root->eevdf->min_slice);
++		min_slice = min(min_slice, eevdf_state(root)->min_slice);
 +
 +	return min_slice;
  }
@@ -468,7 +468,7 @@ index db62b58..7e06598 100644
 +static inline void eevdf_merge_min(struct eevdf_entity *e, struct rb_node *node)
 +{
 +	if (node) {
-+		struct eevdf_entity *child = __node_2_se(node)->eevdf;
++		struct eevdf_entity *child = eevdf_state(__node_2_se(node));
 +
 +		e->min_vruntime = min_vruntime(e->min_vruntime, child->min_vruntime);
 +		e->min_slice = min(e->min_slice, child->min_slice);
@@ -477,7 +477,7 @@ index db62b58..7e06598 100644
 +
 +static inline bool min_vruntime_update(struct sched_entity *se)
 +{
-+	struct eevdf_entity *e = se->eevdf;
++	struct eevdf_entity *e = eevdf_state(se);
 +	u64 old_vruntime = e->min_vruntime, old_slice = e->min_slice;
 +
 +	e->min_vruntime = se->vruntime;
@@ -498,8 +498,8 @@ index db62b58..7e06598 100644
 +
 +static void min_vruntime_cb_copy(struct rb_node *old, struct rb_node *new)
 +{
-+	struct eevdf_entity *from = __node_2_se(old)->eevdf;
-+	struct eevdf_entity *to = __node_2_se(new)->eevdf;
++	struct eevdf_entity *from = eevdf_state(__node_2_se(old));
++	struct eevdf_entity *to = eevdf_state(__node_2_se(new));
 +
 +	to->min_vruntime = from->min_vruntime;
 +	to->min_slice = from->min_slice;
@@ -526,8 +526,8 @@ index db62b58..7e06598 100644
  	trace_android_rvh_enqueue_entity(cfs_rq, se);
 -	rb_add_cached(&se->run_node, &cfs_rq->tasks_timeline, __entity_less);
 +	avg_vruntime_add(cfs_rq, se);
-+	se->eevdf->min_vruntime = se->vruntime;
-+	se->eevdf->min_slice = se->eevdf->slice;
++	eevdf_state(se)->min_vruntime = se->vruntime;
++	eevdf_state(se)->min_slice = eevdf_state(se)->slice;
 +	while (*link) {
 +		parent = *link;
 +		if (__entity_less(&se->run_node, parent)) {
@@ -564,21 +564,21 @@ index db62b58..7e06598 100644
 +static inline void set_protect_slice(struct sched_entity *se)
  {
 -	struct rb_node *next = rb_next(&se->run_node);
-+	se->eevdf->vlag = se->eevdf->deadline;
++	eevdf_state(se)->vlag = eevdf_state(se)->deadline;
 +}
  
 -	if (!next)
 -		return NULL;
 +static inline bool protect_slice(struct sched_entity *se)
 +{
-+	return se->eevdf->vlag == se->eevdf->deadline;
++	return eevdf_state(se)->vlag == eevdf_state(se)->deadline;
 +}
  
 -	return __node_2_se(next);
 +static inline void cancel_protect_slice(struct sched_entity *se)
 +{
 +	if (protect_slice(se))
-+		se->eevdf->vlag = se->eevdf->deadline + 1;
++		eevdf_state(se)->vlag = eevdf_state(se)->deadline + 1;
 +}
 +
 +/*
@@ -596,7 +596,7 @@ index db62b58..7e06598 100644
 + * tree keeps the entries sorted on deadline, but also functions as a
 + * heap based on the vruntime by keeping:
 + *
-+ *  se->eevdf->min_vruntime = min(se->vruntime, se->{left,right}->eevdf->min_vruntime)
++ *  eevdf_state(se)->min_vruntime = min(se->vruntime, the two child minima)
 + *
 + * Which allows tree pruning through eligibility.
 + */
@@ -635,7 +635,7 @@ index db62b58..7e06598 100644
 +		 * choices, since they have earlier deadlines.
 +		 */
 +		if (left && vruntime_eligible(cfs_rq,
-+					__node_2_se(left)->eevdf->min_vruntime)) {
++					eevdf_state(__node_2_se(left))->min_vruntime)) {
 +			node = left;
 +			continue;
 +		}
@@ -721,7 +721,7 @@ index db62b58..7e06598 100644
 -	struct sched_entity *init_se = se;
 -	unsigned int min_gran;
 -	u64 slice;
-+	if ((s64)(se->vruntime - se->eevdf->deadline) < 0)
++	if ((s64)(se->vruntime - eevdf_state(se)->deadline) < 0)
 +		return false;
  
 -	if (sched_feat(ALT_PERIOD))
@@ -731,14 +731,14 @@ index db62b58..7e06598 100644
 +	 * nice) while the request time r_i is determined by
 +	 * sysctl_sched_base_slice.
 +	 */
-+	if (!se->eevdf->custom_slice)
-+		se->eevdf->slice = READ_ONCE(sysctl_sched_base_slice);
++	if (!eevdf_state(se)->custom_slice)
++		eevdf_state(se)->slice = READ_ONCE(sysctl_sched_base_slice);
  
 -	slice = __sched_period(nr_running + !se->on_rq);
 +	/*
 +	 * EEVDF: vd_i = ve_i + r_i / w_i
 +	 */
-+	se->eevdf->deadline = se->vruntime + calc_delta_fair(se->eevdf->slice, se);
++	eevdf_state(se)->deadline = se->vruntime + calc_delta_fair(eevdf_state(se)->slice, se);
  
 -	for_each_sched_entity(se) {
 -		struct load_weight *load;
@@ -770,7 +770,7 @@ index db62b58..7e06598 100644
 +static inline bool do_preempt_short(struct cfs_rq *cfs_rq,
 +				    struct sched_entity *pse, struct sched_entity *se)
 +{
-+	if (pse->eevdf->slice >= se->eevdf->slice)
++	if (eevdf_state(pse)->slice >= eevdf_state(se)->slice)
 +		return false;
  
 -	if (sched_feat(BASE_SLICE)) {
@@ -838,14 +838,14 @@ index db62b58..7e06598 100644
 +		return;
 +
 +	if (tick) {
-+		unsigned long ideal_runtime = curr->eevdf->slice;
++		unsigned long ideal_runtime = eevdf_state(curr)->slice;
 +		unsigned long delta = curr->sum_exec_runtime - curr->prev_sum_exec_runtime;
 +
 +		trace_android_rvh_check_preempt_tick(current, &ideal_runtime,
 +				&skip_preempt, delta, cfs_rq, curr, sysctl_sched_min_granularity);
 +		if (skip_preempt)
 +			return;
-+		if (ideal_runtime != curr->eevdf->slice && delta > ideal_runtime)
++		if (ideal_runtime != eevdf_state(curr)->slice && delta > ideal_runtime)
 +			resched = true;
 +	}
 +
@@ -969,9 +969,9 @@ index db62b58..7e06598 100644
 +	 *	   = V  - (V - v)*w/w' + (d - v)*w/w'
 +	 *	   = V  + (d - V)*w/w'
 +	 */
-+	vslice = (s64)(se->eevdf->deadline - avruntime);
++	vslice = (s64)(eevdf_state(se)->deadline - avruntime);
 +	vslice = div64_s64(vslice * old_weight, weight);
-+	se->eevdf->deadline = avruntime + vslice;
++	eevdf_state(se)->deadline = avruntime + vslice;
 +}
 +
  static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
@@ -997,12 +997,12 @@ index db62b58..7e06598 100644
 +		reweight_eevdf(se, avruntime, weight);
 +	} else {
 +		/*
-+		 * Because we keep se->eevdf->vlag = V - v_i, while: lag_i = w_i*(V - v_i),
-+		 * we need to scale se->eevdf->vlag when w_i changes.
++		 * Because we keep eevdf_state(se)->vlag = V - v_i, while: lag_i = w_i*(V - v_i),
++		 * we need to scale eevdf_state(se)->vlag when w_i changes.
 +		 */
-+		se->eevdf->vlag = div64_s64(se->eevdf->vlag * se->load.weight, weight);
-+		if (se->eevdf->rel_deadline)
-+			se->eevdf->deadline = div64_s64((s64)se->eevdf->deadline *
++		eevdf_state(se)->vlag = div64_s64(eevdf_state(se)->vlag * se->load.weight, weight);
++		if (eevdf_state(se)->rel_deadline)
++			eevdf_state(se)->deadline = div64_s64((s64)eevdf_state(se)->deadline *
 +						       se->load.weight, weight);
 +	}
  
@@ -1065,12 +1065,12 @@ index db62b58..7e06598 100644
 -	if (throttled_hierarchy(gcfs_rq))
 -		return;
 +	slice = cfs_rq_min_slice(gcfs_rq);
-+	if (slice != U64_MAX && slice && se->eevdf->slice != slice) {
-+		se->eevdf->slice = slice;
++	if (slice != U64_MAX && slice && eevdf_state(se)->slice != slice) {
++		eevdf_state(se)->slice = slice;
 +		if (se->on_rq && cfs_rq_of(se)->curr != se)
 +			min_vruntime_cb_propagate(&se->run_node, NULL);
 +	}
-+	se->eevdf->custom_slice = true;
++	eevdf_state(se)->custom_slice = true;
  
  #ifndef CONFIG_SMP
  	shares = READ_ONCE(gcfs_rq->tg->shares);
@@ -1103,9 +1103,9 @@ index db62b58..7e06598 100644
  
 -	if (se->exec_start == 0)
 -		return false;
-+	if (!se->eevdf->custom_slice)
-+		se->eevdf->slice = READ_ONCE(sysctl_sched_base_slice);
-+	vslice = calc_delta_fair(se->eevdf->slice, se);
++	if (!eevdf_state(se)->custom_slice)
++		eevdf_state(se)->slice = READ_ONCE(sysctl_sched_base_slice);
++	vslice = calc_delta_fair(eevdf_state(se)->slice, se);
  
 -	cfs_rq = cfs_rq_of(se);
 +	/*
@@ -1116,12 +1116,12 @@ index db62b58..7e06598 100644
 +	 *
 +	 * EEVDF: placement strategy #1 / #2
 +	 */
-+	if (se->eevdf->vlag && cfs_rq->nr_running) {
++	if (eevdf_state(se)->vlag && cfs_rq->nr_running) {
 +		struct sched_entity *curr = cfs_rq->curr;
 +		unsigned long load;
  
 -	sleep_time = rq_clock_task(rq_of(cfs_rq));
-+		lag = se->eevdf->vlag;
++		lag = eevdf_state(se)->vlag;
  
 -	/* Happen while migrating because of clock task divergence */
 -	if (sleep_time <= se->exec_start)
@@ -1201,9 +1201,9 @@ index db62b58..7e06598 100644
 -place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 -{
 -	u64 vruntime = cfs_rq->min_vruntime;
-+	if (se->eevdf->rel_deadline) {
-+		se->eevdf->deadline += se->vruntime;
-+		se->eevdf->rel_deadline = 0;
++	if (eevdf_state(se)->rel_deadline) {
++		eevdf_state(se)->deadline += se->vruntime;
++		eevdf_state(se)->rel_deadline = 0;
 +		return;
 +	}
  
@@ -1267,7 +1267,7 @@ index db62b58..7e06598 100644
 +	/*
 +	 * EEVDF: vd_i = ve_i + r_i/w_i
 +	 */
-+	se->eevdf->deadline = se->vruntime + vslice;
++	eevdf_state(se)->deadline = se->vruntime + vslice;
  }
  
  static void check_enqueue_throttle(struct cfs_rq *cfs_rq);
@@ -1378,8 +1378,8 @@ index db62b58..7e06598 100644
 -	clear_buddies(cfs_rq, se);
 +	update_entity_lag(cfs_rq, se);
 +	if (!(flags & DEQUEUE_SLEEP)) {
-+		se->eevdf->deadline -= se->vruntime;
-+		se->eevdf->rel_deadline = true;
++		eevdf_state(se)->deadline -= se->vruntime;
++		eevdf_state(se)->rel_deadline = true;
 +	}
  
  	if (se != cfs_rq->curr)
@@ -1480,7 +1480,7 @@ index db62b58..7e06598 100644
 +static bool eevdf_valid_hint(struct cfs_rq *cfs_rq, struct sched_entity *se)
 +{
 +	return se && se->on_rq && cfs_rq_of(se) == cfs_rq &&
-+	       !se->eevdf->sched_delayed && entity_eligible(cfs_rq, se);
++	       !eevdf_state(se)->sched_delayed && entity_eligible(cfs_rq, se);
 +}
  
 -/*
@@ -1542,7 +1542,7 @@ index db62b58..7e06598 100644
 +	trace_android_rvh_pick_next_entity(cfs_rq, curr, &hint);
 +	se = pick_eevdf(cfs_rq);
 +	/* A delayed winner must be retired even if a hint was supplied. */
-+	if (se && !se->eevdf->sched_delayed) {
++	if (se && !eevdf_state(se)->sched_delayed) {
 +		if (eevdf_valid_hint(cfs_rq, hint))
 +			return hint;
 +		if (eevdf_valid_hint(cfs_rq, cfs_rq->next))
@@ -1581,7 +1581,7 @@ index db62b58..7e06598 100644
  
  	if (rq->cfs.h_nr_running > 1) {
 -		u64 slice = sched_slice(cfs_rq, se);
-+		u64 slice = se->eevdf->slice;
++		u64 slice = eevdf_state(se)->slice;
  		u64 ran = se->sum_exec_runtime - se->prev_sum_exec_runtime;
  		s64 delta = slice - ran;
  
@@ -1714,7 +1714,7 @@ index db62b58..7e06598 100644
  		if (SCHED_WARN_ON(!se->on_rq))
  			return;
 -		if (se_is_idle(se))
-+		if (se_is_idle(se) || se->eevdf->sched_delayed)
++		if (se_is_idle(se) || eevdf_state(se)->sched_delayed)
  			return;
  		cfs_rq_of(se)->next = se;
  	}
@@ -1740,7 +1740,7 @@ index db62b58..7e06598 100644
  	bool preempt = false;
  
 -	if (unlikely(se == pse))
-+	if (unlikely(se == pse || pse->eevdf->sched_delayed))
++	if (unlikely(se == pse || eevdf_state(pse)->sched_delayed))
  		return;
  	trace_android_rvh_check_preempt_wakeup_ignore(curr, &ignore);
  	if (ignore)
@@ -1782,7 +1782,7 @@ index db62b58..7e06598 100644
  
  	find_matching_se(&se, &pse);
 -	WARN_ON_ONCE(!pse);
-+	if (WARN_ON_ONCE(!pse || !se) || pse->eevdf->sched_delayed)
++	if (WARN_ON_ONCE(!pse || !se) || eevdf_state(pse)->sched_delayed)
 +		return;
  
 +	cfs_rq = cfs_rq_of(se);
@@ -2081,7 +2081,7 @@ index db62b58..7e06598 100644
 +	rq_clock_skip_update(rq);
  
 -	set_skip_buddy(se);
-+	se->eevdf->deadline += calc_delta_fair(se->eevdf->slice, se);
++	eevdf_state(se)->deadline += calc_delta_fair(eevdf_state(se)->slice, se);
  }
  
  static bool yield_to_task_fair(struct rq *rq, struct task_struct *p)
@@ -2090,7 +2090,7 @@ index db62b58..7e06598 100644
  
  	/* throttled hierarchies are not runnable */
 -	if (!se->on_rq || throttled_hierarchy(cfs_rq_of(se)))
-+	if (!se->on_rq || se->eevdf->sched_delayed || throttled_hierarchy(cfs_rq_of(se)))
++	if (!se->on_rq || eevdf_state(se)->sched_delayed || throttled_hierarchy(cfs_rq_of(se)))
  		return false;
  
  	/* Tell the scheduler that we'd really like pse to run next. */
@@ -2099,7 +2099,7 @@ index db62b58..7e06598 100644
  __entity_slice_used(struct sched_entity *se, int min_nr_tasks)
  {
 -	u64 slice = sched_slice(cfs_rq_of(se), se);
-+	u64 slice = se->eevdf->slice;
++	u64 slice = eevdf_state(se)->slice;
  	u64 rtime = se->sum_exec_runtime - se->prev_sum_exec_runtime;
  
  	return (rtime * min_nr_tasks > slice);
@@ -2148,9 +2148,9 @@ index db62b58..7e06598 100644
 -	rq_unlock(rq, &rf);
 +	/* Place only once, on the final CPU selected by wake_up_new_task(). */
 +	p->se.vruntime = 0;
-+	p->se.eevdf->vlag = 0;
-+	p->se.eevdf->deadline = 0;
-+	p->se.eevdf->rel_deadline = false;
++	eevdf_state(&p->se)->vlag = 0;
++	eevdf_state(&p->se)->deadline = 0;
++	eevdf_state(&p->se)->rel_deadline = false;
  }
  
  /*
@@ -2159,7 +2159,7 @@ index db62b58..7e06598 100644
  prio_changed_fair(struct rq *rq, struct task_struct *p, int oldprio)
  {
 -	if (!task_on_rq_queued(p))
-+	if (!task_on_rq_queued(p) || p->se.eevdf->sched_delayed)
++	if (!task_on_rq_queued(p) || eevdf_state(&p->se)->sched_delayed)
  		return;
  
  	if (rq->cfs.nr_running == 1)
@@ -2241,15 +2241,15 @@ index db62b58..7e06598 100644
  	 */
  	if (rq->cfs.load.weight)
 -		rr_interval = NS_TO_JIFFIES(sched_slice(cfs_rq_of(se), se));
-+		rr_interval = NS_TO_JIFFIES(task->se.eevdf->slice);
++		rr_interval = NS_TO_JIFFIES(eevdf_state(&task->se)->slice);
  
  	return rr_interval;
  }
 diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
-index 2bd006f..5a720ce 100644
+index 124b28c..74daece 100644
 --- a/kernel/sched/sched.h
 +++ b/kernel/sched/sched.h
-@@ -2265,6 +2265,7 @@ extern const u32		sched_prio_to_wmult[40];
+@@ -2284,6 +2284,7 @@ extern const u32		sched_prio_to_wmult[40];
  #endif
  
  #define ENQUEUE_WAKEUP_SYNC	0x80

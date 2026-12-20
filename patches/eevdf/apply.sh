@@ -23,7 +23,8 @@ for patch in "${patches[@]}"; do
     git apply --whitespace=error-all "$series/$patch"
 done
 
-grep -Fq 'ANDROID_KABI_USE(1, struct eevdf_entity *eevdf)' include/linux/sched.h
+grep -Fq 'offsetof(struct sched_entity, android_kabi_reserved1) == 256' kernel/sched/sched.h
+grep -Fq 'eevdf_bind(&p->se, state);' kernel/sched/core.c
 grep -Fq 'se = pick_eevdf(cfs_rq);' kernel/sched/fair.c
 grep -Fq 'requeue_delayed_entity(se);' kernel/sched/fair.c
 grep -Fq 'block_task_eevdf(rq, prev, prev_state);' kernel/sched/core.c
