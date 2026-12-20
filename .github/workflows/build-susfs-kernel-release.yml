@@ -96,8 +96,15 @@ jobs:
         run: |
           cd "$CONFIG/common"
 
-          # 应用 LTS 分支补丁
-          sudo cp -rf $GITHUB_WORKSPACE/kernel-patch/kernel-common/* ./
+          # 应用 6.1 LTS / Mi-Patch 回退补丁
+          for patch_file in \
+            "../../kernel-patch/patches/drm_revert_valid_clones_check.patch" \
+            "../../kernel-patch/patches/of_address_revert_3cell_support.patch" \
+            "../../kernel-patch/patches/dwc3_revert_endpoint_allocation.patch"; do
+            echo "Applying $(basename "$patch_file")..."
+            git apply --check "$patch_file"
+            git apply "$patch_file"
+          done
           echo "6.1-lts patches complete..."
           
           # Unicode 零宽绕过修复与内存优化
@@ -267,10 +274,6 @@ jobs:
           sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' common/build.config.gki.aarch64
           sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' common/build.config.gki.aarch64
           sed -i 's/-dirty//' common/scripts/setlocalversion
-
-          # AOSP 固定 Clang 不认识较新 Clang 的警告名时仅忽略该诊断，不放松其他警告
-          grep -qF -- '-Wno-unknown-warning-option' common/build.config.gki.aarch64 || \
-            echo 'KCFLAGS="${KCFLAGS} -Wno-unknown-warning-option"' >> common/build.config.gki.aarch64
 
           # fragment 在上一步已经生成并校验
           # Bazel 使用 repo sync 下来的 AOSP 固定工具链
