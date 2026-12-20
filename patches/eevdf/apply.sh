@@ -16,6 +16,7 @@ patches=(
     0002-sched-fair-eevdf.patch
     0003-sched-fair-delayed-dequeue.patch
     0004-sched-android-sleeper-hooks.patch
+    0005-sched-android-stopper-drain.patch
 )
 case "${2:-eevdf}" in
     eevdf) delay=1 ;;
@@ -33,6 +34,7 @@ grep -Fq 'offsetof(struct sched_entity, android_kabi_reserved1) == 256' kernel/s
 grep -Fq 'eevdf_bind(&p->se, state);' kernel/sched/core.c
 grep -Fq 'se = pick_eevdf(cfs_rq);' kernel/sched/fair.c
 grep -Fq 'requeue_delayed_entity(se);' kernel/sched/fair.c
+grep -Fq 'finish_delayed_before_stop(rq);' kernel/sched/core.c
 grep -Fq 'block_task_eevdf(rq, prev, prev_state);' kernel/sched/core.c
 grep -Eq "^#define EEVDF_DELAY_DEQUEUE[[:space:]]+$delay$" kernel/sched/sched.h
 git diff --check -- include/linux/sched.h include/linux/sched/task.h kernel/fork.c kernel/sched

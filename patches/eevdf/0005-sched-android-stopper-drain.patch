@@ -1,0 +1,162 @@
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index cb3bde2..10b541f 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -771,6 +771,11 @@ struct dl_rq {
+ #define EEVDF_DEFAULT_SLICE_NS	700000ULL
+ 
+ struct eevdf_entity {
++#ifdef CONFIG_SMP
++	/* Private linkage, independent of se.group_node and vendor lists. */
++	struct hlist_node delayed_node;
++	struct task_struct *delayed_task;
++#endif
+ 	u64 deadline;
+ 	u64 min_vruntime;
+ 	u64 min_slice;
+@@ -2313,6 +2318,9 @@ static inline bool task_delayed(const struct task_struct *p)
+ 
+ bool fair_task_may_delay(struct task_struct *p);
+ void finish_delayed_task_fair(struct rq *rq, struct task_struct *p);
++#ifdef CONFIG_SMP
++void finish_delayed_before_stop(struct rq *rq);
++#endif
+ 
+ #define RETRY_TASK		((void *)-1UL)
+ 
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index bba3622..817c188 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -3605,6 +3605,33 @@ static inline void update_scan_period(struct task_struct *p, int new_cpu)
+ 
+ #endif /* CONFIG_NUMA_BALANCING */
+ 
++#ifdef CONFIG_SMP
++/*
++ * Track retained task leaves on the owning CPU, including throttled groups.
++ * The rq lock serializes this list with sleep, wake and SAVE/RESTORE.
++ * A physical dequeue unlinks before on_rq can be released to a waker.
++ */
++static DEFINE_PER_CPU(struct hlist_head, eevdf_sleepers);
++
++static void link_delayed_task(struct rq *rq, struct sched_entity *se)
++{
++	struct eevdf_entity *state = eevdf_state(se);
++
++	lockdep_assert_rq_held(rq);
++	state->delayed_task = task_of(se);
++	hlist_add_head(&state->delayed_node,
++		       per_cpu_ptr(&eevdf_sleepers, cpu_of(rq)));
++}
++
++static void unlink_delayed_task(struct sched_entity *se)
++{
++	struct eevdf_entity *state = eevdf_state(se);
++
++	hlist_del_init(&state->delayed_node);
++	state->delayed_task = NULL;
++}
++#endif
++
+ static void
+ account_entity_enqueue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ {
+@@ -3616,6 +3643,8 @@ account_entity_enqueue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 		account_numa_enqueue(rq, task_of(se));
+ 		if (!eevdf_state(se)->sched_delayed)
+ 			list_add(&se->group_node, &rq->cfs_tasks);
++		else
++			link_delayed_task(rq, se);
+ 	}
+ #endif
+ 	cfs_rq->nr_running++;
+@@ -3632,6 +3661,8 @@ account_entity_dequeue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 		account_numa_dequeue(rq_of(cfs_rq), task_of(se));
+ 		if (!eevdf_state(se)->sched_delayed)
+ 			list_del_init(&se->group_node);
++		else
++			unlink_delayed_task(se);
+ 	}
+ #endif
+ 	cfs_rq->nr_running--;
+@@ -5433,10 +5464,13 @@ static void set_entity_delayed(struct sched_entity *se, bool delayed)
+ 	 * Hide sleepers from pull candidates, not from the EEVDF timeline.
+ 	 * Only early wake restores the list node; final removal cleared on_rq.
+ 	 */
+-	if (delayed)
++	if (delayed) {
+ 		list_del_init(&se->group_node);
+-	else if (se->on_rq)
++		link_delayed_task(rq_of(cfs_rq_of(se)), se);
++	} else if (se->on_rq) {
++		unlink_delayed_task(se);
+ 		list_add(&se->group_node, &rq_of(cfs_rq_of(se))->cfs_tasks);
++	}
+ #endif
+ 
+ 	for_each_sched_entity(se) {
+@@ -6906,6 +6940,28 @@ void finish_delayed_task_fair(struct rq *rq, struct task_struct *p)
+ 	dequeue_entities(rq, &p->se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
+ }
+ 
++#ifdef CONFIG_SMP
++/*
++ * A 6.1 stopper can test nr_running, hide rq->stop and pick a migration
++ * candidate without checking for idle. Fair selection may otherwise retire
++ * the last sleeper after that test. Settle the leaves before the stopper runs,
++ * using the normal final dequeue (including exactly one vendor hook pair).
++ */
++void finish_delayed_before_stop(struct rq *rq)
++{
++	struct hlist_head *head = per_cpu_ptr(&eevdf_sleepers, cpu_of(rq));
++
++	lockdep_assert_rq_held(rq);
++	while (!hlist_empty(head)) {
++		struct eevdf_entity *state;
++
++		state = hlist_entry(head->first, struct eevdf_entity, delayed_node);
++		finish_delayed_task_fair(rq, state->delayed_task);
++		/* Do not access state or its task after the on_rq release. */
++	}
++}
++#endif
++
+ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ {
+ 	if (!task_delayed(p)) {
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index d9e292d..822137a 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2612,6 +2612,18 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
+ 
+ 	lockdep_assert_rq_held(rq);
+ 
++	/*
++	 * A sleeping leaf has no work to migrate. Complete its sleep on the
++	 * source, as for an ordinary blocked task. The waker will select an
++	 * allowed CPU. In particular, do not attach it during a remote drain
++	 * while that stopper temporarily drops the target rq lock.
++	 */
++	if (task_delayed(p)) {
++		update_rq_clock(rq);
++		finish_delayed_task_fair(rq, p);
++		return rq;
++	}
++
+ 	/*
+ 	 * The vendor hook may drop the lock temporarily, so
+ 	 * pass the rq flags to unpin lock. We expect the
+@@ -6836,6 +6848,11 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+ 	}
+ 
+ 	next = pick_next_task(rq, prev, &rf);
++#ifdef CONFIG_SMP
++	/* The outgoing task may itself have just started a delayed sleep. */
++	if (unlikely(next == rq->stop))
++		finish_delayed_before_stop(rq);
++#endif
+ 	clear_tsk_need_resched(prev);
+ 	clear_preempt_need_resched();
+ 	trace_android_vh_clear_curr_lazy(prev);
