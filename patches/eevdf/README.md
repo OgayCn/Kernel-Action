@@ -1,6 +1,6 @@
 # Android 14 GKI 6.1.195 调度器实验
 
-第一阶段只验证 EEVDF 和延迟出队。实验范围为 arm64、KMI 11，尚需通过构建、ABI 差异、厂商模块、开机和基本负载检查。不要将未验收的镜像作为日常内核或发布版本。
+第一阶段只验证 EEVDF 和延迟出队。实验范围为 arm64、KMI 11，纯 ACK 和带设备补丁的对照已通过严格 ABI 检查与 QEMU 基本负载，小米 14 尚未通过开机和音频验收。不要将未验收的镜像作为日常内核或发布版本。
 
 ## 输入和代码来源
 
@@ -23,11 +23,11 @@
 
 ### 只叠加 Kernel-Patch 的对照
 
-[最新实机反馈](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7885407810)确认纯 ACK CFS 和 EEVDF 修订版都能到达第二屏，但未进入系统。下一轮以相同的私库补丁验证两者。
+[小米 14 的带补丁实测](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7886447515)与[纯 ACK 对照](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7885407810)均停在第二屏。带补丁的两版都出现音频机器驱动探测失败。先完成 [houji CFS 配置对照及音频诊断](../houji/README.md)，在 CFS 能完整启动并出声前暂停 EEVDF 复测。
 
-在含有[设备补丁快照](../kernel-patch/README.md)的分支设置 `ack_only=false` 和 `kernel_patch_only=true`。分别选择 `scheduler=cfs` 与 `scheduler=eevdf`。如仅后者失败，再选择 `eevdf-nodefer`。两个布尔选项同时开启时，工作流在下载依赖前停止。
+在含有[设备补丁快照](../kernel-patch/README.md)的分支设置 `ack_only=false` 和 `kernel_patch_only=true`。默认 `houji_cfs=baseline` 时分别选择 `scheduler=cfs` 与 `scheduler=eevdf`。如仅后者失败，再选择 `eevdf-nodefer`。两个布尔选项同时开启时，工作流在下载依赖前停止。
 
-该模式从运行提交的 `patches/kernel-patch/` 检出并核对 20 个文件，无需私库权限。仅应用普通版的八份 Kernel-Patch 补丁及所选调度器。保持 ACK 的最终配置、版本和严格 ABI 检查，不运行 BakaSU、BBG 或自定义版本步骤。针对固定 ACK 中 `__pi_clear_page` 使用的宏，在临时副本修正补丁上下文后逐份严格应用。检查 `checks/inputs.txt` 中两次的 `kernel_patch_revision`（设备补丁目录的 Git 树哈希）和 `kernel_patch_count`，修订不同时需先对齐输入。QEMU 启动通过后提供原始 Image 和 AnyKernel3。使用同一打包方式与启动组件作对照，勿将 Image 当作完整 boot 分区镜像。
+该模式从运行提交的 `patches/kernel-patch/` 检出并核对 20 个文件，无需私库权限。仅应用普通版的八份 Kernel-Patch 补丁及所选调度器。默认保持 ACK 的最终配置。所有对照均保留严格 ABI 检查，不运行 BakaSU、BBG 或自定义版本步骤。针对固定 ACK 中 `__pi_clear_page` 使用的宏，在临时副本修正补丁上下文后逐份严格应用。检查 `checks/inputs.txt` 中两次的 `kernel_patch_revision`（设备补丁目录的 Git 树哈希）和 `kernel_patch_count`，修订不同时需先对齐输入。QEMU 启动通过后提供原始 Image 和 AnyKernel3。使用同一打包方式与启动组件作对照，勿将 Image 当作完整 boot 分区镜像。
 
 普通版使用原有的私库获取方式。请上游在审查后用可信分支运行，不向外部 fork 提供密钥。两组均停用 BBRv3 和 Re-Kernel，不自动发布。SUSFS 工作流不在本次范围。
 
@@ -42,12 +42,12 @@
 
 ## 启动回归与复测顺序
 
-[首次实机反馈](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7884855669)为首屏约 5–10 秒后重启，pstore 为空。旧实现会向模块报告睡眠任务已出队，同时仍让它处于 `on_rq` 状态。此时若变权、重设亲和性再早醒，模块可能看到两次连续出队和两次连续入队。小米公开的 [Android U 版 WALT 回调](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt.c#L4945-L5049)会核对队列和 CPU，[负载均衡代码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt_lb.c#L316-L380)会直接遍历迁核候选。该公开版本用于判断接口预期。实际 ROM 的二进制与重启原因仍待确认。
+[首次实机反馈](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7884855669)为首屏约 5–10 秒后重启，pstore 为空。旧实现会向模块报告睡眠任务已出队，同时仍让它处于 `on_rq` 状态。此时若变权、重设亲和性再早醒，模块可能看到两次连续出队和两次连续入队。小米公开的 [Android U 版 WALT 回调](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt.c#L4945-L5049)会核对队列和 CPU，[负载均衡代码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt_lb.c#L316-L380)会直接遍历迁核候选。该公开版本用于判断接口预期。后续实机反馈已在旧版历史 kpanic 中确认 `WALT-BUG double dequeue`。未取得该 ROM 对应的 WALT 实现，仍需验证其他路径。
 
 纯 ACK 通过 ABI 检查后，Actions 在单核和四核 arm64 QEMU 启动本次构建的 Image，核对 CPU 数、调度器类型及延迟出队配置。测试包含 12 个工作进程、CPU cgroup、迁核、变权、短睡、唤醒及 128 轮管道同步的跨进程 nice 和亲和性修改。串口输出保存在检查产物的 `checks/serial-*.log`。采样数可能为零，不能单凭循环次数推断覆盖了多少次延迟出队。QEMU 只运行最小用户态，未加载目标设备的厂商模块。
 
 1. 保留可恢复的已知正常镜像。匹配相同基线、页大小和打包方式。记录 Image 与打包后 boot 的摘要，避免用版本字符串区分。
-2. 先测带相同 Kernel-Patch 的 CFS 和 EEVDF。若两者仍不能进入系统，优先核对设备补丁、启动组件、厂商模块和日志。
+2. 小米 14 先验收 CFS 的声卡注册、策略服务、启动和实际播放，再将已验证的最小改动用于同配置 EEVDF。
 3. 若只有 EEVDF 失败，再用相同补丁的 `eevdf-nodefer` 诊断。若仅完整版失败，重点检查延迟睡眠、早醒、WALT 的 MVP 选取、RT 返回和迁核。保存能获取的 pstore、启动原因和上一轮串口日志。pstore 为空本身不能证明早期 panic。
 4. 两者能启动后继续下面的完整验收。普通版私库叠加需在上游单独验证。
 
