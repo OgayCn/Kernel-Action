@@ -1,0 +1,960 @@
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index a84376d..d48e0e8 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -252,7 +252,7 @@ void sched_core_enqueue(struct rq *rq, struct task_struct *p)
+ {
+ 	rq->core->core_task_seq++;
+ 
+-	if (!p->core_cookie)
++	if (!p->core_cookie || task_delayed(p))
+ 		return;
+ 
+ 	rb_add(&p->core_node, &rq->core_tree, rb_sched_core_less);
+@@ -2127,14 +2127,26 @@ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
+ 		update_rq_clock(rq);
+ 
+ 	if (!(flags & ENQUEUE_RESTORE)) {
+-		sched_info_enqueue(rq, p);
+-		psi_enqueue(p, flags & ENQUEUE_WAKEUP);
++		if (task_delayed(p) && !(flags & ENQUEUE_DELAYED)) {
++			/* Only the sleeping state moves with a queued sleeper. */
++			psi_move_delayed(p, true);
++			if (p->in_iowait)
++				atomic_inc(&rq->nr_iowait);
++		} else {
++			sched_info_enqueue(rq, p);
++			/* An early wake can race the switch in newidle_balance. */
++			if (!(flags & ENQUEUE_DELAYED) || !task_on_cpu(rq, p))
++				psi_enqueue(p, flags & ENQUEUE_WAKEUP);
++		}
+ 	}
+ 
+-	uclamp_rq_inc(rq, p);
+-	trace_android_rvh_enqueue_task(rq, p, flags);
++	if (!task_delayed(p))
++		uclamp_rq_inc(rq, p);
++	trace_android_rvh_enqueue_task(rq, p, sched_hook_flags(flags));
+ 	p->sched_class->enqueue_task(rq, p, flags);
+-	trace_android_rvh_after_enqueue_task(rq, p, flags);
++	if (flags & ENQUEUE_DELAYED)
++		uclamp_rq_inc(rq, p);
++	trace_android_rvh_after_enqueue_task(rq, p, sched_hook_flags(flags));
+ 
+ 	if (sched_core_enabled(rq))
+ 		sched_core_enqueue(rq, p);
+@@ -2149,14 +2161,21 @@ static inline void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+ 		update_rq_clock(rq);
+ 
+ 	if (!(flags & DEQUEUE_SAVE)) {
+-		sched_info_dequeue(rq, p);
+-		psi_dequeue(p, flags & DEQUEUE_SLEEP);
++		if (task_delayed(p)) {
++			psi_move_delayed(p, false);
++			if (p->in_iowait)
++				atomic_dec(&rq->nr_iowait);
++		} else {
++			sched_info_dequeue(rq, p);
++			psi_dequeue(p, flags & DEQUEUE_SLEEP);
++		}
+ 	}
+ 
+-	uclamp_rq_dec(rq, p);
+-	trace_android_rvh_dequeue_task(rq, p, flags);
++	if (!task_delayed(p))
++		uclamp_rq_dec(rq, p);
++	trace_android_rvh_dequeue_task(rq, p, sched_hook_flags(flags));
+ 	p->sched_class->dequeue_task(rq, p, flags);
+-	trace_android_rvh_after_dequeue_task(rq, p, flags);
++	trace_android_rvh_after_dequeue_task(rq, p, sched_hook_flags(flags));
+ }
+ 
+ void activate_task(struct rq *rq, struct task_struct *p, int flags)
+@@ -2178,6 +2197,33 @@ void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
+ }
+ EXPORT_SYMBOL_GPL(deactivate_task);
+ 
++/*
++ * Only voluntary fair sleeps may be deferred. Keep deactivate_task()'s
++ * exported contract for migrations, forced removals and the other classes.
++ * Android's dequeue_task callback remains void: its result lives in the
++ * private entity state while the rq lock is held.
++ */
++static void block_task_eevdf(struct rq *rq, struct task_struct *p, unsigned int state)
++{
++	int flags = DEQUEUE_SLEEP | DEQUEUE_NOCLOCK;
++
++	if (p->sched_class != &fair_sched_class || is_special_task_state(state) ||
++	    (state & (TASK_FROZEN | TASK_WAKING | TASK_RTLOCK_WAIT)) ||
++	    ((state & TASK_FREEZABLE) && (state & TASK_UNINTERRUPTIBLE))) {
++		if (p->sched_contributes_to_load)
++			rq->nr_uninterruptible++;
++		deactivate_task(rq, p, flags);
++		return;
++	}
++
++	dequeue_task(rq, p, flags | DEQUEUE_ALLOW_DELAY);
++	if (!task_delayed(p)) {
++		if (p->sched_contributes_to_load)
++			rq->nr_uninterruptible++;
++		smp_store_release(&p->on_rq, 0);
++	}
++}
++
+ static inline int __normal_prio(int policy, int rt_prio, int nice)
+ {
+ 	int prio;
+@@ -2355,6 +2401,10 @@ unsigned long wait_task_inactive(struct task_struct *p, unsigned int match_state
+ 		 */
+ 		rq = task_rq_lock(p, &rf);
+ 		trace_sched_wait_task(p);
++		if (task_delayed(p)) {
++			update_rq_clock(rq);
++			finish_delayed_task_fair(rq, p);
++		}
+ 		running = task_on_cpu(rq, p);
+ 		queued = task_on_rq_queued(p);
+ 		ncsw = 0;
+@@ -3887,6 +3937,22 @@ static int ttwu_runnable(struct task_struct *p, int wake_flags)
+ 	if (task_on_rq_queued(p)) {
+ 		/* check_preempt_curr() may use rq clock */
+ 		update_rq_clock(rq);
++		if (task_delayed(p)) {
++			int en_flags = ENQUEUE_DELAYED | ENQUEUE_WAKEUP | ENQUEUE_NOCLOCK;
++
++			/*
++			 * 6.1 charges I/O at switch-out, while current is
++			 * still p (delayacct_blkio_start relies on this).
++			 * A wake before the final dequeue bypasses activate.
++			 */
++			if (p->in_iowait) {
++				delayacct_blkio_end(p);
++				atomic_dec(&rq->nr_iowait);
++			}
++			if (wake_flags & WF_SYNC)
++				en_flags |= ENQUEUE_WAKEUP_SYNC;
++			enqueue_task(rq, p, en_flags);
++		}
+ 		ttwu_do_wakeup(rq, p, wake_flags, &rf);
+ 		ret = 1;
+ 	}
+@@ -6739,9 +6805,6 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+ 				!(prev_state & TASK_NOLOAD) &&
+ 				!(prev_state & TASK_FROZEN);
+ 
+-			if (prev->sched_contributes_to_load)
+-				rq->nr_uninterruptible++;
+-
+ 			/*
+ 			 * __schedule()			ttwu()
+ 			 *   prev_state = prev->state;    if (p->on_rq && ...)
+@@ -6753,7 +6816,7 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+ 			 *
+ 			 * After this, schedule() must not care about p->state any more.
+ 			 */
+-			deactivate_task(rq, prev, DEQUEUE_SLEEP | DEQUEUE_NOCLOCK);
++			block_task_eevdf(rq, prev, prev_state);
+ 
+ 			if (prev->in_iowait) {
+ 				atomic_inc(&rq->nr_iowait);
+@@ -6797,7 +6860,8 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+ 
+ 		migrate_disable_switch(rq, prev);
+ 		psi_account_irqtime(rq, prev, next);
+-		psi_sched_switch(prev, next, !task_on_rq_queued(prev));
++		psi_sched_switch(prev, next, !task_on_rq_queued(prev) ||
++				 task_delayed(prev));
+ 
+ 		trace_sched_switch(sched_mode & SM_MASK_PREEMPT, prev, next, prev_state);
+ 
+@@ -7236,6 +7300,8 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
+ 		queue_flag &= ~DEQUEUE_MOVE;
+ 
+ 	prev_class = p->sched_class;
++	if (task_delayed(p))
++		finish_delayed_task_fair(rq, p);
+ 	queued = task_on_rq_queued(p);
+ 	running = task_current(rq, p);
+ 	if (queued)
+@@ -7951,6 +8017,8 @@ change:
+ 			queue_flags &= ~DEQUEUE_MOVE;
+ 	}
+ 
++	if (task_delayed(p))
++		finish_delayed_task_fair(rq, p);
+ 	queued = task_on_rq_queued(p);
+ 	running = task_current(rq, p);
+ 	if (queued)
+@@ -10639,6 +10707,8 @@ void sched_move_task(struct task_struct *tsk)
+ 	rq = task_rq_lock(tsk, &rf);
+ 	update_rq_clock(rq);
+ 
++	if (task_delayed(tsk))
++		finish_delayed_task_fair(rq, tsk);
+ 	running = task_current(rq, tsk);
+ 	queued = task_on_rq_queued(tsk);
+ 
+diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
+index 359a49b..04f5281 100644
+--- a/kernel/sched/debug.c
++++ b/kernel/sched/debug.c
+@@ -627,6 +627,8 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
+ 			cfs_rq->nr_spread_over);
+ 	SEQ_printf(m, "  .%-30s: %d\n", "nr_running", cfs_rq->nr_running);
+ 	SEQ_printf(m, "  .%-30s: %d\n", "h_nr_running", cfs_rq->h_nr_running);
++	SEQ_printf(m, "  .%-30s: %u\n", "h_nr_runnable",
++		   READ_ONCE(eevdf_rq(cfs_rq)->h_nr_runnable));
+ 	SEQ_printf(m, "  .%-30s: %d\n", "idle_nr_running",
+ 			cfs_rq->idle_nr_running);
+ 	SEQ_printf(m, "  .%-30s: %d\n", "idle_h_nr_running",
+@@ -965,6 +967,13 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
+ 
+ 	PN(se.exec_start);
+ 	PN(se.vruntime);
++	if (eevdf_state(&p->se)) {
++		SEQ_printf(m, "%-45s:%21llu\n", "eevdf.deadline",
++			   READ_ONCE(eevdf_state(&p->se)->deadline));
++		SEQ_printf(m, "%-45s:%21llu\n", "eevdf.slice",
++			   READ_ONCE(eevdf_state(&p->se)->slice));
++		SEQ_printf(m, "%-45s:%21d\n", "eevdf.delayed", task_delayed(p));
++	}
+ 	PN(se.sum_exec_runtime);
+ 
+ 	nr_switches = p->nvcsw + p->nivcsw;
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index a1fb419..b19283b 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -2192,7 +2192,7 @@ static void update_numa_stats(struct task_numa_env *env,
+ 		ns->load += cpu_load(rq);
+ 		ns->runnable += cpu_runnable(rq);
+ 		ns->util += cpu_util_cfs(cpu);
+-		ns->nr_running += rq->cfs.h_nr_running;
++		ns->nr_running += READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable);
+ 		ns->compute_capacity += capacity_of(cpu);
+ 
+ 		if (find_idle && !rq->nr_running && idle_cpu(cpu)) {
+@@ -5354,7 +5354,8 @@ enqueue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 		se->exec_start = 0;
+ 
+ 	check_schedstat_required();
+-	update_stats_enqueue_fair(cfs_rq, se, flags);
++	if (!eevdf_state(se)->sched_delayed)
++		update_stats_enqueue_fair(cfs_rq, se, flags);
+ 	check_spread(cfs_rq, se);
+ 	if (!curr)
+ 		__enqueue_entity(cfs_rq, se);
+@@ -5414,7 +5415,36 @@ static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 
+ static __always_inline void return_cfs_rq_runtime(struct cfs_rq *cfs_rq);
+ 
+-static void
++static inline int cfs_rq_throttled(struct cfs_rq *cfs_rq);
++
++/* Called with the rq lock. Queued weight stays in the EEVDF average. */
++static void set_entity_delayed(struct sched_entity *se, bool delayed)
++{
++	WARN_ON_ONCE(eevdf_state(se)->sched_delayed == delayed);
++	WRITE_ONCE(eevdf_state(se)->sched_delayed, delayed);
++	if (!entity_is_task(se))
++		return;
++
++	for_each_sched_entity(se) {
++		struct cfs_rq *cfs_rq = cfs_rq_of(se);
++		struct eevdf_rq *state = eevdf_rq(cfs_rq);
++
++		/* Close the previous PELT interval before changing its input. */
++		if (!entity_is_task(se)) {
++			update_load_avg(cfs_rq, se, 0);
++			se_update_runnable(se);
++		}
++		if (delayed)
++			state->h_nr_runnable--;
++		else
++			state->h_nr_runnable++;
++
++		if (cfs_rq_throttled(cfs_rq))
++			break;
++	}
++}
++
++static bool
+ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ {
+ 	int action = UPDATE_TG;
+@@ -5428,6 +5458,15 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 	update_curr(cfs_rq);
+ 	clear_buddies(cfs_rq, se);
+ 
++	if ((flags & DEQUEUE_ALLOW_DELAY) && !(flags & DEQUEUE_DELAYED) &&
++	    !entity_eligible(cfs_rq, se)) {
++		update_load_avg(cfs_rq, se, 0);
++		se_update_runnable(se);
++		update_stats_dequeue_fair(cfs_rq, se, flags);
++		set_entity_delayed(se, true);
++		return false;
++	}
++
+ 	/*
+ 	 * When dequeuing a sched_entity, we must:
+ 	 *   - Update loads to have both entity and cfs_rq synced with now.
+@@ -5440,7 +5479,8 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 	update_load_avg(cfs_rq, se, action);
+ 	se_update_runnable(se);
+ 
+-	update_stats_dequeue_fair(cfs_rq, se, flags);
++	if (!eevdf_state(se)->sched_delayed)
++		update_stats_dequeue_fair(cfs_rq, se, flags);
+ 
+ 	update_entity_lag(cfs_rq, se);
+ 	if (!(flags & DEQUEUE_SLEEP)) {
+@@ -5467,8 +5507,38 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 	if ((flags & (DEQUEUE_SAVE | DEQUEUE_MOVE)) != DEQUEUE_SAVE)
+ 		update_min_vruntime(cfs_rq);
+ 
++	if (flags & DEQUEUE_DELAYED) {
++		set_entity_delayed(se, false);
++		if (eevdf_state(se)->vlag > 0)
++			eevdf_state(se)->vlag = 0;
++	}
++
+ 	if (cfs_rq->nr_running == 0)
+ 		update_idle_cfs_rq_clock_pelt(cfs_rq);
++	return true;
++}
++
++/* Early wakeup: do not account a second enqueue or grant positive lag. */
++static void requeue_delayed_entity(struct sched_entity *se)
++{
++	struct cfs_rq *cfs_rq = cfs_rq_of(se);
++
++	WARN_ON_ONCE(!se->on_rq);
++	update_curr(cfs_rq);
++	update_entity_lag(cfs_rq, se);
++	if (eevdf_state(se)->vlag > 0) {
++		cfs_rq->nr_running--;
++		if (se != cfs_rq->curr)
++			__dequeue_entity(cfs_rq, se);
++		eevdf_state(se)->vlag = 0;
++		place_entity(cfs_rq, se, 0);
++		if (se != cfs_rq->curr)
++			__enqueue_entity(cfs_rq, se);
++		cfs_rq->nr_running++;
++	}
++	update_load_avg(cfs_rq, se, 0);
++	set_entity_delayed(se, false);
++	update_stats_enqueue_fair(cfs_rq, se, ENQUEUE_WAKEUP);
+ }
+ 
+ void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
+@@ -5517,6 +5587,8 @@ static bool eevdf_valid_hint(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 	       !eevdf_state(se)->sched_delayed && entity_eligible(cfs_rq, se);
+ }
+ 
++static void dequeue_entities(struct rq *rq, struct sched_entity *se, int flags);
++
+ static struct sched_entity *
+ pick_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *curr)
+ {
+@@ -5525,12 +5597,15 @@ pick_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *curr)
+ 	trace_android_rvh_pick_next_entity(cfs_rq, curr, &hint);
+ 	se = pick_eevdf(cfs_rq);
+ 	/* A delayed winner must be retired even if a hint was supplied. */
+-	if (se && !eevdf_state(se)->sched_delayed) {
+-		if (eevdf_valid_hint(cfs_rq, hint))
+-			return hint;
+-		if (eevdf_valid_hint(cfs_rq, cfs_rq->next))
+-			return cfs_rq->next;
++	if (se && eevdf_state(se)->sched_delayed) {
++		dequeue_entities(rq_of(cfs_rq), se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
++		/* The task may already be on another CPU. Restart at root. */
++		return NULL;
+ 	}
++	if (eevdf_valid_hint(cfs_rq, hint))
++		return hint;
++	if (eevdf_valid_hint(cfs_rq, cfs_rq->next))
++		return cfs_rq->next;
+ 	return se;
+ }
+ 
+@@ -5551,7 +5626,8 @@ static void put_prev_entity(struct cfs_rq *cfs_rq, struct sched_entity *prev)
+ 	check_spread(cfs_rq, prev);
+ 
+ 	if (prev->on_rq) {
+-		update_stats_wait_start_fair(cfs_rq, prev);
++		if (!eevdf_state(prev)->sched_delayed)
++			update_stats_wait_start_fair(cfs_rq, prev);
+ 		/* Put 'current' back into the tree. */
+ 		__enqueue_entity(cfs_rq, prev);
+ 		/* in !on_rq case, update occurred at dequeue */
+@@ -5851,12 +5927,14 @@ static bool throttle_cfs_rq(struct cfs_rq *cfs_rq)
+ 		if (!se->on_rq)
+ 			goto done;
+ 
+-		dequeue_entity(qcfs_rq, se, DEQUEUE_SLEEP);
++		dequeue_entity(qcfs_rq, se, DEQUEUE_SLEEP |
++			       (eevdf_state(se)->sched_delayed ? DEQUEUE_DELAYED : 0));
+ 
+ 		if (cfs_rq_is_idle(group_cfs_rq(se)))
+ 			idle_task_delta = cfs_rq->h_nr_running;
+ 
+ 		qcfs_rq->h_nr_running -= task_delta;
++		eevdf_rq(qcfs_rq)->h_nr_runnable -= eevdf_rq(cfs_rq)->h_nr_runnable;
+ 		qcfs_rq->idle_h_nr_running -= idle_task_delta;
+ 
+ 		if (qcfs_rq->load.weight) {
+@@ -5874,11 +5952,13 @@ static bool throttle_cfs_rq(struct cfs_rq *cfs_rq)
+ 
+ 		update_load_avg(qcfs_rq, se, 0);
+ 		se_update_runnable(se);
++		update_cfs_group(se);
+ 
+ 		if (cfs_rq_is_idle(group_cfs_rq(se)))
+ 			idle_task_delta = cfs_rq->h_nr_running;
+ 
+ 		qcfs_rq->h_nr_running -= task_delta;
++		eevdf_rq(qcfs_rq)->h_nr_runnable -= eevdf_rq(cfs_rq)->h_nr_runnable;
+ 		qcfs_rq->idle_h_nr_running -= idle_task_delta;
+ 	}
+ 
+@@ -5935,14 +6015,18 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
+ 	for_each_sched_entity(se) {
+ 		struct cfs_rq *qcfs_rq = cfs_rq_of(se);
+ 
+-		if (se->on_rq)
++		if (se->on_rq) {
++			if (eevdf_state(se)->sched_delayed)
++				requeue_delayed_entity(se);
+ 			break;
++		}
+ 		enqueue_entity(qcfs_rq, se, ENQUEUE_WAKEUP);
+ 
+ 		if (cfs_rq_is_idle(group_cfs_rq(se)))
+ 			idle_task_delta = cfs_rq->h_nr_running;
+ 
+ 		qcfs_rq->h_nr_running += task_delta;
++		eevdf_rq(qcfs_rq)->h_nr_runnable += eevdf_rq(cfs_rq)->h_nr_runnable;
+ 		qcfs_rq->idle_h_nr_running += idle_task_delta;
+ 
+ 		/* end evaluation on encountering a throttled cfs_rq */
+@@ -5955,11 +6039,13 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
+ 
+ 		update_load_avg(qcfs_rq, se, UPDATE_TG);
+ 		se_update_runnable(se);
++		update_cfs_group(se);
+ 
+ 		if (cfs_rq_is_idle(group_cfs_rq(se)))
+ 			idle_task_delta = cfs_rq->h_nr_running;
+ 
+ 		qcfs_rq->h_nr_running += task_delta;
++		eevdf_rq(qcfs_rq)->h_nr_runnable += eevdf_rq(cfs_rq)->h_nr_runnable;
+ 		qcfs_rq->idle_h_nr_running += idle_task_delta;
+ 
+ 		/* end evaluation on encountering a throttled cfs_rq */
+@@ -6478,7 +6564,7 @@ static void hrtick_start_fair(struct rq *rq, struct task_struct *p)
+ 
+ 	SCHED_WARN_ON(task_rq(p) != rq);
+ 
+-	if (rq->cfs.h_nr_running > 1) {
++	if (READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable) > 1) {
+ 		u64 slice = eevdf_state(se)->slice;
+ 		u64 ran = se->sum_exec_runtime - se->prev_sum_exec_runtime;
+ 		s64 delta = slice - ran;
+@@ -6584,6 +6670,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	struct sched_entity *se = &p->se;
+ 	int idle_h_nr_running = task_has_idle_policy(p);
+ 	int task_new = !(flags & ENQUEUE_WAKEUP);
++	bool sleeping = task_delayed(p) && !(flags & ENQUEUE_DELAYED);
+ 	int should_iowait_boost;
+ 
+ 	/*
+@@ -6592,7 +6679,8 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	 * Let's add the task's estimated utilization to the cfs_rq's
+ 	 * estimated utilization, before we update schedutil.
+ 	 */
+-	util_est_enqueue(&rq->cfs, p);
++	if (!sleeping)
++		util_est_enqueue(&rq->cfs, p);
+ 
+ 	/*
+ 	 * If in_iowait is set, the code below may not trigger any cpufreq
+@@ -6601,16 +6689,28 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	 */
+ 	should_iowait_boost = p->in_iowait;
+ 	trace_android_rvh_set_iowait(p, rq, &should_iowait_boost);
+-	if (should_iowait_boost)
++	if (should_iowait_boost && !sleeping)
+ 		cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
+ 
++	if (flags & ENQUEUE_DELAYED) {
++		requeue_delayed_entity(se);
++		trace_android_rvh_enqueue_task_fair(rq, p, sched_hook_flags(flags));
++		check_update_overutilized_status(rq);
++		goto enqueue_throttle;
++	}
++
+ 	for_each_sched_entity(se) {
+-		if (se->on_rq)
++		if (se->on_rq) {
++			if (eevdf_state(se)->sched_delayed)
++				requeue_delayed_entity(se);
+ 			break;
++		}
+ 		cfs_rq = cfs_rq_of(se);
+ 		enqueue_entity(cfs_rq, se, flags);
+ 
+ 		cfs_rq->h_nr_running++;
++		if (!sleeping)
++			eevdf_rq(cfs_rq)->h_nr_runnable++;
+ 		cfs_rq->idle_h_nr_running += idle_h_nr_running;
+ 
+ 		if (cfs_rq_is_idle(cfs_rq))
+@@ -6623,7 +6723,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 		flags = ENQUEUE_WAKEUP;
+ 	}
+ 
+-	trace_android_rvh_enqueue_task_fair(rq, p, flags);
++	trace_android_rvh_enqueue_task_fair(rq, p, sched_hook_flags(flags));
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
+ 
+@@ -6632,6 +6732,8 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 		update_cfs_group(se);
+ 
+ 		cfs_rq->h_nr_running++;
++		if (!sleeping)
++			eevdf_rq(cfs_rq)->h_nr_runnable++;
+ 		cfs_rq->idle_h_nr_running += idle_h_nr_running;
+ 
+ 		if (cfs_rq_is_idle(cfs_rq))
+@@ -6675,25 +6777,35 @@ static void set_next_buddy(struct sched_entity *se);
+  * decreased. We remove the task from the rbtree and
+  * update the fair scheduling stats:
+  */
+-static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
++static void dequeue_entities(struct rq *rq, struct sched_entity *se, int flags)
+ {
+ 	struct cfs_rq *cfs_rq;
+-	struct sched_entity *se = &p->se;
+-	int task_sleep = flags & DEQUEUE_SLEEP;
+-	int idle_h_nr_running = task_has_idle_policy(p);
++	struct task_struct *p = entity_is_task(se) ? task_of(se) : NULL;
++	bool task_sleep = flags & DEQUEUE_SLEEP;
++	bool final = flags & DEQUEUE_DELAYED;
+ 	bool was_sched_idle = sched_idle_rq(rq);
+-
+-	util_est_dequeue(&rq->cfs, p);
++	int idle_h_nr_running = p && task_has_idle_policy(p);
++	int queued = !!p;
++	/* Final removal undoes set_entity_delayed() before subtraction. */
++	int runnable = p && (!task_delayed(p) || final);
+ 
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
+-		dequeue_entity(cfs_rq, se, flags);
++		if (!dequeue_entity(cfs_rq, se, flags)) {
++			if (p && se == &p->se) {
++				trace_android_rvh_dequeue_task_fair(rq, p, sched_hook_flags(flags));
++				return;
++			}
++			/* A group proxy stays queued, but its task is gone. */
++			break;
++		}
+ 
+-		cfs_rq->h_nr_running--;
++		cfs_rq->h_nr_running -= queued;
++		eevdf_rq(cfs_rq)->h_nr_runnable -= runnable;
+ 		cfs_rq->idle_h_nr_running -= idle_h_nr_running;
+ 
+ 		if (cfs_rq_is_idle(cfs_rq))
+-			idle_h_nr_running = 1;
++			idle_h_nr_running = queued;
+ 
+ 		/* end evaluation on encountering a throttled cfs_rq */
+ 		if (cfs_rq_throttled(cfs_rq))
+@@ -6711,10 +6823,12 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 				set_next_buddy(se);
+ 			break;
+ 		}
+-		flags |= DEQUEUE_SLEEP;
++		flags |= DEQUEUE_SLEEP | DEQUEUE_ALLOW_DELAY;
++		flags &= ~DEQUEUE_DELAYED;
+ 	}
+ 
+-	trace_android_rvh_dequeue_task_fair(rq, p, flags);
++	if (p && !final)
++		trace_android_rvh_dequeue_task_fair(rq, p, sched_hook_flags(flags));
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
+ 
+@@ -6722,11 +6836,12 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 		se_update_runnable(se);
+ 		update_cfs_group(se);
+ 
+-		cfs_rq->h_nr_running--;
++		cfs_rq->h_nr_running -= queued;
++		eevdf_rq(cfs_rq)->h_nr_runnable -= runnable;
+ 		cfs_rq->idle_h_nr_running -= idle_h_nr_running;
+ 
+ 		if (cfs_rq_is_idle(cfs_rq))
+-			idle_h_nr_running = 1;
++			idle_h_nr_running = queued;
+ 
+ 		/* end evaluation on encountering a throttled cfs_rq */
+ 		if (cfs_rq_throttled(cfs_rq))
+@@ -6735,19 +6850,54 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	}
+ 
+ 	/* At this point se is NULL and we are at root level*/
+-	sub_nr_running(rq, 1);
++	if (queued)
++		sub_nr_running(rq, queued);
+ 
+ 	/* balance early to pull high priority tasks */
+ 	if (unlikely(!was_sched_idle && sched_idle_rq(rq)))
+ 		rq->next_balance = jiffies;
+ 
+ dequeue_throttle:
+-	util_est_update(&rq->cfs, p, task_sleep);
++	if (p && final) {
++		hrtick_update(rq);
++		if (p->sched_contributes_to_load)
++			rq->nr_uninterruptible++;
++		/*
++		 * TTWU may now change task_cpu() without taking this rq lock.
++		 * The original block already charged IO sleep.
++		 * Never dereference p or se after this release.
++		 */
++		smp_store_release(&p->on_rq, 0);
++	}
++}
++
++void finish_delayed_task_fair(struct rq *rq, struct task_struct *p)
++{
++	lockdep_assert_rq_held(rq);
++	dequeue_entities(rq, &p->se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
++}
++
++static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
++{
++	if (!task_delayed(p)) {
++		util_est_dequeue(&rq->cfs, p);
++		util_est_update(&rq->cfs, p, flags & DEQUEUE_SLEEP);
++	}
++	dequeue_entities(rq, &p->se, flags);
+ 	hrtick_update(rq);
+ }
+ 
+ #ifdef CONFIG_SMP
+ 
++/* A synchronous wake may still have delayed sleepers on its CPU. */
++static bool single_runnable_task(struct rq *rq)
++{
++	unsigned int queued = READ_ONCE(rq->cfs.h_nr_running);
++	unsigned int runnable = READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable);
++
++	return queued >= runnable && READ_ONCE(rq->nr_running) == 1 + (queued - runnable);
++}
++
+ /* Working cpumask for: load_balance, load_balance_newidle. */
+ static DEFINE_PER_CPU(cpumask_var_t, load_balance_mask);
+ static DEFINE_PER_CPU(cpumask_var_t, select_rq_mask);
+@@ -6906,7 +7056,7 @@ wake_affine_idle(int this_cpu, int prev_cpu, int sync)
+ 	if (available_idle_cpu(this_cpu) && cpus_share_cache(this_cpu, prev_cpu))
+ 		return available_idle_cpu(prev_cpu) ? prev_cpu : this_cpu;
+ 
+-	if (sync && cpu_rq(this_cpu)->nr_running == 1)
++	if (sync && single_runnable_task(cpu_rq(this_cpu)))
+ 		return this_cpu;
+ 
+ 	if (available_idle_cpu(prev_cpu))
+@@ -7778,7 +7928,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
+ 		goto unlock;
+ 
+ 	cpu = smp_processor_id();
+-	if (sync && cpu_rq(cpu)->nr_running == 1 &&
++	if (sync && single_runnable_task(cpu_rq(cpu)) &&
+ 	    cpumask_test_cpu(cpu, p->cpus_ptr) &&
+ 	    task_fits_cpu(p, cpu)) {
+ 		rcu_read_unlock();
+@@ -8070,6 +8220,16 @@ static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
+ 
+ static void task_dead_fair(struct task_struct *p)
+ {
++	if (task_delayed(p)) {
++		struct rq_flags rf;
++		struct rq *rq = task_rq_lock(p, &rf);
++
++		if (task_delayed(p)) {
++			update_rq_clock(rq);
++			finish_delayed_task_fair(rq, p);
++		}
++		task_rq_unlock(rq, p, &rf);
++	}
+ 	remove_entity_load_avg(&p->se);
+ }
+ 
+@@ -8255,29 +8415,35 @@ pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf
+ 	int new_tasks;
+ 
+ again:
+-	p = pick_task_fair(rq);
+-	if (!p)
+-		goto idle;
+-
+ 	hint = NULL;
+ 	hint_se = NULL;
+ 	repick = false;
++	/* Hooks taking rf can drop the rq lock. Do not cache a pick across them. */
+ 	trace_android_rvh_before_pick_task_fair_v2(rq, &hint, &hint_se, prev, rf);
+ 	if (!eevdf_valid_task_hint(rq, hint))
+ 		hint = NULL;
++#ifdef CONFIG_FAIR_GROUP_SCHED
++	if (!hint && prev && prev->sched_class == &fair_sched_class &&
++	    sched_fair_runnable(rq))
++		trace_android_rvh_before_pick_task_fair(rq, &hint, prev, rf);
++#endif
++	if (!eevdf_valid_task_hint(rq, hint))
++		hint = NULL;
++	hint_se = hint ? &hint->se : NULL;
++
++	p = pick_task_fair(rq);
++	if (!p)
++		goto idle;
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ 	if (!prev || prev->sched_class != &fair_sched_class)
+ 		goto simple;
+ 
+ 	if (!hint) {
+-		trace_android_rvh_before_pick_task_fair(rq, &hint, prev, rf);
+-		if (!hint) {
+-			hint = p;
+-			hint_se = &p->se;
+-			trace_android_rvh_replace_next_task_fair(rq, &hint, &hint_se,
+-							  &repick, false, prev);
+-		}
++		hint = p;
++		hint_se = &p->se;
++		trace_android_rvh_replace_next_task_fair(rq, &hint, &hint_se,
++						      &repick, false, prev);
+ 	}
+ 	if (hint != p && eevdf_valid_task_hint(rq, hint))
+ 		p = hint;
+@@ -8333,6 +8499,10 @@ simple:
+ 	se = &p->se;
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
++		if (cfs_rq->curr == se)
++			continue;
++		if (unlikely(cfs_rq->curr))
++			put_prev_entity(cfs_rq, cfs_rq->curr);
+ 		set_next_entity(cfs_rq, se);
+ 	}
+ 
+@@ -8760,6 +8930,9 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
+ 
+ 	lockdep_assert_rq_held(env->src_rq);
+ 
++	if (task_delayed(p))
++		return 0;
++
+ 	trace_android_rvh_can_migrate_task(p, env->dst_cpu, &can_migrate);
+ 	if (!can_migrate)
+ 		return 0;
+@@ -9694,7 +9867,7 @@ sched_reduced_capacity(struct rq *rq, struct sched_domain *sd)
+ 	 * When there is more than 1 task, the group_overloaded case already
+ 	 * takes care of cpu with reduced capacity
+ 	 */
+-	if (rq->cfs.h_nr_running != 1)
++	if (READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable) != 1)
+ 		return false;
+ 
+ 	return check_cpu_capacity(rq, sd);
+@@ -9727,7 +9900,7 @@ static inline void update_sg_lb_stats(struct lb_env *env,
+ 		sgs->group_load += load;
+ 		sgs->group_util += cpu_util_cfs(i);
+ 		sgs->group_runnable += cpu_runnable(rq);
+-		sgs->sum_h_nr_running += rq->cfs.h_nr_running;
++		sgs->sum_h_nr_running += READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable);
+ 
+ 		nr_running = rq->nr_running;
+ 		sgs->sum_nr_running += nr_running;
+@@ -9958,7 +10131,7 @@ static unsigned int task_running_on_cpu(int cpu, struct task_struct *p)
+ 	if (cpu != task_cpu(p) || !READ_ONCE(p->se.avg.last_update_time))
+ 		return 0;
+ 
+-	if (task_on_rq_queued(p))
++	if (task_on_rq_queued(p) && !task_delayed(p))
+ 		return 1;
+ 
+ 	return 0;
+@@ -10020,7 +10193,7 @@ static inline void update_sg_wakeup_stats(struct sched_domain *sd,
+ 		sgs->group_util += cpu_util_without(i, p);
+ 		sgs->group_runnable += cpu_runnable_without(rq, p);
+ 		local = task_running_on_cpu(i, p);
+-		sgs->sum_h_nr_running += rq->cfs.h_nr_running - local;
++		sgs->sum_h_nr_running += READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable) - local;
+ 
+ 		nr_running = rq->nr_running - local;
+ 		sgs->sum_nr_running += nr_running;
+@@ -10799,7 +10972,7 @@ static struct rq *find_busiest_queue(struct lb_env *env,
+ 		if (rt > env->fbq_type)
+ 			continue;
+ 
+-		nr_running = rq->cfs.h_nr_running;
++		nr_running = READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable);
+ 		if (!nr_running)
+ 			continue;
+ 
+@@ -10948,7 +11121,7 @@ static int need_active_balance(struct lb_env *env)
+ 	 * available on dst_cpu.
+ 	 */
+ 	if ((env->idle != CPU_NOT_IDLE) &&
+-	    (env->src_rq->cfs.h_nr_running == 1)) {
++	    (READ_ONCE(eevdf_rq(&env->src_rq->cfs)->h_nr_runnable) == 1)) {
+ 		if ((check_cpu_capacity(env->src_rq, sd)) &&
+ 		    (capacity_of(env->src_cpu)*sd->imbalance_pct < capacity_of(env->dst_cpu)*100))
+ 			return 1;
+@@ -11651,7 +11824,7 @@ static void nohz_balancer_kick(struct rq *rq)
+ 		 * capacity; kick the ILB to see if there's a better CPU to run
+ 		 * on.
+ 		 */
+-		if (rq->cfs.h_nr_running >= 1 && check_cpu_capacity(rq, sd)) {
++		if (READ_ONCE(eevdf_rq(&rq->cfs)->h_nr_runnable) >= 1 && check_cpu_capacity(rq, sd)) {
+ 			flags = NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
+ 			goto unlock;
+ 		}
+@@ -12660,8 +12833,19 @@ void unregister_fair_sched_group(struct task_group *tg)
+ 	destroy_cfs_bandwidth(tg_cfs_bandwidth(tg));
+ 
+ 	for_each_possible_cpu(cpu) {
+-		if (tg->se[cpu])
+-			remove_entity_load_avg(tg->se[cpu]);
++		struct sched_entity *se = tg->se[cpu];
++
++		if (se && READ_ONCE(eevdf_state(se)->sched_delayed)) {
++			rq = cpu_rq(cpu);
++			raw_spin_rq_lock_irqsave(rq, flags);
++			if (eevdf_state(se)->sched_delayed) {
++				update_rq_clock(rq);
++				dequeue_entities(rq, se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
++			}
++			raw_spin_rq_unlock_irqrestore(rq, flags);
++		}
++		if (se)
++			remove_entity_load_avg(se);
+ 
+ 		/*
+ 		 * Only empty task groups can be destroyed; so we can speculatively
+diff --git a/kernel/sched/pelt.c b/kernel/sched/pelt.c
+index c467050..d02235e 100644
+--- a/kernel/sched/pelt.c
++++ b/kernel/sched/pelt.c
+@@ -281,7 +281,7 @@ EXPORT_SYMBOL_GPL(___update_load_avg);
+  *
+  *   group: [ see update_cfs_group() ]
+  *     se_weight()   = tg->weight * grq->load_avg / tg->load_avg
+- *     se_runnable() = grq->h_nr_running
++ *     se_runnable() = eevdf_rq(grq)->h_nr_runnable
+  *
+  *   runnable_sum = se_runnable() * runnable = grq->runnable_sum
+  *   runnable_avg = runnable_sum
+@@ -328,7 +328,7 @@ int __update_load_avg_cfs_rq(u64 now, struct cfs_rq *cfs_rq)
+ {
+ 	if (___update_load_sum(now, &cfs_rq->avg,
+ 				scale_load_down(cfs_rq->load.weight),
+-				cfs_rq->h_nr_running,
++				eevdf_rq(cfs_rq)->h_nr_runnable,
+ 				cfs_rq->curr != NULL)) {
+ 
+ 		___update_load_avg(&cfs_rq->avg, 1);
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 74daece..3000492 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -823,11 +823,14 @@ static inline struct eevdf_rq *eevdf_rq(struct cfs_rq *cfs_rq);
+ static inline void se_update_runnable(struct sched_entity *se)
+ {
+ 	if (!entity_is_task(se))
+-		se->runnable_weight = se->my_q->h_nr_running;
++		se->runnable_weight = eevdf_rq(se->my_q)->h_nr_runnable;
+ }
+ 
+ static inline long se_runnable(struct sched_entity *se)
+ {
++	if (eevdf_state(se)->sched_delayed)
++		return 0;
++
+ 	if (entity_is_task(se))
+ 		return !!se->on_rq;
+ 	else
+@@ -841,6 +844,9 @@ static inline void se_update_runnable(struct sched_entity *se) {}
+ 
+ static inline long se_runnable(struct sched_entity *se)
+ {
++	if (eevdf_state(se)->sched_delayed)
++		return 0;
++
+ 	return !!se->on_rq;
+ }
+ #endif
+@@ -2284,7 +2290,25 @@ extern const u32		sched_prio_to_wmult[40];
+ #endif
+ 
+ #define ENQUEUE_WAKEUP_SYNC	0x80
++
++/* Private to the fair class. Do not change the Android sched_class ABI. */
+ #define ENQUEUE_INITIAL		0x100
++#define ENQUEUE_DELAYED		0x200
++#define DEQUEUE_DELAYED		0x200
++#define DEQUEUE_ALLOW_DELAY	0x400
++
++/* Keep private scheduler flags out of existing Android vendor callbacks. */
++static inline int sched_hook_flags(int flags)
++{
++	return flags & ~(ENQUEUE_INITIAL | ENQUEUE_DELAYED | DEQUEUE_ALLOW_DELAY);
++}
++
++static inline bool task_delayed(const struct task_struct *p)
++{
++	return eevdf_state(&p->se) && READ_ONCE(eevdf_state(&p->se)->sched_delayed);
++}
++
++void finish_delayed_task_fair(struct rq *rq, struct task_struct *p);
+ 
+ #define RETRY_TASK		((void *)-1UL)
+ 
+diff --git a/kernel/sched/stats.h b/kernel/sched/stats.h
+index b49a96f..be70837 100644
+--- a/kernel/sched/stats.h
++++ b/kernel/sched/stats.h
+@@ -122,6 +122,20 @@ static inline void psi_account_irqtime(struct rq *rq, struct task_struct *curr,
+  * where a task's runnable state changes, and requeues, where a task
+  * and its state are being moved between CPUs and runqueues.
+  */
++/* A sleeping task kept in the EEVDF tree is not TSK_RUNNING. */
++static inline void psi_move_delayed(struct task_struct *p, bool enqueue)
++{
++	int sleeping = 0;
++
++	if (static_branch_likely(&psi_disabled))
++		return;
++	if (p->in_iowait)
++		sleeping |= TSK_IOWAIT;
++	if (p->in_memstall)
++		sleeping |= TSK_MEMSTALL;
++	psi_task_change(p, enqueue ? 0 : p->psi_flags, enqueue ? sleeping : 0);
++}
++
+ static inline void psi_enqueue(struct task_struct *p, bool wakeup)
+ {
+ 	int clear = 0, set = TSK_RUNNING;
+@@ -204,6 +218,7 @@ static inline void psi_sched_switch(struct task_struct *prev,
+ }
+ 
+ #else /* CONFIG_PSI */
++static inline void psi_move_delayed(struct task_struct *p, bool enqueue) {}
+ static inline void psi_enqueue(struct task_struct *p, bool wakeup) {}
+ static inline void psi_dequeue(struct task_struct *p, bool sleep) {}
+ static inline void psi_ttwu_dequeue(struct task_struct *p) {}
