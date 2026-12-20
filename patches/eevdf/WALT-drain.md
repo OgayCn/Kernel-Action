@@ -15,6 +15,8 @@
 
 公开源码中的[累计负载检查](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/317e609aa4fb956c3aff565b62215e5a8041ca0c/kernel/sched/walt/walt.c#L313-L346)包括 CPU 归属、累计 demand 和预测 demand。公开源码与设备模块的行号不同。`migration/5` 是执行者，不能据此确定被出队任务。现有摘录未给出受害任务 PID 或触发断言的具体值，尚不能把该次 panic 确认为 idle 误出队。
 
+如果保留了原来的 last_kmsg，可直接用[离线提取工具和判读说明](../houji/tools/WALT-log.md)。优先检查本次 WALT-BUG 和全核转储开始之间的独立任务记录。后面每个 CPU 的当前任务都可能是 idle，不能据此判断出队对象。
+
 ## 候选改动与验证
 
 [增量 0005](0005-sched-android-stopper-drain.patch)在选定 stopper 之后、交出运行队列锁之前，沿每 CPU 的私有链表完成延迟睡眠任务的最终出队，包括刚进入延迟状态的前一任务。正常早醒和物理摘除都会解除链接。强制迁移遇到延迟睡眠任务时在源 CPU 完成睡眠，由唤醒路径重新选核。保留原来的最终出队回调和 `on_rq` 发布顺序。该改动未修改厂商模块、对外调度类签名、全局 `nr_running` 语义或运行时开关。
