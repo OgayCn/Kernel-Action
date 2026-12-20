@@ -15,7 +15,13 @@ patches=(
     0001-sched-android-kabi-storage.patch
     0002-sched-fair-eevdf.patch
     0003-sched-fair-delayed-dequeue.patch
+    0004-sched-android-sleeper-hooks.patch
 )
+case "${2:-eevdf}" in
+    eevdf) delay=1 ;;
+    eevdf-nodefer) patches+=(diagnostic/disable-delay.patch); delay=0 ;;
+    *) echo "::error::unknown EEVDF variant" >&2; exit 1 ;;
+esac
 for patch in "${patches[@]}"; do
     echo "Checking $patch against current sources"
     # Offset-only moves are fine; never drop context lines or create .rej.
@@ -28,4 +34,5 @@ grep -Fq 'eevdf_bind(&p->se, state);' kernel/sched/core.c
 grep -Fq 'se = pick_eevdf(cfs_rq);' kernel/sched/fair.c
 grep -Fq 'requeue_delayed_entity(se);' kernel/sched/fair.c
 grep -Fq 'block_task_eevdf(rq, prev, prev_state);' kernel/sched/core.c
+grep -Eq "^#define EEVDF_DELAY_DEQUEUE[[:space:]]+$delay$" kernel/sched/sched.h
 git diff --check -- include/linux/sched.h include/linux/sched/task.h kernel/fork.c kernel/sched

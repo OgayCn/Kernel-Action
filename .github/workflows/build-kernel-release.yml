@@ -11,12 +11,13 @@ on:
   workflow_dispatch:
     inputs:
       scheduler:
-        description: '调度器（EEVDF 实验或原版 CFS 对照）'
+        description: '调度器（eevdf-nodefer 仅关闭延迟出队，供故障定位）'
         required: true
         type: choice
         default: eevdf
         options:
           - eevdf
+          - eevdf-nodefer
           - cfs
       ack_only:
         description: '仅构建 ACK 和所选调度器，跳过私库、所有定制补丁及 AnyKernel3'
@@ -49,7 +50,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          [[ "$SCHEDULER" == eevdf || "$SCHEDULER" == cfs ]]
+          [[ "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
           [[ "$VERSION" =~ ^[A-Za-z0-9._-]{0,32}$ ]]
 
       - name: 初始化构建空间
@@ -230,8 +231,8 @@ jobs:
       #     grep -q '^config TCP_CONG_BBR3$' net/ipv4/Kconfig
       #     echo "[+] BBRv3 补丁已应用"
 
-      - name: 检出本次运行提交中的调度器补丁
-        if: inputs.scheduler == 'eevdf'
+      - name: 检出本次运行提交中的调度器补丁与启动测试
+        if: inputs.ack_only || inputs.scheduler != 'cfs'
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -240,8 +241,8 @@ jobs:
           sparse-checkout: patches/eevdf
 
       - name: 应用 EEVDF 增量
-        if: inputs.scheduler == 'eevdf'
-        run: bash "$GITHUB_WORKSPACE/experiment/patches/eevdf/apply.sh" "$GITHUB_WORKSPACE/$CONFIG/common"
+        if: inputs.scheduler != 'cfs'
+        run: bash "$GITHUB_WORKSPACE/experiment/patches/eevdf/apply.sh" "$GITHUB_WORKSPACE/$CONFIG/common" "$SCHEDULER"
 
       - name: 添加内核配置
         if: ${{ !inputs.ack_only }}
@@ -379,6 +380,18 @@ jobs:
           cd "$dist"
           sha256sum Image vmlinux abi.stg kernel_aarch64_Module.symvers > "$GITHUB_WORKSPACE/checks/SHA256SUMS"
 
+      - name: 在 arm64 QEMU 启动本次纯 ACK Image 并测试调度
+        if: inputs.ack_only
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
+          for cpus in 1 4; do
+            bash "$GITHUB_WORKSPACE/experiment/patches/eevdf/smoke/run.sh" \
+              "$CONFIG/out/experiment/Image" "$SCHEDULER" "$GITHUB_WORKSPACE/checks/serial-$cpus.log" "$cpus"
+          done
+
       - name: 保存 ACK Bazel 磁盘缓存
         if: ${{ always() && inputs.ack_only && steps.bazel-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
@@ -400,6 +413,7 @@ jobs:
             checks/manifest.xml
             checks/kernel.config
             checks/SHA256SUMS
+            checks/serial-*.log
             ${{ env.CONFIG }}/out/experiment/abi_stgdiff/
             ${{ env.CONFIG }}/out/experiment/abi.stg
             ${{ env.CONFIG }}/out/experiment/kernel_aarch64_Module.symvers

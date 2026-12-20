@@ -1,0 +1,13 @@
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index cb3bde2..f4c3c03 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -2309,7 +2309,7 @@ static inline bool task_delayed(const struct task_struct *p)
+ }
+ 
+ /* Build-time isolation of task and group delay, never a runtime knob. */
+-#define EEVDF_DELAY_DEQUEUE	1
++#define EEVDF_DELAY_DEQUEUE	0
+ 
+ bool fair_task_may_delay(struct task_struct *p);
+ void finish_delayed_task_fair(struct rq *rq, struct task_struct *p);

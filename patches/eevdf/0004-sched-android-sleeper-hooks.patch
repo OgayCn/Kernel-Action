@@ -1,0 +1,225 @@
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index d48e0e8..d9e292d 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2142,11 +2142,14 @@ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
+ 
+ 	if (!task_delayed(p))
+ 		uclamp_rq_inc(rq, p);
+-	trace_android_rvh_enqueue_task(rq, p, sched_hook_flags(flags));
++	/* Early wake keeps the same physical queue membership. */
++	if (!(flags & ENQUEUE_DELAYED))
++		trace_android_rvh_enqueue_task(rq, p, sched_hook_flags(flags));
+ 	p->sched_class->enqueue_task(rq, p, flags);
+ 	if (flags & ENQUEUE_DELAYED)
+ 		uclamp_rq_inc(rq, p);
+-	trace_android_rvh_after_enqueue_task(rq, p, sched_hook_flags(flags));
++	else
++		trace_android_rvh_after_enqueue_task(rq, p, sched_hook_flags(flags));
+ 
+ 	if (sched_core_enabled(rq))
+ 		sched_core_enqueue(rq, p);
+@@ -2173,9 +2176,16 @@ static inline void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+ 
+ 	if (!task_delayed(p))
+ 		uclamp_rq_dec(rq, p);
+-	trace_android_rvh_dequeue_task(rq, p, sched_hook_flags(flags));
++	/*
++	 * Android 6.1 hooks track queue membership, including SAVE/RESTORE
++	 * and migration. Do not announce removal while p stays on the rq.
++	 * dequeue_entities() emits both hooks at the final removal.
++	 */
++	if (!(flags & DEQUEUE_ALLOW_DELAY))
++		trace_android_rvh_dequeue_task(rq, p, sched_hook_flags(flags));
+ 	p->sched_class->dequeue_task(rq, p, flags);
+-	trace_android_rvh_after_dequeue_task(rq, p, sched_hook_flags(flags));
++	if (!(flags & DEQUEUE_ALLOW_DELAY))
++		trace_android_rvh_after_dequeue_task(rq, p, sched_hook_flags(flags));
+ }
+ 
+ void activate_task(struct rq *rq, struct task_struct *p, int flags)
+@@ -2207,21 +2217,20 @@ static void block_task_eevdf(struct rq *rq, struct task_struct *p, unsigned int
+ {
+ 	int flags = DEQUEUE_SLEEP | DEQUEUE_NOCLOCK;
+ 
+-	if (p->sched_class != &fair_sched_class || is_special_task_state(state) ||
++	if (!EEVDF_DELAY_DEQUEUE || p->sched_class != &fair_sched_class ||
++	    is_special_task_state(state) ||
+ 	    (state & (TASK_FROZEN | TASK_WAKING | TASK_RTLOCK_WAIT)) ||
+-	    ((state & TASK_FREEZABLE) && (state & TASK_UNINTERRUPTIBLE))) {
++	    ((state & TASK_FREEZABLE) && (state & TASK_UNINTERRUPTIBLE)) ||
++	    !fair_task_may_delay(p)) {
++		/* Keep ACK 6.1 on_rq ordering for every immediate sleep. */
+ 		if (p->sched_contributes_to_load)
+ 			rq->nr_uninterruptible++;
+ 		deactivate_task(rq, p, flags);
+ 		return;
+ 	}
+ 
++	/* The leaf decision is final under the rq lock. */
+ 	dequeue_task(rq, p, flags | DEQUEUE_ALLOW_DELAY);
+-	if (!task_delayed(p)) {
+-		if (p->sched_contributes_to_load)
+-			rq->nr_uninterruptible++;
+-		smp_store_release(&p->on_rq, 0);
+-	}
+ }
+ 
+ static inline int __normal_prio(int policy, int rt_prio, int nice)
+diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
+index 04f5281..700cf8c 100644
+--- a/kernel/sched/debug.c
++++ b/kernel/sched/debug.c
+@@ -973,6 +973,7 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
+ 		SEQ_printf(m, "%-45s:%21llu\n", "eevdf.slice",
+ 			   READ_ONCE(eevdf_state(&p->se)->slice));
+ 		SEQ_printf(m, "%-45s:%21d\n", "eevdf.delayed", task_delayed(p));
++		SEQ_printf(m, "%-45s:%21d\n", "eevdf.delay_dequeue", EEVDF_DELAY_DEQUEUE);
+ 	}
+ 	PN(se.sum_exec_runtime);
+ 
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index b19283b..bba3622 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -3614,7 +3614,8 @@ account_entity_enqueue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 		struct rq *rq = rq_of(cfs_rq);
+ 
+ 		account_numa_enqueue(rq, task_of(se));
+-		list_add(&se->group_node, &rq->cfs_tasks);
++		if (!eevdf_state(se)->sched_delayed)
++			list_add(&se->group_node, &rq->cfs_tasks);
+ 	}
+ #endif
+ 	cfs_rq->nr_running++;
+@@ -3629,7 +3630,8 @@ account_entity_dequeue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ #ifdef CONFIG_SMP
+ 	if (entity_is_task(se)) {
+ 		account_numa_dequeue(rq_of(cfs_rq), task_of(se));
+-		list_del_init(&se->group_node);
++		if (!eevdf_state(se)->sched_delayed)
++			list_del_init(&se->group_node);
+ 	}
+ #endif
+ 	cfs_rq->nr_running--;
+@@ -5425,6 +5427,18 @@ static void set_entity_delayed(struct sched_entity *se, bool delayed)
+ 	if (!entity_is_task(se))
+ 		return;
+ 
++#ifdef CONFIG_SMP
++	/*
++	 * 6.1 vendor balancers may walk cfs_tasks without can_migrate_task().
++	 * Hide sleepers from pull candidates, not from the EEVDF timeline.
++	 * Only early wake restores the list node; final removal cleared on_rq.
++	 */
++	if (delayed)
++		list_del_init(&se->group_node);
++	else if (se->on_rq)
++		list_add(&se->group_node, &rq_of(cfs_rq_of(se))->cfs_tasks);
++#endif
++
+ 	for_each_sched_entity(se) {
+ 		struct cfs_rq *cfs_rq = cfs_rq_of(se);
+ 		struct eevdf_rq *state = eevdf_rq(cfs_rq);
+@@ -5444,6 +5458,15 @@ static void set_entity_delayed(struct sched_entity *se, bool delayed)
+ 	}
+ }
+ 
++/* Called only for the current fair task with the rq lock held. */
++bool fair_task_may_delay(struct task_struct *p)
++{
++	struct cfs_rq *cfs_rq = task_cfs_rq(p);
++
++	update_curr(cfs_rq);
++	return !entity_eligible(cfs_rq, &p->se);
++}
++
+ static bool
+ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ {
+@@ -5458,8 +5481,10 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 	update_curr(cfs_rq);
+ 	clear_buddies(cfs_rq, se);
+ 
+-	if ((flags & DEQUEUE_ALLOW_DELAY) && !(flags & DEQUEUE_DELAYED) &&
+-	    !entity_eligible(cfs_rq, se)) {
++	/* The core has committed to retaining the leaf. Decide groups here. */
++	if (EEVDF_DELAY_DEQUEUE && (flags & DEQUEUE_ALLOW_DELAY) &&
++	    !(flags & DEQUEUE_DELAYED) &&
++	    (entity_is_task(se) || !entity_eligible(cfs_rq, se))) {
+ 		update_load_avg(cfs_rq, se, 0);
+ 		se_update_runnable(se);
+ 		update_stats_dequeue_fair(cfs_rq, se, flags);
+@@ -6694,7 +6719,6 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 
+ 	if (flags & ENQUEUE_DELAYED) {
+ 		requeue_delayed_entity(se);
+-		trace_android_rvh_enqueue_task_fair(rq, p, sched_hook_flags(flags));
+ 		check_update_overutilized_status(rq);
+ 		goto enqueue_throttle;
+ 	}
+@@ -6788,14 +6812,17 @@ static void dequeue_entities(struct rq *rq, struct sched_entity *se, int flags)
+ 	int queued = !!p;
+ 	/* Final removal undoes set_entity_delayed() before subtraction. */
+ 	int runnable = p && (!task_delayed(p) || final);
++	const int sleep_flags = DEQUEUE_SLEEP | DEQUEUE_NOCLOCK;
++
++	/* Final removal bypasses core dequeue_task(). Groups own no task. */
++	if (p && final)
++		trace_android_rvh_dequeue_task(rq, p, sleep_flags);
+ 
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
+ 		if (!dequeue_entity(cfs_rq, se, flags)) {
+-			if (p && se == &p->se) {
+-				trace_android_rvh_dequeue_task_fair(rq, p, sched_hook_flags(flags));
++			if (p && se == &p->se)
+ 				return;
+-			}
+ 			/* A group proxy stays queued, but its task is gone. */
+ 			break;
+ 		}
+@@ -6827,8 +6854,9 @@ static void dequeue_entities(struct rq *rq, struct sched_entity *se, int flags)
+ 		flags &= ~DEQUEUE_DELAYED;
+ 	}
+ 
+-	if (p && !final)
+-		trace_android_rvh_dequeue_task_fair(rq, p, sched_hook_flags(flags));
++	if (p)
++		trace_android_rvh_dequeue_task_fair(rq, p,
++					final ? sleep_flags : sched_hook_flags(flags));
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
+ 
+@@ -6860,6 +6888,7 @@ static void dequeue_entities(struct rq *rq, struct sched_entity *se, int flags)
+ dequeue_throttle:
+ 	if (p && final) {
+ 		hrtick_update(rq);
++		trace_android_rvh_after_dequeue_task(rq, p, sleep_flags);
+ 		if (p->sched_contributes_to_load)
+ 			rq->nr_uninterruptible++;
+ 		/*
+@@ -12688,7 +12717,7 @@ static void set_next_task_fair(struct rq *rq, struct task_struct *p, bool first)
+ 	struct sched_entity *se = &p->se;
+ 
+ #ifdef CONFIG_SMP
+-	if (task_on_rq_queued(p)) {
++	if (task_on_rq_queued(p) && !task_delayed(p)) {
+ 		/*
+ 		 * Move the next running task to the front of the list, so our
+ 		 * cfs_tasks list becomes MRU one.
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 3000492..cb3bde2 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -2308,6 +2308,10 @@ static inline bool task_delayed(const struct task_struct *p)
+ 	return eevdf_state(&p->se) && READ_ONCE(eevdf_state(&p->se)->sched_delayed);
+ }
+ 
++/* Build-time isolation of task and group delay, never a runtime knob. */
++#define EEVDF_DELAY_DEQUEUE	1
++
++bool fair_task_may_delay(struct task_struct *p);
+ void finish_delayed_task_fair(struct rq *rq, struct task_struct *p);
+ 
+ #define RETRY_TASK		((void *)-1UL)
