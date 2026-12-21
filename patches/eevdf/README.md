@@ -1,6 +1,8 @@
 # Android 14 GKI 6.1.195 调度器实验
 
-第一阶段只验证 EEVDF 和延迟出队。实验范围为 arm64、KMI 11，纯 ACK 和带设备补丁的对照已通过严格 ABI 检查与 QEMU 基本负载，普通版小米 14 尚未通过开机和音频验收。[另一套 SUSFS 集成](https://github.com/OgayCn/Kernel-Action/issues/3)虽能进桌面，随后出现三次 WALT 崩溃。参见 [0005 的分析和分组复测](WALT-drain.md)。不要将未验收的镜像作为日常内核或发布版本。
+第一阶段的 0001–0005 已随 [#4](https://github.com/OgayCn/Kernel-Action/pull/4) 合入。小米 14 在本轮 SUSFS 基础负载下[已确认解决 WALT 重启](https://github.com/OgayCn/Kernel-Action/issues/3#issuecomment-7900190379)。普通版的音频问题见 [#2](https://github.com/OgayCn/Kernel-Action/pull/2)。下文保留第一阶段实验分支和对照记录。
+
+[第二阶段固定启用 BORE 7.0.3](bore703/README.md) 只在显式选择 `bore703` 时额外应用 0006。原有 `eevdf`、`eevdf-nodefer` 和 CFS 仍为对照。当前 SUSFS 组合的完整 KMI/ABI 检查留到最终验收。实验镜像仅用于验证。
 
 ## 输入和代码来源
 
