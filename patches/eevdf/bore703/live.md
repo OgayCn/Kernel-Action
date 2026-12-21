@@ -43,6 +43,7 @@
 | [写者计时](https://github.com/Sophiellea/Kernel-Action/actions/runs/50758321592) | 四核下 64 个忙任务与写者同核时一次写耗时 258.587 ms，写者线程 CPU 时间为 0.892 ms。异核四次为 0.568–0.853 ms。单个运行队列的内核计时不涵盖等锁或完整关中断区间。 |
 | [热插拔](https://github.com/Sophiellea/Kernel-Action/actions/runs/50760048346) 与 [并发切换](https://github.com/Sophiellea/Kernel-Action/actions/runs/50763921068) | 四核至三核再恢复时 OFF 基准片为 2.1、1.4、2.1 ms。另完成 16 轮热插拔与切换，以及 2000 次写入对应的 1000 次切换。仅用户态计时窗口确认交叠。 |
 | [调度属性](https://github.com/Sophiellea/Kernel-Action/actions/runs/50768552580) | 保留 6.1 的 SCHED_OTHER 行为，未引入 6.12 的用户自选片接口。三份镜像共 70 次 runtime 请求均读回 0，10 组 RESET_ON_FORK 检查通过。 |
+| [SCHED_DEADLINE 回到 SCHED_OTHER](https://github.com/Sophiellea/Kernel-Action/actions/runs/50785732831) | 单核和四核共 20 次，当前任务和管道阻塞任务各 10 次。runtime、deadline、period 分别读回 2、12、20 ms。转回后 nice 为 5，权重为 343040，在线两态片长与各自对照一致。未覆盖换类和切换模式并发。 |
 | [跨代唤醒和继承](https://github.com/Sophiellea/Kernel-Action/actions/runs/50770452463) | 四核管道等待者唤醒后、首次运行前，deadline 减 vruntime 在同代 ON 为 −14 ms，跨代 ON 为 2 ms，OFF 为 2.1 ms。首个子进程 Q8 为 569，父睡眠时已清零，跨代后新子进程 Q8 为 0。两次 fork 的时间间隔无法单独证明内部缓存命中。 |
 
 [小米 14 的 SUSFS 构建](https://github.com/OgayCn/Kernel-Action/actions/runs/50763240201)已完成制品核验。独立设备分支采用专用构建入口。本增量不包含该入口。
@@ -55,4 +56,8 @@
 
 [设备方在同一次启动中完成两轮 ON→OFF→ON](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7909501810)。四次写入均成功，第一轮代次 0→1→2，第二轮 2→3→4。六份快照中总开关与任务模式一致，`switching=0`、`delay_dequeue=1`。8 核在线时基准片由 4 ms 降至 2.8 ms，再恢复为 4 ms。两轮均无新增 `md_history` 记录。第一轮未专门观察卡顿，第二轮机主未察觉卡顿。
 
-260.8 ms 和 229.8 ms 是关闭写入返回到下一次开启写入发起之间的间隔。单次写入的耗时仍未知。本次通过了轻载切换检查，[恢复 ON 后的日常观察](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7909543146)、持续 OFF 负载、长时稳定性和异常恢复仍待验证。完整 SUSFS KMI/ABI 留到最终验收。原计划中可调参数的边界测试也未完成，当前仅提供总开关。
+260.8 ms 和 229.8 ms 是关闭写入返回到下一次开启写入发起之间的间隔。单次写入的耗时仍未知。两轮轻载切换检查通过。
+
+[第二轮恢复 ON 后约两小时的日常观察](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912486202)通过。机主未发现异常，期间未重启，`md_history` 无新增。结束时仍为第 4 代 ON，切换标志为 0，基准片 4 ms，延迟出队开启。这个窗口内未逐项确认前后台切换、实际播放和熄屏唤醒。
+
+[12–24 小时混合使用观察](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912640841)、持续 OFF 负载和异常恢复仍待验证。完整 SUSFS KMI/ABI 留到最终验收。原计划中可调参数的边界测试也未完成，当前仅提供总开关。
