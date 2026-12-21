@@ -1,5 +1,7 @@
 # Android 14 6.1.195 · 固定启用 BORE 7.0.3
 
+本页介绍固定版 `bore703`。另有[启动选择与在线切换实验](live.md)，只有显式选择相应变体时才会应用 0007 或 0008。
+
 本增量针对 [#4 的合入点](https://github.com/OgayCn/Kernel-Action/commit/55e3284920fc894114cf42c0103e018164ba8320)，对应 [Issue #1](https://github.com/OgayCn/Kernel-Action/issues/1)。基线为 ACK `9025edaf034a`、Kleaf `8d85f3153a14` 和完整 EEVDF 0001–0005。小米 14 的 [SUSFS + EEVDF 对照](https://github.com/OgayCn/Kernel-Action/actions/runs/50655053735) 开启延迟出队。[三组实测](https://github.com/OgayCn/Kernel-Action/issues/3#issuecomment-7900026364)只覆盖第一阶段。
 
 ## 构建范围

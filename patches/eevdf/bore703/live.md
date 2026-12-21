@@ -1,0 +1,48 @@
+# BORE 7.0.3 启动选择与在线切换
+
+本实验基于 [固定启用版 0006](https://github.com/OgayCn/Kernel-Action/pull/5) 的 `58137ed`，对应 [Issue #1](https://github.com/OgayCn/Kernel-Action/issues/1) 的第三阶段。目标为 Android 14、arm64、ACK 6.1.195、KMI 11。两份增量与下方纯 ACK 及设备候选使用的文件逐字节一致。本目录的脚本只按调用参数选补丁，不根据工作流名称、设备分支或版本后缀推断模式。
+
+## 选择构建
+
+每次选择一个变体，从独立、干净的同版本源码开始。先应用原有集成补丁，再从仓库根目录运行 `bash patches/eevdf/apply.sh "$COMMON" bore703-live`。保留原工作流选项，未给第二参数时仍应用纯 EEVDF。
+
+| 第二参数 | 最后一份补丁 | 启动和运行时行为 |
+| --- | --- | --- |
+| `eevdf` | 0005 | EEVDF 与延迟出队 |
+| `bore703` | 0006 | 固定开启 BORE，无总开关 |
+| `bore703-mode` | 0007 | 启动时选择，`kernel.sched_bore` 为 0444，只读 |
+| `bore703-live` | 0008 | 启动时选择，`kernel.sched_bore` 为 0644，支持在线切换 |
+
+`eevdf-nodefer` 仍只用于延迟出队诊断。CFS 对照跳过整套脚本。0007、0008 均默认开启，启动参数 `sched_bore=0` 或 `sched_bore=1` 可指定初始策略。OFF 保留 EEVDF 与延迟出队。要退回 CFS 需要独立的可恢复镜像。设备一旦无法启动，在线开关无法承担恢复功能。
+
+0007、0008 两个变体在应用前校验各自需要的 BORE 文件。0008 的成功标记为 `BORE_VERSION=7.0.3 BORE_LIVE_SWITCH=1 EEVDF_DELAY_DEQUEUE=1`。若脚本中途失败，丢弃本次实验工作区，在新源码上重试。不要在已部分应用的源码上重叠补丁。
+
+| 补丁 | SHA-256 |
+| --- | --- |
+| 0006 | `b4b1ed6139a75f8d3f390e416e5a21511fd5fbae007adfa24a3afd54deb35d2e` |
+| 0007 | `c5f914ef745ee0f6a263e772c8db2f8a5473900ff72b09353e84e9238aa21f2e` |
+| 0008 | `1bb30f297f1130ec66215f49c32052b5aef837ddc54913d4398d20d763374a6f` |
+
+## 如何判断切换完成
+
+在支持 SYSCTL 与 SMP 的构建中，0008 只接受从文件开头写入单个 0 或 1，可带一个换行。重复写入当前值不升代。访问仍受 Android 权限与 SELinux 限制。没有写入权限时保持设备原状，在隔离的纯 ACK 实验中验证写入。
+
+1. 初代为 0。写者先持有 CPU 热插拔读锁，再取模式互斥锁。仅在发布起止边界时短暂持有任务列表写锁，避免持有它逐个获取运行队列锁。
+2. 转换逐个覆盖运行队列。已入队及延迟保留的实体需要同步权重、片长、有效期限和组统计。随后每批至多 64 个任务引用复核睡眠者。任务首次入队、迁移、唤醒及退出优先级继承时还会检查目标策略。
+3. 0008 的任务私有 BORE 上下文为 56 字节，含代次与 futex 等待代次。跨代时清零旧罚分、缓存和未消费的睡眠补偿。保留等待标志直至原等待退出，旧等待不会获得新代的 futex 优待。
+4. 成功返回后核对总开关、`/proc/<tid>/sched` 的 `bore.enabled`、`bore.generation`、`bore.switching`、`eevdf.base_slice_ns` 和 `eevdf.delay_dequeue`。同一任务的模式和代次来自同一次读取，切换标志为全局值。并发切换时单份快照无法证明全系统收敛。
+
+## 可复核的实验
+
+下列测试来自 fork 的独立实验分支，链接对应实际使用的源码和日志。测试镜像仅供 QEMU 使用。
+
+| 项目 | 结果和局限 |
+| --- | --- |
+| [启动选择](https://github.com/Sophiellea/Kernel-Action/actions/runs/50749281732) 与 [在线切换](https://github.com/Sophiellea/Kernel-Action/actions/runs/50751832670) | 纯 ACK 严格 KMI/ABI 通过。HZ=250 时 ON 基准片 4 ms，OFF 单核 0.7 ms、四核 2.1 ms。两态均保留延迟出队。 |
+| [优先级继承](https://github.com/Sophiellea/Kernel-Action/actions/runs/50755028496) 与 [调度组](https://github.com/Sophiellea/Kernel-Action/actions/runs/50756679764) | PI 提升跨切换保持，解锁回到原优先级。双写者、fork、迁移、组权重与策略切换回放通过。 |
+| [写者计时](https://github.com/Sophiellea/Kernel-Action/actions/runs/50758321592) | 四核下 64 个忙任务与写者同核时一次写耗时 258.587 ms，写者线程 CPU 时间为 0.892 ms。异核四次为 0.568–0.853 ms。单个运行队列的内核计时不涵盖等锁或完整关中断区间。 |
+| [热插拔](https://github.com/Sophiellea/Kernel-Action/actions/runs/50760048346) 与 [并发切换](https://github.com/Sophiellea/Kernel-Action/actions/runs/50763921068) | 四核至三核再恢复时 OFF 基准片为 2.1、1.4、2.1 ms。另完成 16 轮热插拔与切换，以及 2000 次写入对应的 1000 次切换。仅用户态计时窗口确认交叠。 |
+| [调度属性](https://github.com/Sophiellea/Kernel-Action/actions/runs/50768552580) | 保留 6.1 的 SCHED_OTHER 行为，未引入 6.12 的用户自选片接口。三份镜像共 70 次 runtime 请求均读回 0，10 组 RESET_ON_FORK 检查通过。 |
+| [跨代唤醒和继承](https://github.com/Sophiellea/Kernel-Action/actions/runs/50770452463) | 四核管道等待者唤醒后、首次运行前，deadline 减 vruntime 在同代 ON 为 −14 ms，跨代 ON 为 2 ms，OFF 为 2.1 ms。首个子进程 Q8 为 569，父睡眠时已清零，跨代后新子进程 Q8 为 0。两次 fork 的时间间隔无法单独证明内部缓存命中。 |
+
+[小米 14 的 SUSFS 构建](https://github.com/OgayCn/Kernel-Action/actions/runs/50763240201)已完成制品核验，实测进度见 [#1 的设备记录](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7907153067)。独立设备分支采用专用构建入口。本增量不包含该入口。完整 SUSFS KMI/ABI 仍待最终验收。尚需核对实际设备上的两态、长时稳定性和异常恢复。原计划中可调参数的边界测试也未完成，当前仅提供总开关。
