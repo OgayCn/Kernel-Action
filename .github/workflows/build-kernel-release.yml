@@ -121,10 +121,13 @@ jobs:
           cd "$CONFIG"
           test ! -e out/strict
           log="$RUNNER_TEMP/kleaf.log"
+          events="$RUNNER_TEMP/kleaf-events.json"
+          [[ ! -e "$log" && ! -L "$log" && ! -e "$events" && ! -L "$events" ]]
           rc=0
           env GITHUB_ENV="$RUNNER_TEMP/unused.env" GITHUB_OUTPUT="$RUNNER_TEMP/unused.output" \
             GITHUB_STEP_SUMMARY="$RUNNER_TEMP/unused.summary" GITHUB_PATH="$RUNNER_TEMP/unused.path" \
             tools/bazel run --lto=thin --defconfig_fragment=//common:arch/arm64/configs/ksu.fragment \
+            --build_event_json_file="$events" \
             //common:kernel_aarch64_abi_dist -- --dist_dir=out/strict > "$log" 2>&1 || rc=$?
           echo "abi_dist_exit=$rc"
           audit_rc=0
