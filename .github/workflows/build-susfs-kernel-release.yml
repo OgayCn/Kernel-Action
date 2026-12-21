@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       scheduler:
-        description: '调度器组：cfs（跳过 EEVDF）、eevdf-nodefer（关闭延迟出队）、eevdf（完整）'
+        description: '调度器组：cfs（跳过 EEVDF）、eevdf-nodefer（关闭延迟出队）、eevdf（完整）、bore703-live（BORE 7.0.3 默认开启并支持在线切换）'
         required: true
         default: 'cfs'
         type: choice
@@ -16,6 +16,7 @@ on:
           - cfs
           - eevdf-nodefer
           - eevdf
+          - bore703-live
       version:
         description: '自定义版本号后缀/留空默认lz'
         required: false
@@ -254,7 +255,7 @@ jobs:
           "$GITHUB_WORKSPACE/git-repo/repo" manifest -r -o "$GITHUB_WORKSPACE/checks/manifest.xml"
 
       - name: 应用 EEVDF 补丁
-        # CFS 对照跳过此步；eevdf-nodefer/eevdf 由 apply.sh 设置延迟出队开关
+        # CFS 对照跳过此步；eevdf-nodefer、eevdf 和 bore703-live 由 apply.sh 选择对应变体
         if: ${{ inputs.scheduler != 'cfs' }}
         run: |
           set -euo pipefail
