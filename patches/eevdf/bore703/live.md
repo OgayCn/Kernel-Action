@@ -60,7 +60,21 @@
 
 [第二轮恢复 ON 后约两小时的日常观察](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912486202)通过。机主未发现异常，期间未重启，`md_history` 无新增。结束时仍为第 4 代 ON，切换标志为 0，基准片 4 ms，延迟出队开启。[机主补充的场景](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912862689)包括视频、论坛、即时通信、锁屏待机和游戏。按机主意愿，本轮观察到此结束。未单独核实这两小时内的实际出声和深睡状态，也未做 12–24 小时长测或连续内存监测。
 
-[短时 OFF 使用对照](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912992242)需由机主另行同意，目前尚无结果。完整 SUSFS KMI/ABI 留到最终验收。原计划中可调参数的边界测试也未完成，当前仅提供总开关。
+[短时 OFF 使用对照](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7913389057)经机主另行授权完成。设备从第 4 代 ON 转为第 5 代 OFF，保持约 240.4 秒后恢复第 6 代 ON。两次 OFF 快照的 burst、罚分和分数均为零，基准片为 2.8 ms，延迟出队开启。机主确认视频出声、即时通信、前后台切换及熄屏亮屏正常。恢复时基准片为 4 ms，未重启，异常记录无新增。结果限于本次短时使用。原计划中可调参数的边界测试未完成，当前仅提供总开关。
+
+## 四份实测镜像的调度结构
+
+核对内层 ZIP 和 Image 摘要后，按 [Linux 6.1 BTF 格式](https://docs.kernel.org/6.1/bpf/btf.html)读取 [CFS](https://github.com/OgayCn/Kernel-Action/actions/runs/50637406317)、[EEVDF](https://github.com/OgayCn/Kernel-Action/actions/runs/50655053735)、[固定版](https://github.com/OgayCn/Kernel-Action/actions/runs/50730840011)、[在线版](https://github.com/OgayCn/Kernel-Action/actions/runs/50763240201)四份 SUSFS Image。下列结构的尺寸和 366 个直接成员的名称、顺序、位偏移、位域宽度均一致。
+
+| 结构 | 字节 | 直接成员数 |
+| --- | ---: | ---: |
+| task_struct | 4800 | 216 |
+| sched_entity | 320 | 19 |
+| cfs_rq | 384 | 26 |
+| rq | 3840 | 84 |
+| task_group | 512 | 21 |
+
+四份镜像的 `task_struct.se` 均位于字节偏移 192，`sched_entity.android_kabi_reserved1` 均位于结构内字节偏移 256，类型为 8 字节的 `u64`。单独分配的私有 `bore_task_state` 从固定版 112 字节增至在线版 136 字节。这里只核对指定布局，不能证明保留槽没有其他使用者。严格 KMI、受保护导出、STG、模块符号版本与厂商模块兼容性仍需独立验收。
 
 ## 回退对照
 
