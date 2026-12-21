@@ -45,4 +45,8 @@
 | [调度属性](https://github.com/Sophiellea/Kernel-Action/actions/runs/50768552580) | 保留 6.1 的 SCHED_OTHER 行为，未引入 6.12 的用户自选片接口。三份镜像共 70 次 runtime 请求均读回 0，10 组 RESET_ON_FORK 检查通过。 |
 | [跨代唤醒和继承](https://github.com/Sophiellea/Kernel-Action/actions/runs/50770452463) | 四核管道等待者唤醒后、首次运行前，deadline 减 vruntime 在同代 ON 为 −14 ms，跨代 ON 为 2 ms，OFF 为 2.1 ms。首个子进程 Q8 为 569，父睡眠时已清零，跨代后新子进程 Q8 为 0。两次 fork 的时间间隔无法单独证明内部缓存命中。 |
 
-[小米 14 的 SUSFS 构建](https://github.com/OgayCn/Kernel-Action/actions/runs/50763240201)已完成制品核验，实测进度见 [#1 的设备记录](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7907153067)。独立设备分支采用专用构建入口。本增量不包含该入口。完整 SUSFS KMI/ABI 仍待最终验收。尚需核对实际设备上的两态、长时稳定性和异常恢复。原计划中可调参数的边界测试也未完成，当前仅提供总开关。
+[小米 14 的 SUSFS 构建](https://github.com/OgayCn/Kernel-Action/actions/runs/50763240201)已完成制品核验。独立设备分支采用专用构建入口。本增量不包含该入口。
+
+[设备方首测反馈](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7908849946)记录了三次独立启动，每次超过 15 分钟，未发现异常。其中一次有只读快照，运行约 26.5 分钟，WALT 已加载，音频服务运行中，`md_history` 无新增。采样任务的 BORE 版本为 7.0.3，模式为 ON，代次为 0，切换标志为 0，基准片 4 ms，延迟出队开启。普通 ADB 无权读取总开关，未尝试写入。
+
+以上结果仅覆盖默认 ON 的基础启动。设备双态切换、长时稳定性和异常恢复仍待验证。完整 SUSFS KMI/ABI 留到最终验收。原计划中可调参数的边界测试也未完成，当前仅提供总开关。
