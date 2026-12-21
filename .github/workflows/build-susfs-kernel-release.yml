@@ -7,6 +7,15 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      scheduler:
+        description: '调度器组：cfs（跳过 EEVDF）、eevdf-nodefer（关闭延迟出队）、eevdf（完整）'
+        required: true
+        default: 'cfs'
+        type: choice
+        options:
+          - cfs
+          - eevdf-nodefer
+          - eevdf
       version:
         description: '自定义版本号后缀/留空默认lz'
         required: false
@@ -20,6 +29,15 @@ jobs:
       KBUILD_BUILD_HOST: "Github"
       CONFIG: "android14-6.1-LTS"
       GOOGLE_SOURCE_URL: "https://android.googlesource.com"
+      SCHEDULER: ${{ inputs.scheduler }}
+      ACK_COMMIT: "9025edaf034ac0f9dd9423455934c31b101e807a"
+      KLEAF_COMMIT: "8d85f3153a14cf38afdec1fc6346eb3dc0a34aea"
+      SUSFS4KSU_COMMIT: "a660a45bb3c41394d62a91b505e003f0ee6c59f5"
+      SUKISU_PATCH_COMMIT: "4ee085a39e3c95e44c9cac7af040e83bf926e6fa"
+      KERNEL_PATCH_COMMIT: "c8017b52ead4685ae942f76f08ad7d8a9b72c76d"
+      BAKASU_COMMIT: "fa2d5e6d9b12ad1afea5e3c36463aca3ef6b42cd"
+      BBG_COMMIT: "48d9fdea643bcb41d204541400e9d8656b97a54f"
+      REKERNEL_COMMIT: "ac08296174d7fb2801c0eee1084f067a34f8a0fe"
       BAZEL_CACHE_DIR: ${{ github.workspace }}/.cache/bazel
       BAZEL_TMP_DIR: ${{ github.workspace }}/.cache/tmp
       BAZEL_CACHE_KEY: bazel-susfs-Linux-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -37,11 +55,15 @@ jobs:
           remove-haskell: "true"
           remove-codeql: "true"
 
-      - name: 克隆外部依赖
+      - name: 克隆外部依赖（固定提交）
         run: |
-          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android14-6.1 --depth 1
-          git clone https://github.com/ShirkNeko/SukiSU_patch.git --depth 1
-          git clone https://${{ secrets.PATCH_ACCESS_TOKEN }}@github.com/OgayCn/Kernel-Patch.git --depth 1 kernel-patch
+          set -euo pipefail
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android14-6.1
+          git -C susfs4ksu checkout "$SUSFS4KSU_COMMIT"
+          git clone https://github.com/ShirkNeko/SukiSU_patch.git
+          git -C SukiSU_patch checkout "$SUKISU_PATCH_COMMIT"
+          git clone "https://${{ secrets.PATCH_ACCESS_TOKEN }}@github.com/OgayCn/Kernel-Patch.git" kernel-patch
+          git -C kernel-patch checkout "$KERNEL_PATCH_COMMIT"
           cd kernel-patch
           cp -r AnyKernel3 ../
 
@@ -84,13 +106,30 @@ jobs:
           echo "KERNEL_ROOT=$CONFIG" >> $GITHUB_ENV
           cd "$CONFIG"
           $GITHUB_WORKSPACE/./git-repo/repo init --depth=1 -u $GOOGLE_SOURCE_URL/kernel/manifest -b common-android14-6.1-lts --repo-rev=v2.16
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/scheduler-pins.xml <<EOF
+          <manifest>
+            <extend-project name="kernel/common" revision="$ACK_COMMIT" upstream="refs/heads/android14-6.1-lts" />
+            <extend-project name="kernel/build" revision="$KLEAF_COMMIT" upstream="refs/heads/main-kernel-build-2023" />
+          </manifest>
+          EOF
           $GITHUB_WORKSPACE/./git-repo/repo --trace sync -c -j$(nproc --all) --no-tags --fail-fast
+          test "$(git -C common rev-parse HEAD)" = "$ACK_COMMIT"
+          test "$(git -C build/kernel rev-parse HEAD)" = "$KLEAF_COMMIT"
+
+      - name: 检出 EEVDF 补丁
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: eevdf
+          persist-credentials: false
+          sparse-checkout: patches/eevdf
 
       - name: 添加 BakaSU
         run: |
           echo "开始安装 BakaSU..."
           cd "$CONFIG"
-          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/$BAKASU_COMMIT/kernel/setup.sh" | bash -s "$BAKASU_COMMIT"
 
       - name: 应用内核补丁
         run: |
@@ -123,7 +162,10 @@ jobs:
         run: |
           cd "$CONFIG"
           echo "Adding BBG..."
-          wget -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
+          # setup.sh 的 --branch 不保证接受裸提交；先克隆固定提交，再让固定版本的脚本复用它
+          git clone https://github.com/vc-teahouse/Baseband-guard.git Baseband-guard
+          git -C Baseband-guard checkout "$BBG_COMMIT"
+          wget -qO- "https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/$BBG_COMMIT/setup.sh" | bash -s "$BBG_COMMIT"
 
           # Before sed: Show the original LSM default line for comparison
           echo "=== Before sed ==="
@@ -154,7 +196,8 @@ jobs:
           echo "Integrating Re-Kernel..."
           TMP_REKERNEL=/tmp/rekernel
           rm -rf "$TMP_REKERNEL"
-          git clone --depth 1 https://github.com/Sakion-Team/Re-Kernel.git "$TMP_REKERNEL"
+          git clone https://github.com/Sakion-Team/Re-Kernel.git "$TMP_REKERNEL"
+          git -C "$TMP_REKERNEL" checkout "$REKERNEL_COMMIT"
 
           # 同步上游拆分后的完整驱动源码
           rm -rf common/drivers/rekernel
@@ -181,6 +224,41 @@ jobs:
           # 补齐 5.10 binder_internal.h 使用 DEFINE_SHOW_ATTRIBUTE 所需的定义
           grep -qF '#include <linux/seq_file.h>' common/drivers/rekernel/rekernel_binder.c || \
             sed -i '/#include <linux\/kprobes.h>/a #include <linux/seq_file.h>' common/drivers/rekernel/rekernel_binder.c
+
+      - name: 记录构建输入
+        run: |
+          set -euo pipefail
+          cd "$CONFIG"
+          mkdir -p "$GITHUB_WORKSPACE/checks"
+          {
+            echo "workflow_sha=$GITHUB_SHA"
+            echo "scheduler=$SCHEDULER"
+            echo "version=${{ github.event.inputs.version }}"
+            echo "ack=$ACK_COMMIT"
+            echo "kleaf=$KLEAF_COMMIT"
+            echo "susfs4ksu=$SUSFS4KSU_COMMIT"
+            echo "SukiSU_patch=$SUKISU_PATCH_COMMIT"
+            echo "Kernel-Patch=$KERNEL_PATCH_COMMIT"
+            echo "BakaSU=$BAKASU_COMMIT"
+            echo "Baseband-guard=$BBG_COMMIT"
+            echo "Re-Kernel=$REKERNEL_COMMIT"
+          } > "$GITHUB_WORKSPACE/checks/inputs.txt"
+          test "$(git -C common rev-parse HEAD)" = "$ACK_COMMIT"
+          test "$(git -C build/kernel rev-parse HEAD)" = "$KLEAF_COMMIT"
+          test "$(git -C "$GITHUB_WORKSPACE/susfs4ksu" rev-parse HEAD)" = "$SUSFS4KSU_COMMIT"
+          test "$(git -C "$GITHUB_WORKSPACE/SukiSU_patch" rev-parse HEAD)" = "$SUKISU_PATCH_COMMIT"
+          test "$(git -C "$GITHUB_WORKSPACE/kernel-patch" rev-parse HEAD)" = "$KERNEL_PATCH_COMMIT"
+          test "$(git -C KernelSU rev-parse HEAD)" = "$BAKASU_COMMIT"
+          test "$(git -C Baseband-guard rev-parse HEAD)" = "$BBG_COMMIT"
+          test "$(git -C /tmp/rekernel rev-parse HEAD)" = "$REKERNEL_COMMIT"
+          "$GITHUB_WORKSPACE/git-repo/repo" manifest -r -o "$GITHUB_WORKSPACE/checks/manifest.xml"
+
+      - name: 应用 EEVDF 补丁
+        # CFS 对照跳过此步；eevdf-nodefer/eevdf 由 apply.sh 设置延迟出队开关
+        if: ${{ inputs.scheduler != 'cfs' }}
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/eevdf/patches/eevdf/apply.sh" "$GITHUB_WORKSPACE/$CONFIG/common" "${{ inputs.scheduler }}"
 
       - name: 添加内核配置
         run: |
@@ -305,6 +383,13 @@ jobs:
           cd ./AnyKernel3
           zip -r "../$BOOTNAME.zip" ./*
 
+      - name: 记录产物摘要
+        run: |
+          set -euo pipefail
+          sha256sum "./$CONFIG/bazel-bin/common/kernel_aarch64/Image" "$BOOTNAME.zip" > checks/build.txt
+          sha256sum "$CONFIG/common/arch/arm64/configs/ksu.fragment" >> checks/build.txt
+          echo "bootname=$BOOTNAME" >> checks/build.txt
+
       - name: 上传产出文件
         uses: actions/upload-artifact@v6
         with:
@@ -312,7 +397,16 @@ jobs:
           path: |
             *.zip
 
+      - name: 上传构建输入与摘要
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: checks-${{ inputs.scheduler }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: checks/
+          if-no-files-found: ignore
+
   trigger-release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     needs:
       - build-kernel
