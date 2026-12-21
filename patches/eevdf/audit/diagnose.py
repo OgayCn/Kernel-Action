@@ -21,6 +21,8 @@ ACTIONS = (
 # Action progress, a command line containing an executable, or a success message
 # alone is not evidence of failure. A match is a clue, never a passed check.
 RULES = (
+    ("checkout_resolution", rb"audit checkout file resolution mismatch"),
+    ("checkout_metadata", rb"as a git submodule instead of copying code directly"),
     ("module_conflict", rb"the following would cause module name conflict:"),
     ("ksym_whitelist", rb"whitelist file not found"),
     ("local_export", rb"error: local symbol .* was exported|check-local-export: .*nm failed"),

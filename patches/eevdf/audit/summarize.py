@@ -16,9 +16,11 @@ def summarize(status):
     temp = Path(os.environ["RUNNER_TEMP"]).resolve()
     sha = os.environ["GITHUB_SHA"]
     variant = os.environ["VARIANT"]
+    layout = os.environ["CHECKOUT_LAYOUT"]
+    check(layout in ("directory", "file"), "unknown layout")
     check(variant in VARIANTS and re.fullmatch("[a-f0-9]{40}", sha), "invalid revision")
     doc = collect(Path("out/strict"), variant, status, Path("common"))
-    doc.update(commit=sha, run=int(os.environ["GITHUB_RUN_ID"]),
+    doc.update(commit=sha, checkout_layout=layout, run=int(os.environ["GITHUB_RUN_ID"]),
                attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
                manifest_sha256=MANIFEST, fragment_sha256=FRAGMENT,
                reviewed_series_sha256=PATCHES,
