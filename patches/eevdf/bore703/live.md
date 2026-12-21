@@ -58,6 +58,15 @@
 
 260.8 ms 和 229.8 ms 是关闭写入返回到下一次开启写入发起之间的间隔。单次写入的耗时仍未知。两轮轻载切换检查通过。
 
-[第二轮恢复 ON 后约两小时的日常观察](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912486202)通过。机主未发现异常，期间未重启，`md_history` 无新增。结束时仍为第 4 代 ON，切换标志为 0，基准片 4 ms，延迟出队开启。这个窗口内未逐项确认前后台切换、实际播放和熄屏唤醒。
+[第二轮恢复 ON 后约两小时的日常观察](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912486202)通过。机主未发现异常，期间未重启，`md_history` 无新增。结束时仍为第 4 代 ON，切换标志为 0，基准片 4 ms，延迟出队开启。[机主补充的场景](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912862689)包括视频、论坛、即时通信、锁屏待机和游戏。按机主意愿，本轮观察到此结束。未单独核实这两小时内的实际出声和深睡状态，也未做 12–24 小时长测或连续内存监测。
 
-[12–24 小时混合使用观察](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912640841)、持续 OFF 负载和异常恢复仍待验证。完整 SUSFS KMI/ABI 留到最终验收。原计划中可调参数的边界测试也未完成，当前仅提供总开关。
+[短时 OFF 使用对照](https://github.com/OgayCn/Kernel-Action/issues/1#issuecomment-7912992242)需由机主另行同意，目前尚无结果。完整 SUSFS KMI/ABI 留到最终验收。原计划中可调参数的边界测试也未完成，当前仅提供总开关。
+
+## 回退对照
+
+关闭 BORE 保留 EEVDF 和延迟出队。小米 14 在同批 SUSFS 对照中分别实测过[独立 EEVDF](https://github.com/OgayCn/Kernel-Action/issues/3#issuecomment-7900190379)和[独立 CFS](https://github.com/OgayCn/Kernel-Action/issues/3#issuecomment-7889793240)。以下摘要对应内层 ZIP，供核对当时的测试包。两组启动记录不能证明当前设备发生启动故障时一定可以恢复。
+
+| 对照 | 构建 | 内层 ZIP 的 SHA-256 |
+| --- | --- | --- |
+| EEVDF 0001–0005 | [50655053735](https://github.com/OgayCn/Kernel-Action/actions/runs/50655053735) | `a5f96a81714872f105c19a123cfcce99a348e9fe87e3154eb7665360cc54d3f9` |
+| CFS | [50637406317](https://github.com/OgayCn/Kernel-Action/actions/runs/50637406317) | `a085a5ada3c5f43c48158dc813d00b9ba191be15f875f88e901de20c5f068ed7` |
