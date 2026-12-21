@@ -7,6 +7,7 @@ import re
 import shutil
 from pathlib import Path
 
+import make_trace
 
 ACTIONS = (
     "KernelConfig", "KernelEnv", "KernelBuild", "KernelBuildCheckToolchain",
@@ -20,6 +21,28 @@ ACTIONS = (
 # Action progress, a command line containing an executable, or a success message
 # alone is not evidence of failure. A match is a clue, never a passed check.
 RULES = (
+    ("module_conflict", rb"the following would cause module name conflict:"),
+    ("ksym_whitelist", rb"whitelist file not found"),
+    ("local_export", rb"error: local symbol .* was exported|check-local-export: .*nm failed"),
+    ("make_stop", rb"\*\*\* .*stop[.]?\s*$"),
+    ("missing_makefile", rb"no makefile found|no targets specified and no makefile|makefile.*not found"),
+    ("make_cycle", rb"recursive variable .* references itself|circular .* dependency dropped"),
+    ("make_parse", rb"missing separator|unterminated call|missing (endif|endef)|recipe commences before"),
+    ("source_write", rb"cannot (open|create|write)|failed to write|error writing|cannot touch|text file busy"),
+    ("missing_tool", rb"not installed|not available|cannot execute|unable to execute|not executable"),
+    ("source_path", rb"dangling symlink|too many levels of symbolic links|not a directory"),
+    ("git_metadata", rb"fatal: (not a git repository|detected dubious ownership|bad revision|ambiguous argument)"),
+    ("source_missing", rb"fatal error: .*not found|no such file|could not open|can't open|cannot stat"),
+    ("release_length", rb"exceeds 64 characters"),
+    ("clang_diagnostic", rb"clang.*: error:|:[0-9]+(:[0-9]+)?: (fatal )?error:|error: unknown (argument|option)"),
+    ("clang_crash", rb"please submit a bug report|llvm error|frontend command failed|internal compiler error"),
+    ("warning_policy", rb"forbidden warning|warnings being treated as errors|all warnings being treated"),
+    ("shell_signal", rb"segmentation fault|bus error|broken pipe|aborted \(core dumped\)|terminated by signal"),
+    ("archive_tool", rb"(llvm-)?(ar|nm|objcopy|strip): (error|warning|fatal)|malformed archive"),
+    ("certs", rb"failed to load certificate|unable to load certificate|error opening .*certificate"),
+    ("symbol_version", rb"genksyms:|no crc for symbol|version generation failed"),
+    ("kconfig_diagnostic", rb"recursive dependency detected|warning: unmet direct dependencies|"
+                            rb"configuration requires explicit update|configuration is invalid"),
     ("log_truncated", rb"exceeds (the )?maximum size|skipping (printing|output)|"
                        rb"(output|stderr|stdout) (was |is )?truncated|too much output|"
                        rb"(stdout|stderr) .*exceed.*limit"),
@@ -80,8 +103,18 @@ RULES = (
 )
 HINTS = tuple((key, re.compile(pattern)) for key, pattern in RULES)
 ESCAPE = re.compile(rb"\x1b\[[0-9;]*[a-zA-Z]")
-MAKE_ERROR = re.compile(rb"\bmake(?:\[[0-9]+\])?:\s+\*\*\*\s+\[([^\r\n\]]+)\]")
 TARGETS = (
+    ("submake", rb"^__sub-make$"),
+    ("modules_check", rb"^modules_check$"),
+    ("autoksyms", rb"^autoksyms_recursive$|(?:^|/)autoksyms\.h$"),
+    ("module_order", rb"(?:^|/)modules\.order$"),
+    ("module_desc", rb"\.mod$"),
+    ("module_symbols", rb"\.usyms$"),
+    ("header", rb"\.h$"),
+    ("linker_script", rb"\.lds$"),
+    ("metadata", rb"(?:kernel\.release|modules\.builtin(?:\.modinfo)?|\.cmd)$"),
+    ("device_tree", rb"\.dtb[o]?$|^dtbs$"),
+    ("prepare", rb"^(?:archprepare|prepare[0-9]*|modules_prepare|scripts_basic)$"),
     ("modpost", rb"modpost|modules?\.symvers|vmlinux\.symvers"),
     ("modules_install", rb"modules_install|modinst|/lib/modules/"),
     ("vmlinux", rb"vmlinux|kallsyms"),
@@ -92,6 +125,10 @@ TARGETS = (
     ("config", rb"(?:def|sync|old)?config$"),
 )
 MILESTONES = (
+    ("autoksyms", rb"(?:gen|chk|upd)\s+.*autoksyms\.h$|ksyms\s+symbols: before="),
+    ("builtin", rb"ar\s+.*built-in\.a$"),
+    ("archive", rb"ar\s+vmlinux\.a$"),
+    ("module_order", rb"(?:gen|cat)\s+.*modules\.order$"),
     ("compile", rb"(?:cc|as)\s+(?:\[m\]\s+)?\S+\.o$"),
     ("link", rb"ld\s+(?:\S*/)?(?:\.tmp_)?vmlinux(?:\..*)?$"),
     ("modpost", rb"modpost\b"),
@@ -104,6 +141,11 @@ MILESTONES = (
 
 
 def scan(raw, out):
+    for part in raw.splitlines():
+        scan_line(part, out)
+
+
+def scan_line(raw, out):
     line = ESCAPE.sub(b"", raw[:16384]).strip().lower()
     signals = out["signals"]
     # Parallel make may print successes after a failure. These are observations,
@@ -111,15 +153,12 @@ def scan(raw, out):
     for key, pattern in MILESTONES:
         if key not in out["milestones"] and re.match(pattern, line):
             out["milestones"].append(key)
-    if out["make_error"] is None and (match := MAKE_ERROR.search(line)):
-        rule = match[1]
-        target = rule.rsplit(b":", 1)[-1].strip()
-        if b"makefile.modpost" in rule:
-            out["make_error"] = "modpost"
-        elif b"makefile.modinst" in rule:
-            out["make_error"] = "modules_install"
-        else:
-            out["make_error"] = next((key for key, pat in TARGETS if re.search(pat, target)), "other")
+    if b"***" in line and len(out["make_chain"]) < make_trace.MAX_CHAIN:
+        entry = make_trace.parse(line, TARGETS)
+        if entry is not None:
+            if out["make_error"] is None:
+                out["make_error"] = entry["target"]
+            out["make_chain"].append(entry)
     for key, pattern in HINTS:
         if key not in signals and pattern.search(line):
             signals.append(key)
@@ -152,7 +191,7 @@ def events(path, out):
                         out["action_exit"] = code(action.get("exitCode"))
                     detail = action.get("failureDetail", {})
                     if isinstance(detail, dict) and isinstance(detail.get("message"), str):
-                        scan(detail["message"][:16384].encode("utf8", "replace"), out)
+                        scan(detail["message"][:262144].encode("utf8", "replace"), out)
                     # Only use bounded inline content. Never follow event URIs.
                     for stream in ("stderr", "stdout"):
                         payload = action.get(stream, {}).get("contents")
@@ -180,7 +219,7 @@ def space(path):
 
 def diagnose(log, bep):
     out = dict(bep="missing", failed_action=None, action_exit=None, bazel_exit=None, signals=[],
-               make_error=None, milestones=[],
+               make_error=None, make_chain=[], milestones=[],
                workspace_free=space(Path.cwd()), temp_free=space(log.parent))
     try:
         if log.is_file() and not log.is_symlink():

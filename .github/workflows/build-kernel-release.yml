@@ -123,19 +123,12 @@ jobs:
           log="$RUNNER_TEMP/kleaf.log"
           events="$RUNNER_TEMP/kleaf-events.json"
           [[ ! -e "$log" && ! -L "$log" && ! -e "$events" && ! -L "$events" ]]
-          # Use ordinary Kbuild progress, without xtrace or verbose command dumps.
-          ui=(--debug_make_verbosity=I --color=no --curses=no)
-          if env GITHUB_ENV="$RUNNER_TEMP/unused.env" GITHUB_OUTPUT="$RUNNER_TEMP/unused.output" \
-            GITHUB_STEP_SUMMARY="$RUNNER_TEMP/unused.summary" GITHUB_PATH="$RUNNER_TEMP/unused.path" \
-            tools/bazel help run --long > "$RUNNER_TEMP/kleaf-help.txt" 2>&1 &&
-            grep -q -- '--experimental_ui_max_stdouterr_bytes' "$RUNNER_TEMP/kleaf-help.txt"; then
-            ui+=(--experimental_ui_max_stdouterr_bytes=67108864)
-          fi
+          # Keep this revision's native console limit and ordinary Kbuild progress.
           rc=0
           env GITHUB_ENV="$RUNNER_TEMP/unused.env" GITHUB_OUTPUT="$RUNNER_TEMP/unused.output" \
             GITHUB_STEP_SUMMARY="$RUNNER_TEMP/unused.summary" GITHUB_PATH="$RUNNER_TEMP/unused.path" \
             tools/bazel run --lto=thin --defconfig_fragment=//common:arch/arm64/configs/ksu.fragment \
-            --build_event_json_file="$events" "${ui[@]}" \
+            --build_event_json_file="$events" --debug_make_verbosity=I --color=no --curses=no \
             //common:kernel_aarch64_abi_dist -- --dist_dir=out/strict > "$log" 2>&1 || rc=$?
           echo "abi_dist_exit=$rc"
           audit_rc=0
