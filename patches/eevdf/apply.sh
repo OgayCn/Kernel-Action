@@ -11,6 +11,21 @@ if [[ $(git rev-parse HEAD) != "$expected" ]]; then
     exit 1
 fi
 
+# Test branch only. Keep the production workflow and the PR's normal EEVDF
+# selection untouched. Require an explicit device label before applying 0006.
+device_bore=0
+if [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REF:-} == refs/heads/test/bore703-houji ]]; then
+    inputs="$GITHUB_WORKSPACE/checks/inputs.txt"
+    if [[ ${2:-} != eevdf ]] || ! grep -Fxq 'scheduler=eevdf' "$inputs" ||
+       ! grep -Fxq 'version=walt-bore703' "$inputs" ||
+       ! grep -Fxq "workflow_sha=$GITHUB_SHA" "$inputs"; then
+        echo "::error::Use scheduler=eevdf and version=walt-bore703 on the isolated BORE device branch" >&2
+        exit 1
+    fi
+    device_bore=1
+    set -- "$1" bore703
+fi
+
 patches=(
     0001-sched-android-kabi-storage.patch
     0002-sched-fair-eevdf.patch
@@ -58,4 +73,11 @@ if [[ ${2:-eevdf} == bore703 ]]; then
     test -s kernel/sched/bore.c
     git diff --check -- include/linux/sched/task.h kernel/fork.c kernel/futex/waitwake.c kernel/sched
     echo "BORE_VERSION=7.0.3 BORE_FIXED=1 EEVDF_DELAY_DEQUEUE=1"
+    if (( device_bore )); then
+        {
+            echo 'scheduler_effective=bore703'
+            echo 'bore_version=7.0.3'
+            echo "bore_patch_sha256=$(sha256sum "$patch" | cut -d' ' -f1)"
+        } >> "$inputs"
+    fi
 fi
