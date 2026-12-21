@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Reduce Bazel build events and stderr to fixed labels. Do not emit input strings."""
+import base64
 import json
 import re
 import shutil
@@ -11,7 +12,7 @@ ACTIONS = (
     "KernelConfig", "KernelEnv", "KernelBuild", "KernelBuildCheckToolchain",
     "KernelBuildKmiSymbolListStrictMode", "KernelBuildCheckSymbolViolations",
     "KernelBuildModuleStagingArchive", "KernelBuildKbuildMixedTree",
-    "KernelModulesInstall", "KernelModule", "KernelImages", "KernelSystemDlkmImage",
+    "KernelModulesInstall", "KernelModule", "KernelImages", "SystemDlkmImage",
     "AbiDumpFullStg", "AbiDumpFilteredStg", "KernelDiffAbiStg",
     "CppCompile", "CppLink", "Symlink", "FileWrite", "Genrule",
 )
@@ -19,6 +20,26 @@ ACTIONS = (
 # Action progress, a command line containing an executable, or a success message
 # alone is not evidence of failure. A match is a clue, never a passed check.
 RULES = (
+    ("log_truncated", rb"exceeds (the )?maximum size|skipping (printing|output)|"
+                       rb"(output|stderr|stdout) (was |is )?truncated|too much output|"
+                       rb"(stdout|stderr) .*exceed.*limit"),
+    ("missing_module", rb"unable to find [^\r\n]+\.ko in any of the following directories:"),
+    ("missing_output", rb"unable to find [^\r\n]+(?<!\.ko) in any of the following directories:"),
+    ("multiple_outputs", rb"multiple files match .*expected at most 1"),
+    ("output_directory", rb"error: (srcdir|dstdir) .* is not a directory"),
+    ("tar_failure", rb"\btar: .*?(error|cannot|failed|file changed|not found|no space|write only|denied)"),
+    ("copy_failure", rb"\b(cp|rsync|mv|install): (error|cannot|failed|unable)|rsync error:"),
+    ("missing_module_symbol", rb"kernel module\(s\) need unknown symbol\(s\)|needs unknown symbol"),
+    ("module_list", rb"failed to find modules list:|modules list must be an absolute path"),
+    ("btf_failure", rb"(pahole|btf|resolve_btfids).*?(error:|failed|not found|is not available)|"
+                     rb"failed to (encode|load) btf|invalid btf"),
+    ("sign_failure", rb"(sign-file|extract-cert): .*(error|failed|not found)|ssl error:"),
+    ("script_failure", rb"command not found|unbound variable|bad substitution|syntax error near|"
+                        rb"argument list too long|bad interpreter|exec format error"),
+    ("source_tree", rb"source tree is not clean|not a git repository|is not clean, please run"),
+    ("bad_release", rb"kernelrelease exceeds|kernelrelease not valid|inconsistent kallsyms data"),
+    ("output_validation", rb"output .* was not created|not all outputs were created|"
+                           rb"declared output .* not created|failed to create output"),
     ("workspace", rb"no space left on device|disk quota exceeded"),
     ("memory", rb"out of memory|outofmemoryerror|cannot allocate memory|oom.killed"),
     ("killed", rb"killed signal|killed process|exit (code )?137|signal 9\b|: killed\b"),
@@ -59,10 +80,46 @@ RULES = (
 )
 HINTS = tuple((key, re.compile(pattern)) for key, pattern in RULES)
 ESCAPE = re.compile(rb"\x1b\[[0-9;]*[a-zA-Z]")
+MAKE_ERROR = re.compile(rb"\bmake(?:\[[0-9]+\])?:\s+\*\*\*\s+\[([^\r\n\]]+)\]")
+TARGETS = (
+    ("modpost", rb"modpost|modules?\.symvers|vmlinux\.symvers"),
+    ("modules_install", rb"modules_install|modinst|/lib/modules/"),
+    ("vmlinux", rb"vmlinux|kallsyms"),
+    ("image", rb"(?:^|/)(?:image|image\.lz4|image\.gz)$"),
+    ("module", rb"\.ko$|^modules$"),
+    ("object", rb"\.o$"),
+    ("archive", rb"\.a$"),
+    ("config", rb"(?:def|sync|old)?config$"),
+)
+MILESTONES = (
+    ("compile", rb"(?:cc|as)\s+(?:\[m\]\s+)?\S+\.o$"),
+    ("link", rb"ld\s+(?:\S*/)?(?:\.tmp_)?vmlinux(?:\..*)?$"),
+    ("modpost", rb"modpost\b"),
+    ("btf", rb"btf(?:ids)?\s+"),
+    ("image", rb"(?:objcopy|gzip|lz4)\s+.*boot/image(?:\..*)?$"),
+    ("module_link", rb"ld\s+(?:\[m\]\s+)?\S+\.ko$"),
+    ("module_install", rb"(?:install|sign|strip)\s+\S+\.ko$"),
+    ("depmod", rb"depmod\s+"),
+)
 
 
-def scan(raw, signals):
-    line = ESCAPE.sub(b"", raw[:16384]).lower()
+def scan(raw, out):
+    line = ESCAPE.sub(b"", raw[:16384]).strip().lower()
+    signals = out["signals"]
+    # Parallel make may print successes after a failure. These are observations,
+    # not a strict ordering. Never return a raw make target, path or line.
+    for key, pattern in MILESTONES:
+        if key not in out["milestones"] and re.match(pattern, line):
+            out["milestones"].append(key)
+    if out["make_error"] is None and (match := MAKE_ERROR.search(line)):
+        rule = match[1]
+        target = rule.rsplit(b":", 1)[-1].strip()
+        if b"makefile.modpost" in rule:
+            out["make_error"] = "modpost"
+        elif b"makefile.modinst" in rule:
+            out["make_error"] = "modules_install"
+        else:
+            out["make_error"] = next((key for key, pat in TARGETS if re.search(pat, target)), "other")
     for key, pattern in HINTS:
         if key not in signals and pattern.search(line):
             signals.append(key)
@@ -95,7 +152,13 @@ def events(path, out):
                         out["action_exit"] = code(action.get("exitCode"))
                     detail = action.get("failureDetail", {})
                     if isinstance(detail, dict) and isinstance(detail.get("message"), str):
-                        scan(detail["message"][:16384].encode("utf8", "replace"), out["signals"])
+                        scan(detail["message"][:16384].encode("utf8", "replace"), out)
+                    # Only use bounded inline content. Never follow event URIs.
+                    for stream in ("stderr", "stdout"):
+                        payload = action.get(stream, {}).get("contents")
+                        if isinstance(payload, str) and len(payload) <= 2 << 20:
+                            for line in base64.b64decode(payload, validate=True).splitlines():
+                                scan(line, out)
                 if "finished" in event:
                     finish = event["finished"]["exitCode"]
                     # A zero-valued code is commonly omitted by proto3 JSON.
@@ -117,12 +180,13 @@ def space(path):
 
 def diagnose(log, bep):
     out = dict(bep="missing", failed_action=None, action_exit=None, bazel_exit=None, signals=[],
+               make_error=None, milestones=[],
                workspace_free=space(Path.cwd()), temp_free=space(log.parent))
     try:
         if log.is_file() and not log.is_symlink():
             with log.open("rb") as source:
                 while raw := source.readline(16384):
-                    scan(raw, out["signals"])
+                    scan(raw, out)
     except OSError:
         out["signals"].append("log_unavailable")
     try:
