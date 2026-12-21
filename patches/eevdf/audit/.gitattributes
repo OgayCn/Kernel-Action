@@ -1,0 +1,4 @@
+# Keep the exact repo manifest -r bytes, including indented blank lines.
+manifest.xml -text whitespace=-blank-at-eol
+device.fragment text eol=lf
+*.py text eol=lf

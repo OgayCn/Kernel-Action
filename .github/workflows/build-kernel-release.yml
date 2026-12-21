@@ -1,457 +1,142 @@
-name: 构建并发布内核
-
-permissions:
-  contents: write
-  actions: write
-
-env:
-  BBRV3_PATCH_COMMIT: 14baf6a7b405cb60405cbbed4dfa6909003cca33
-
+name: 6.1.195 strict KMI audit
+run-name: 6.1.195 / strict ABI / ${{ github.sha }}
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: '自定义版本号后缀/留空默认lz'
-        required: false
+        description: 'eevdf-, bore703-live- or cfs- followed by the reviewed 40-character commit'
+        required: true
         type: string
 
+permissions:
+  contents: read
+
+concurrency:
+  group: houji-kmi-audit
+  cancel-in-progress: false
+
 jobs:
-  build-kernel:
+  strict:
+    if: github.repository == 'OgayCn/Kernel-Action' && github.ref == 'refs/heads/test/houji-kmi-audit' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    timeout-minutes: 340
     env:
-      KBUILD_BUILD_USER: "DawnFz"
-      KBUILD_BUILD_HOST: "Github"
-      CONFIG: "android14-6.1-LTS"
-      GOOGLE_SOURCE_URL: "https://android.googlesource.com"
-      BAZEL_CACHE_DIR: ${{ github.workspace }}/.cache/bazel
-      BAZEL_TMP_DIR: ${{ github.workspace }}/.cache/tmp
-      BAZEL_CACHE_KEY: bazel-Linux-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+      CONFIG: android14-6.1-LTS
+      KERNEL_ROOT: android14-6.1-LTS
+      KBUILD_BUILD_USER: DawnFz
+      KBUILD_BUILD_HOST: Github
+      AUDIT: ${{ github.workspace }}/review/patches/eevdf/audit
+      ACK_COMMIT: '9025edaf034ac0f9dd9423455934c31b101e807a'
+      KLEAF_COMMIT: '8d85f3153a14cf38afdec1fc6346eb3dc0a34aea'
+      SUSFS4KSU_COMMIT: 'a660a45bb3c41394d62a91b505e003f0ee6c59f5'
+      SUKISU_PATCH_COMMIT: '4ee085a39e3c95e44c9cac7af040e83bf926e6fa'
+      KERNEL_PATCH_COMMIT: 'c8017b52ead4685ae942f76f08ad7d8a9b72c76d'
+      BAKASU_COMMIT: 'fa2d5e6d9b12ad1afea5e3c36463aca3ef6b42cd'
+      BBG_COMMIT: '48d9fdea643bcb41d204541400e9d8656b97a54f'
+      REKERNEL_COMMIT: 'ac08296174d7fb2801c0eee1084f067a34f8a0fe'
 
     steps:
-      - name: 初始化构建空间
-        uses: easimon/maximize-build-space@master
+      - name: Require exact reviewed commit and one allowlisted variant
+        shell: bash
+        env:
+          REQUEST: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$REQUEST" in
+            "eevdf-$GITHUB_SHA") variant=eevdf ;;
+            "bore703-live-$GITHUB_SHA") variant=bore703-live ;;
+            "cfs-$GITHUB_SHA") variant=cfs ;;
+            *) echo '::error::Unexpected variant or reviewed revision'; exit 2 ;;
+          esac
+          echo "VARIANT=$variant" >> "$GITHUB_ENV"
+          echo "Reviewed $GITHUB_SHA variant=$variant"
+
+      - name: Allocate ephemeral build space
+        uses: easimon/maximize-build-space@c28619d8999a147d5e09c1199f84ff6af6ad5794
         with:
-          # Bazel 磁盘缓存也必须放在工作区所在的大容量卷，根分区需留出足够余量给 runner 日志
           root-reserve-mb: 16384
           temp-reserve-mb: 2048
           swap-size-mb: 8192
-          remove-dotnet: "true"
-          remove-android: "true"
-          remove-haskell: "true"
-          remove-codeql: "true"
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
 
-      - name: 克隆外部依赖
-        run: |
-          git clone https://github.com/ShirkNeko/SukiSU_patch.git --depth 1
-          git clone https://${{ secrets.PATCH_ACCESS_TOKEN }}@github.com/OgayCn/Kernel-Patch.git --depth 1 kernel-patch
-          cd kernel-patch
-          cp -r AnyKernel3 ../
-
-      - name: 配置环境变量
-        run: |
-          CHASH=$(date +%s%N | sha1sum | cut -c1-12)
-          echo "本次构建哈希:$CHASH"
-          echo "BOOTHASH=$CHASH" >> $GITHUB_ENV
-          TIMESTAMP=$(date -u '+%a %b %e %T %Z %Y')
-          echo "TIMESTAMP=$TIMESTAMP" >> $GITHUB_ENV
-
-      - name: 安装环境依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ccache python3 git curl build-essential libssl-dev bison flex libelf-dev dwarves
-
-      - name: 准备 Bazel 磁盘缓存
-        run: |
-          mkdir -p "$BAZEL_CACHE_DIR" "$BAZEL_TMP_DIR"
-          df -h "$BAZEL_CACHE_DIR" "$HOME"
-
-      - name: 恢复 Bazel 磁盘缓存
-        id: bazel-cache
-        uses: actions/cache/restore@v5
-        env:
-          TMPDIR: ${{ env.BAZEL_TMP_DIR }}
-          RUNNER_TEMP: ${{ env.BAZEL_TMP_DIR }}
+      - name: Read audited revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.BAZEL_CACHE_DIR }}
-          key: ${{ env.BAZEL_CACHE_KEY }}
-          restore-keys: |
-            bazel-${{ runner.os }}-${{ github.ref_name }}-
+          ref: ${{ github.sha }}
+          path: review
+          persist-credentials: false
+          sparse-checkout: patches/eevdf
 
-      - name: 同步内核源码
-        run: |
-          mkdir -p ./git-repo
-          curl https://storage.googleapis.com/git-repo-downloads/repo > ./git-repo/repo
-          chmod a+rx ./git-repo/repo
-          mkdir -p "$CONFIG"
-          cd "$CONFIG"
-          $GITHUB_WORKSPACE/./git-repo/repo init --depth=1 -u $GOOGLE_SOURCE_URL/kernel/manifest -b common-android14-6.1-lts --repo-rev=v2.16
-          $GITHUB_WORKSPACE/./git-repo/repo --trace sync -c -j$(nproc --all) --no-tags --fail-fast
-
-      - name: 添加 BakaSU
-        run: |
-          echo "开始安装 BakaSU..."
-          cd "$CONFIG"
-          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
-
-      - name: 应用内核补丁
-        run: |
-          cd "$CONFIG/common"
-
-          # 应用 6.1 LTS / Mi-Patch 回退补丁
-          for patch_file in \
-            "../../kernel-patch/patches/drm_revert_valid_clones_check.patch" \
-            "../../kernel-patch/patches/of_address_revert_3cell_support.patch" \
-            "../../kernel-patch/patches/dwc3_revert_endpoint_allocation.patch"; do
-            echo "Applying $(basename "$patch_file")..."
-            git apply --check "$patch_file"
-            git apply "$patch_file"
-          done
-          echo "6.1-lts patches complete..."
-          
-          # Unicode 零宽绕过修复与内存优化
-          patch -p1 --forward < "../../kernel-patch/patches/optimized_mem_operations.patch"
-          patch -p1 --forward < "../../kernel-patch/patches/file_struct_8bytes_align.patch"
-          patch -p1 --forward < "../../kernel-patch/patches/reduce_cache_pressure.patch"
-          cat "../../kernel-patch/patches/clear_page_16bytes_align.patch" | sed -e 's/SYM_FUNC_START_PI(clear_page)/SYM_FUNC_START_PI(__pi_clear_page)/' | patch -p1 -F3 --forward
-          echo "Unicode patches complete..."
-          patch -p1 --forward < "../../kernel-patch/patches/unicode_bypass_fix_6.1+.patch"
-
-      - name: 防格机补丁
-        run: |
-          cd "$CONFIG"
-          echo "Adding BBG..."
-          wget -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
-
-          # Before sed: Show the original LSM default line for comparison
-          echo "=== Before sed ==="
-          sed -n '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ p }' common/security/Kconfig
-          
-          # Apply the sed command to add baseband_guard to default security configurations
-          sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/lockdown/lockdown,baseband_guard/ } }' common/security/Kconfig
-          
-          # After sed: Show the updated LSM default line
-          echo "=== After sed ==="
-          sed -n '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ p }' common/security/Kconfig
-          
-          # Confirm baseband_guard is now present (should output the line if successful)
-          echo "=== Confirmation: grep for baseband_guard ==="
-          if ! grep -q "baseband_guard" common/security/Kconfig; then
-            echo "ERROR: baseband_guard not found after sed - stopping workflow"
-            exit 1
-          else
-            echo "SUCCESS: baseband_guard found in security configuration"
-            grep "baseband_guard" common/security/Kconfig
-          fi
-
-      - name: 应用 BBRv3 补丁
+      - name: Verify frozen sources and sync public prerequisites
+        shell: bash
         run: |
           set -euo pipefail
-          cd "$CONFIG/common"
+          test "$(git -C review rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B "$AUDIT/preflight.py" --series-only
+          bash "$AUDIT/sync.sh"
 
-          BBR3_COMMIT="${{ env.BBRV3_PATCH_COMMIT }}"
-          BBR3_PATCH=/tmp/bbrv3-android14-6.1.patch
-          curl -fsSL --retry 3 --retry-delay 2 \
-            "https://raw.githubusercontent.com/WildKernels/kernel_patches/${BBR3_COMMIT}/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android14-6.1.patch" \
-            -o "$BBR3_PATCH"
-          sed -i 's/\r$//' "$BBR3_PATCH"
+      - name: Check out original pinned dependency with repository authorization
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: OgayCn/Kernel-Patch
+          token: ${{ secrets.PATCH_ACCESS_TOKEN }}
+          ref: ${{ env.KERNEL_PATCH_COMMIT }}
+          path: kernel-patch
+          persist-credentials: false
+          show-progress: false
 
-          # 6.1.192+ 在 sysctl_net_ipv4.c 新增 tcp_min_rcvbuf；月度上游补丁的 hunk 会因此失配。
-          # 只在这种失配且该行后有空行时临时移走，打完补丁后原位恢复。
-          SYSCTL_C=net/ipv4/sysctl_net_ipv4.c
-          MINRCV_LINE=""
-          restore_minrcv() {
-            if [ -n "$MINRCV_LINE" ] && ! grep -qF "$MINRCV_LINE" "$SYSCTL_C"; then
-              sed -i "0,/^\/\* obsolete \*\/\$/s||${MINRCV_LINE}\n\n/* obsolete */|" "$SYSCTL_C"
-              grep -qF "$MINRCV_LINE" "$SYSCTL_C" || {
-                echo "::error::恢复 tcp_min_rcvbuf 失败" >&2
-                exit 1
-              }
-            fi
-          }
-          if ! patch -p1 --dry-run < "$BBR3_PATCH" >/dev/null 2>&1 \
-            && grep -A1 '^static int tcp_min_rcvbuf = [0-9]*;$' "$SYSCTL_C" 2>/dev/null | sed -n 2p | grep -q '^$'; then
-            MINRCV_LINE=$(grep -m1 '^static int tcp_min_rcvbuf = [0-9]*;$' "$SYSCTL_C")
-            sed -i '/^static int tcp_min_rcvbuf = [0-9]*;$/{N;d}' "$SYSCTL_C"
-            echo "[*] 临时移走 tcp_min_rcvbuf 以匹配 BBRv3 补丁"
-          fi
-
-          if ! patch -p1 --dry-run < "$BBR3_PATCH"; then
-            restore_minrcv
-            echo "::error::BBRv3 补丁无法应用到当前 6.1 源码" >&2
-            exit 1
-          fi
-          patch -p1 --no-backup-if-mismatch < "$BBR3_PATCH"
-          restore_minrcv
-          grep -q '^config TCP_CONG_BBR3$' net/ipv4/Kconfig
-          echo "[+] BBRv3 补丁已应用"
-
-      - name: 添加内核配置
+      - name: Reproduce integration inputs on isolated runner
+        shell: bash
         run: |
-          CONFIG_FILE="$CONFIG/common/arch/arm64/configs/gki_defconfig"
-          cp "$CONFIG_FILE" "$CONFIG_FILE.orig"
-          
-          echo "Add BBG configuration settings..."
-          echo "CONFIG_BBG=y" >> "$CONFIG_FILE"
+          set -euo pipefail
+          umask 077
+          env GITHUB_ENV="$RUNNER_TEMP/unused.env" GITHUB_OUTPUT="$RUNNER_TEMP/unused.output" \
+            GITHUB_STEP_SUMMARY="$RUNNER_TEMP/unused.summary" GITHUB_PATH="$RUNNER_TEMP/unused.path" \
+            bash "$AUDIT/integrate.sh" > "$RUNNER_TEMP/integration.log" 2>&1 || {
+              echo '::error::Integration input setup failed'
+              exit 1
+            }
 
-          echo "Add KSU configuration settings..."
-          echo "CONFIG_KSU=y" >> "$CONFIG_FILE"
-
-          echo "Add additional tmpfs config settings..."
-          echo "CONFIG_OVERLAY_FS=y" >> "$CONFIG_FILE"
-          echo "CONFIG_TMPFS_XATTR=y" >> "$CONFIG_FILE"
-          echo "CONFIG_TMPFS_POSIX_ACL=y" >> "$CONFIG_FILE"
-
-          set_config() {
-            local key="$1" value="$2"
-            if grep -q "^$key=" "$CONFIG_FILE"; then
-              sed -i "s|^$key=.*|$key=$value|g" "$CONFIG_FILE"
-            elif grep -q "^# $key is not set" "$CONFIG_FILE"; then
-              sed -i "s|^# $key is not set|$key=$value|g" "$CONFIG_FILE"
-            else
-              echo "$key=$value" >> "$CONFIG_FILE"
-            fi
-          }
-
-          echo "Add BBRv3 configuration settings..."
-          # Bazel 的 module_outs 未列出这些可选算法，必须内置编译以避免模块打包失败。
-          for cfg in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_BBR3 TCP_CONG_CUBIC \
-            TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP; do
-            set_config "CONFIG_$cfg" y
-          done
-          set_config CONFIG_DEFAULT_BBR3 y
-          set_config CONFIG_DEFAULT_TCP_CONG '"bbr3"'
-
-          echo "Remove check_defconfig..."
-          sed -i 's/check_defconfig//' $CONFIG/common/build.config.gki
-
-      - name: 设置内核信息
+      - name: Apply reviewed scheduler and verify inputs
+        shell: bash
         run: |
-          cd "$CONFIG"
-          SUBLEVEL=$(awk -F' = ' '/^SUBLEVEL / {print $2}' ./common/Makefile)
-          if [ ! -z "${{ github.event.inputs.version }}" ]; then
-            echo "目标内核版本号:6.1.$SUBLEVEL-android14-11-g$BOOTHASH-${{ github.event.inputs.version }}"
-            echo "BOOTNAME=6.1.$SUBLEVEL-android14-11-g$BOOTHASH-${{ github.event.inputs.version }}" >> $GITHUB_ENV
-            sed -i '$s|echo "\$res"|echo "-android14-11-g'"${BOOTHASH}"'-'"${{ github.event.inputs.version }}"'"|' ./common/scripts/setlocalversion
-          else
-            echo "未配置内核版本号,将使用默认版本号:6.1.$SUBLEVEL-android14-11-g$BOOTHASH-lz"
-            echo "BOOTNAME=6.1.$SUBLEVEL-android14-11-g$BOOTHASH-lz" >> $GITHUB_ENV
-            sed -i '$s|echo "\$res"|echo "-android14-11-g'"${BOOTHASH}-lz"'"|' ./common/scripts/setlocalversion
+          set -euo pipefail
+          if [[ "$VARIANT" != cfs ]]; then
+            bash "$AUDIT/../apply.sh" "$GITHUB_WORKSPACE/$CONFIG/common" "$VARIANT" \
+              > "$RUNNER_TEMP/series.log" 2>&1 || { echo '::error::Scheduler application failed'; exit 1; }
           fi
-          
-          perl -pi -e 's/"\$\{LINUX_COMPILE_BY\}"/"\Q$ENV{KBUILD_BUILD_USER}\E"/g' ./common/scripts/mkcompile_h
-          perl -pi -e 's/"\$\{LINUX_COMPILE_HOST\}"/"\Q$ENV{KBUILD_BUILD_HOST}\E"/g' ./common/scripts/mkcompile_h
-          echo "设置内核构建用户及主机:$KBUILD_BUILD_USER@$KBUILD_BUILD_HOST"
+          cp "$AUDIT/device.fragment" "$CONFIG/common/arch/arm64/configs/ksu.fragment"
+          python3 -B "$AUDIT/preflight.py" "$CONFIG" "$AUDIT/manifest.xml" "$VARIANT"
 
-          TIMESTAMP_ESCAPED=$(echo "$TIMESTAMP" | sed 's|/|\\/|g; s| |\\ |g')
-          sed -i "s|\$(build-timestamp)|${TIMESTAMP_ESCAPED}|g" ./common/init/Makefile
-          echo "设置内核构建时间:$TIMESTAMP"
-
-          sed -i '/^[[:space:]]*"protected_exports_list"[[:space:]]*:[[:space:]]*"android\/abi_gki_protected_exports_aarch64",$/d' ./common/BUILD.bazel
-          sed -i '/kmi_symbol_list_strict_mode/d' ./common/BUILD.bazel
-          rm -rf ./common/android/abi_gki_protected_exports_*
-          sed -i "/stable_scmversion_cmd/s/-maybe-dirty//g" ./build/kernel/kleaf/impl/stamp.bzl
-          sed -E -i '/^CONFIG_LOCALVERSION=/ s/(.*)"$/\1"/' ./common/arch/arm64/configs/gki_defconfig
-
-      - name: 准备 Bazel defconfig fragment
-        run: |
-          cd "$CONFIG"
-
-          # 将写入 gki_defconfig 的改动转为 Bazel fragment，避免触发 trim 检查
-          DEFCONFIG="common/arch/arm64/configs/gki_defconfig"
-          FRAG="common/arch/arm64/configs/ksu.fragment"
-          diff "$DEFCONFIG.orig" "$DEFCONFIG" | grep '^>' | sed 's/^> //; s/^[[:space:]]*//' > "$FRAG" || true
-          cp "$DEFCONFIG.orig" "$DEFCONFIG"
-
-          if [ ! -s "$FRAG" ]; then
-            echo "::error::defconfig fragment 为空，拒绝在缺少项目配置的情况下继续构建"
-            exit 1
-          fi
-
-          echo "=== 传给 Bazel 的 defconfig fragment ==="
-          cat "$FRAG"
-          echo "========================================"
-
-      - name: 编译内核
-        timeout-minutes: 240
-        env:
-          TMPDIR: ${{ env.BAZEL_TMP_DIR }}
-        run: |
-          set -e
-          cd "$CONFIG"
-          sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/' common/build.config.gki.aarch64
-          sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' common/build.config.gki.aarch64
-          sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' common/build.config.gki.aarch64
-          sed -i 's/-dirty//' common/scripts/setlocalversion
-
-          # fragment 在上一步已经生成并校验
-          # Bazel 使用 repo sync 下来的 AOSP 固定工具链
-          tools/bazel build \
-            --disk_cache="$BAZEL_CACHE_DIR" \
-            --config=fast \
-            --lto=thin \
-            --defconfig_fragment=//common:arch/arm64/configs/ksu.fragment \
-            //common:kernel_aarch64_dist
-
-          strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
-
-      - name: 验证 BBRv3 稳定配置
+      - name: Run kernel_aarch64_abi_dist and collect sanitized evidence
+        id: abi
+        timeout-minutes: 300
+        shell: bash
         run: |
           set -euo pipefail
           cd "$CONFIG"
-          common/scripts/extract-ikconfig bazel-bin/common/kernel_aarch64/Image > /tmp/stable-kernel.config
-          grep -qx 'CONFIG_TCP_CONG_BBR3=y' /tmp/stable-kernel.config
-          grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr3"' /tmp/stable-kernel.config
-          if grep -qx 'CONFIG_REKERNEL=y' /tmp/stable-kernel.config; then
-            echo "::error::Re-Kernel 意外启用" >&2
-            exit 1
-          fi
-          echo "验证通过：BBRv3 已编译并设为默认拥塞控制；Re-Kernel 未启用"
+          test ! -e out/strict
+          log="$RUNNER_TEMP/kleaf.log"
+          rc=0
+          env GITHUB_ENV="$RUNNER_TEMP/unused.env" GITHUB_OUTPUT="$RUNNER_TEMP/unused.output" \
+            GITHUB_STEP_SUMMARY="$RUNNER_TEMP/unused.summary" GITHUB_PATH="$RUNNER_TEMP/unused.path" \
+            tools/bazel run --lto=thin --defconfig_fragment=//common:arch/arm64/configs/ksu.fragment \
+            //common:kernel_aarch64_abi_dist -- --dist_dir=out/strict > "$log" 2>&1 || rc=$?
+          echo "abi_dist_exit=$rc"
+          audit_rc=0
+          python3 -B "$AUDIT/summarize.py" "$rc" || audit_rc=$?
+          if (( rc )); then exit "$rc"; fi
+          exit "$audit_rc"
 
-      # actions/cache 默认只在任务成功时保存；构建失败或超时也保留已完成的 Bazel 产物，缩短下次冷编译
-      - name: 保存 Bazel 磁盘缓存
-        if: ${{ always() && steps.bazel-cache.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        uses: actions/cache/save@v5
-        env:
-          TMPDIR: ${{ env.BAZEL_TMP_DIR }}
-          RUNNER_TEMP: ${{ env.BAZEL_TMP_DIR }}
+      - name: Retain only the JSON audit summary
+        if: "!cancelled() && steps.abi.outputs.summary_ready == 'yes'"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          path: ${{ env.BAZEL_CACHE_DIR }}
-          key: ${{ env.BAZEL_CACHE_KEY }}
-
-      - name: 打包编译产物
-        run: |
-          echo "正在打包编译产物..."
-          cp ./$CONFIG/bazel-bin/common/kernel_aarch64/Image ./AnyKernel3/
-          cd ./AnyKernel3
-          zip -r "../$BOOTNAME.zip" ./*
-
-      - name: 上传产出文件
-        uses: actions/upload-artifact@v6
-        with:
-          name: SukiSU-kernel-${{ env.CONFIG }}
-          path: |
-            *.zip
-
-  trigger-release:
-    runs-on: ubuntu-24.04
-    needs:
-      - build-kernel
-    env:
-      REPO_NAME: 6.1-LTS-GKI-Kernel-Action
-      GH_TOKEN: ${{ github.token }}
-      RELEASE_NAME: "BakaSU GKI 6.1.LTS"
-      RELEASE_BODY:
-    steps:
-      - name: 检查代码
-        uses: actions/checkout@v7
-
-      - name: 获取提交哈希值并生成提交URL
-        run: |
-          GITLAB_OWNER="simonpunk"
-          GITLAB_REPO="susfs4ksu"
-          
-          declare -A BRANCH_MAP=(
-            ["gki_android14_6_1"]="gki-android14-6.1"
-          )
-          
-          for var_name in "${!BRANCH_MAP[@]}"; do
-            branch_name="${BRANCH_MAP[$var_name]}"
-            COMMIT_HASH=$(git ls-remote https://gitlab.com/$GITLAB_OWNER/$GITLAB_REPO.git refs/heads/$branch_name | awk '{ print $1 }')
-            
-            if [[ -n "$COMMIT_HASH" ]]; then
-              COMMIT_URL="https://gitlab.com/$GITLAB_OWNER/$GITLAB_REPO/-/commit/$COMMIT_HASH"
-              echo "$branch_name Commit: $COMMIT_HASH"
-              echo "$branch_name Commit URL: $COMMIT_URL"
-              
-              echo "COMMIT_HASH_${var_name}=$COMMIT_HASH" >> "$GITHUB_ENV"
-              echo "COMMIT_URL_${var_name}=$COMMIT_URL" >> "$GITHUB_ENV"
-            fi
-          done
-
-          get_ref() {
-            local name="$1" repo="$2" path="$3" mode="$4"
-            if [[ "$mode" == "tag" ]]; then
-              ref=$(git ls-remote --tags --sort=-v:refname "$repo" | grep -o 'refs/tags/.*' | cut -d/ -f3 | head -n1)
-              url="https://github.com/$path/releases/tag/$ref"
-            else
-              ref=$(git ls-remote "$repo" HEAD | awk '{print $1}')
-              url="https://github.com/$path/commit/$ref"
-            fi
-            echo "SukiSU_REF=$ref" >> $GITHUB_ENV
-            echo "SukiSU_URL=$url" >> $GITHUB_ENV
-          }
-      
-          MODE="commit"
-          get_ref "BakaSU" "https://github.com/Baka-SU/BakaSU.git" "BakaSU" "$MODE"
-
-      - name: 创建新标签
-        run: |
-            LATEST_TAG=$(gh api repos/${{ github.repository }}/tags --jq '.[0].name')
-            if [ -z "$LATEST_TAG" ]; then
-              LATEST_TAG="6.1-LTS-v0"
-            fi
-            
-            NEW_TAG=$(echo "$LATEST_TAG" | awk -F'-v' '{suffix=$2; if (!suffix) suffix=0; suffix++; printf "%s-v%d", $1, suffix}')
-    
-            echo "新标签: $NEW_TAG"
-            echo "NEW_TAG=${NEW_TAG}" >> $GITHUB_ENV
-
-            git tag $NEW_TAG
-            git push origin $NEW_TAG
-
-      - name: 下载附件
-        uses: actions/download-artifact@v4
-        with:
-          path: ./downloaded-artifacts
-
-      - name: 设置 Release 内容
-        run: |
-          cat << 'EOF' > release_body.md
-          
-          ### 功能:
-          -> Tp Hook 支持
-          -> BBRv3 支持（默认 TCP 拥塞控制）
-          -> Wireguard 支持
-          -> BBG 内核防格机支持
-          -> LTS 分支小米系修复
-          -> 开启 -O2 编译优化
-          -> AOSP 预编译 Clang + Kleaf/Bazel 编译
-      
-          ### 发布提交Hash:
-          -> ReSukiSU: [${{ env.SukiSU_REF }}](${{ env.SukiSU_REF }})
-          -> BBRv3 补丁: [WildKernels/kernel_patches@${{ env.BBRV3_PATCH_COMMIT }}](https://github.com/WildKernels/kernel_patches/commit/${{ env.BBRV3_PATCH_COMMIT }})
-          EOF
-
-      - name: 设置 Release 标题
-        run: |
-          git clone https://github.com/ReSukiSU/ReSukiSU.git KernelSU
-          cd KernelSU
-          KSU_GIT_VERSION=$(git rev-list --count HEAD)
-          KSU_VERSION=$((30700 + KSU_GIT_VERSION))
-          echo $KSU_VERSION
-          echo "RELEASE_NAME=${{ env.RELEASE_NAME }}($KSU_VERSION)-NoSusfs" >> $GITHUB_ENV
-
-      - name: 创建 GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.NEW_TAG }}
-          prerelease: false
-          files: ""
-          name: ${{ env.RELEASE_NAME }}
-          body_path: release_body.md
-
-      - name: 上传编译产出文件到 Release
-        run: |
-          for file in ./downloaded-artifacts/*-kernel-*/*; do
-            if [ -d "$file" ]; then
-              continue
-            fi
-            echo "Uploading $file..."
-            gh release upload ${{ env.NEW_TAG }} "$file"
-          done
-
-      - name: 显示上传的文件
-        run: |
-          echo "GitHub release created with the following files:"
-          ls ./downloaded-artifacts/**/*
+          path: ${{ runner.temp }}/audit-summary.json
+          name: audit-${{ env.VARIANT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: error
