@@ -34,7 +34,7 @@ if [[ ${GITHUB_REF:-} == "$live_ref" ]]; then
         { value[$1] = $2 }
         END {
             exit (bad || value["scheduler"] != "eevdf" ||
-                  value["version"] != label || value["workflow_sha"] != sha)
+                  value["version"] != label || ("@" value["workflow_sha"]) != ("@" sha))
         }
     ' "$inputs"; then
         echo "::error::Use scheduler=eevdf and version=$live_label with fresh checks" >&2
