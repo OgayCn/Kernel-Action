@@ -1,0 +1,23 @@
+Subject: [PATCH] interconnect: restore the disabled debugfs test client
+
+ACK defines INTERCONNECT_ALLOW_WRITE_DEBUGFS, which upstream leaves
+undefined because the client can be dangerous. In 7.3 debugfs_create_str()
+rejects writable files, so src_node and dst_node are never created, the
+client cannot be used, and every boot logs two warnings. Return to the
+upstream default.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/interconnect/debugfs-client.c b/drivers/interconnect/debugfs-client.c
+index 78291bba8a5cc99a91edbc6c66529372353a3596..91f86d9237a688d1309dd196ab41cd6c3132317c 100644
+--- a/drivers/interconnect/debugfs-client.c
++++ b/drivers/interconnect/debugfs-client.c
+@@ -13,7 +13,7 @@
+  * configuration option for this feature.
+  * People who want to use this will need to modify the source code directly.
+  */
+-#define INTERCONNECT_ALLOW_WRITE_DEBUGFS
++#undef INTERCONNECT_ALLOW_WRITE_DEBUGFS
+ 
+ #if defined(INTERCONNECT_ALLOW_WRITE_DEBUGFS) && defined(CONFIG_DEBUG_FS)
+ 
