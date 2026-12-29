@@ -61,12 +61,13 @@ jobs:
             git -C "$d" fetch -q --depth=1 --filter=blob:none o "$c"; git -C "$d" checkout -q FETCH_HEAD; }
           bash houji-7.3/ci/source.sh "$T/k" & a=$!
           fetch "$T/clang" clang/host/linux-x86 "$CLANG_COMMIT" "clang-$CLANG_VERSION" & b=$!
-          fetch "$T/rust" rust-toolchain/linux-musl-x86 "$RUST_COMMIT" "$RUST_VERSION" & c=$!
+          # 谷歌的 rustc 是 musl 版，加载不了链接到 glibc 的宏插件；改用同一源码提交的官方 glibc 版
+          (rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src --no-self-update && rustup default "$RUST_VERSION") & c=$!
           fetch "$T/ct" clang-tools "$CLANG_TOOLS_COMMIT" linux-x86 & d=$!
           (git clone -q --depth=1 -b v1.31 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves "$T/dw" && cmake -S "$T/dw" -B "$T/dw/b" -DCMAKE_BUILD_TYPE=Release -D__LIB=lib >/dev/null && make -s -C "$T/dw/b" -j2 && sudo make -s -C "$T/dw/b" install && sudo ldconfig) & e=$!
           for p in $a $b $c $d $e; do wait $p; done
           C="$T/clang/clang-$CLANG_VERSION"
-          { echo "$C/bin"; echo "$T/rust/$RUST_VERSION/bin"; echo "$T/ct/linux-x86/bin"; } >> "$GITHUB_PATH"
+          { echo "$C/bin"; echo "$T/ct/linux-x86/bin"; } >> "$GITHUB_PATH"
           echo "LIBCLANG_PATH=$C/lib" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v5
         with:
@@ -76,7 +77,7 @@ jobs:
       - name: 生成并核对配置
         run: |
           set -euo pipefail; cd "$RUNNER_TEMP/k"; export ARCH=arm64 LLVM=1
-          clang --version | head -1; rustc --version; bindgen --version; pahole --version
+          clang --version | head -1; rustc --version; rustc --version | grep -q "$(. "$GITHUB_WORKSPACE/houji-7.3/PINS.env"; echo "$RUST_REVISION")"; bindgen --version; pahole --version
           make -s gki_defconfig
           scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/houji-7.3/houji.config" >/dev/null
           make -s olddefconfig
