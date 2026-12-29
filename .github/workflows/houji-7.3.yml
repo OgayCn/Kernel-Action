@@ -2,7 +2,7 @@ name: 小米 14 / android18-7.3 测试构建
 # 只产出 Actions 测试包，不创建 Release。
 on:
   push:
-    branches: [port/houji-android18-7.3]
+    branches: [port/houji-android18-7.3, 'port/houji-android18-7.3-*']
     paths: ['houji-7.3/**', '.github/workflows/houji-7.3.yml']
   workflow_dispatch:
 permissions:

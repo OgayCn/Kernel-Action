@@ -75,3 +75,4 @@
 0075-input-qcom-hv-haptics-initialise-status-name.patch
 0076-usb-typec-wcd939x-usbss-declare-the-audio-hook.patch
 0077-interconnect-restore-the-disabled-debugfs-client.patch
+0078-ASoC-qcom-add-Xiaomi-14-speakers-and-microphone.patch

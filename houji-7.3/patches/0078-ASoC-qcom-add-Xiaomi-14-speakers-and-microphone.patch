@@ -1,0 +1,591 @@
+Subject: [PATCH] ASoC: qcom: add Xiaomi 14 (houji) speakers and microphone path
+
+The two CS35L41 amplifiers sit on secondary TDM. 7.3 supports TDM through
+the AudioReach audio interface module, while the SM8650 DSP firmware on
+this handset is driven through the older TDM sink/source modules. Add
+those modules, but reuse the 7.3 slot configuration (slot_mask,
+nslots_per_frame, slot_width), its set_tdm_slot() validation and the
+per-machine data in sc8280xp. Also fix the WCD939x capture clock
+selection, which picked the idle rate for the first stream.
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/ports/houji/patches/0011-houji-audioreach-tdm.patch
+Ported-to: android18-7.3-lts (reworked for the 7.3 TDM and machine driver code)
+---
+diff --git a/include/dt-bindings/sound/qcom,q6dsp-lpass-ports.h b/include/dt-bindings/sound/qcom,q6dsp-lpass-ports.h
+index 3a99703dbc4a0d0abf5b25bc3fd49a2f6c7e1f33..043eed2d2b688a64ce28a974532ffb8937db8759 100644
+--- a/include/dt-bindings/sound/qcom,q6dsp-lpass-ports.h
++++ b/include/dt-bindings/sound/qcom,q6dsp-lpass-ports.h
+@@ -275,5 +275,6 @@
+ #define LPASS_CLK_ATTRIBUTE_COUPLE_NO		0x1
+ #define LPASS_CLK_ATTRIBUTE_COUPLE_DIVIDEND	0x2
+ #define LPASS_CLK_ATTRIBUTE_COUPLE_DIVISOR	0x3
++#define LPASS_CLK_ATTRIBUTE_INVERT_COUPLE_NO	0x4
+ 
+ #endif /* __DT_BINDINGS_Q6_AUDIO_PORTS_H__ */
+diff --git a/sound/soc/codecs/wcd939x.c b/sound/soc/codecs/wcd939x.c
+index 70dec4ece62e6bc2d36bdd6447bc0cc98ddb40af..d0b265a87b8c869150504d9b11434ce1c7048bed 100644
+--- a/sound/soc/codecs/wcd939x.c
++++ b/sound/soc/codecs/wcd939x.c
+@@ -1017,42 +1017,35 @@ static int wcd939x_tx_swr_ctrl(struct snd_soc_dapm_widget *w,
+ {
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd939x_priv *wcd939x = snd_soc_component_get_drvdata(component);
+-	int bank;
+-	int rate;
++	int bank, mode = 0, rate, adc;
+ 
+-	bank = sdw_slave_get_current_bank(wcd939x->sdw_priv[AIF1_CAP]->sdev);
++	if (!strnstr(w->name, "ADC", sizeof("ADC")))
++		return 0;
+ 
++	/* Mixers power up before ADC widgets in DAPM's sequence. Track the
++	 * active ADC here so the first stream does not select the idle clock.
++	 */
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+-		if (strnstr(w->name, "ADC", sizeof("ADC"))) {
+-			int mode = 0;
+-
+-			if (test_bit(WCD_ADC1, &wcd939x->status_mask))
+-				mode |= tx_mode_bit[wcd939x->tx_mode[WCD_ADC1]];
+-			if (test_bit(WCD_ADC2, &wcd939x->status_mask))
+-				mode |= tx_mode_bit[wcd939x->tx_mode[WCD_ADC2]];
+-			if (test_bit(WCD_ADC3, &wcd939x->status_mask))
+-				mode |= tx_mode_bit[wcd939x->tx_mode[WCD_ADC3]];
+-			if (test_bit(WCD_ADC4, &wcd939x->status_mask))
+-				mode |= tx_mode_bit[wcd939x->tx_mode[WCD_ADC4]];
+-
+-			if (mode)
+-				rate = wcd939x_get_clk_rate(ffs(mode) - 1);
+-			else
+-				rate = wcd939x_get_clk_rate(ADC_MODE_INVALID);
+-			wcd939x_set_swr_clk_rate(component, rate, bank);
+-			wcd939x_set_swr_clk_rate(component, rate, !bank);
+-		}
++		set_bit(w->shift, &wcd939x->status_mask);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+-		if (strnstr(w->name, "ADC", sizeof("ADC"))) {
+-			rate = wcd939x_get_clk_rate(ADC_MODE_INVALID);
+-			wcd939x_set_swr_clk_rate(component, rate, !bank);
+-			wcd939x_set_swr_clk_rate(component, rate, bank);
+-		}
++		clear_bit(w->shift, &wcd939x->status_mask);
+ 		break;
++	default:
++		return 0;
+ 	}
+ 
++	for (adc = WCD_ADC1; adc <= WCD_ADC4; adc++)
++		if (test_bit(adc, &wcd939x->status_mask))
++			mode |= tx_mode_bit[wcd939x->tx_mode[adc]];
++
++	/* Mode values start at one; ffs() already uses that numbering. */
++	rate = wcd939x_get_clk_rate(mode ? ffs(mode) : ADC_MODE_INVALID);
++	bank = sdw_slave_get_current_bank(wcd939x->sdw_priv[AIF1_CAP]->sdev);
++	wcd939x_set_swr_clk_rate(component, rate, bank);
++	wcd939x_set_swr_clk_rate(component, rate, !bank);
++
+ 	return 0;
+ }
+ 
+@@ -1093,7 +1086,6 @@ static int wcd939x_codec_enable_adc(struct snd_soc_dapm_widget *w,
+ 				    struct snd_kcontrol *kcontrol, int event)
+ {
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+-	struct wcd939x_priv *wcd939x = snd_soc_component_get_drvdata(component);
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+@@ -1102,7 +1094,6 @@ static int wcd939x_codec_enable_adc(struct snd_soc_dapm_widget *w,
+ 		snd_soc_component_write_field(component, WCD939X_DIGITAL_CDC_ANA_CLK_CTL,
+ 					      WCD939X_CDC_ANA_CLK_CTL_ANA_TX_DIV2_CLK_EN,
+ 					      true);
+-		set_bit(w->shift, &wcd939x->status_mask);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		snd_soc_component_write_field(component, WCD939X_DIGITAL_CDC_ANA_CLK_CTL,
+@@ -1111,7 +1102,6 @@ static int wcd939x_codec_enable_adc(struct snd_soc_dapm_widget *w,
+ 		snd_soc_component_write_field(component, WCD939X_DIGITAL_CDC_ANA_CLK_CTL,
+ 					      WCD939X_CDC_ANA_CLK_CTL_ANA_TX_CLK_EN,
+ 					      false);
+-		clear_bit(w->shift, &wcd939x->status_mask);
+ 		break;
+ 	}
+ 
+@@ -2661,13 +2651,13 @@ static const struct snd_soc_dapm_widget wcd939x_dapm_widgets[] = {
+ 	SND_SOC_DAPM_MIXER_E("ADC1_MIXER", SND_SOC_NOPM, 0, 0,
+ 			     adc1_switch, ARRAY_SIZE(adc1_switch), wcd939x_tx_swr_ctrl,
+ 			     SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+-	SND_SOC_DAPM_MIXER_E("ADC2_MIXER", SND_SOC_NOPM, 0, 0,
++	SND_SOC_DAPM_MIXER_E("ADC2_MIXER", SND_SOC_NOPM, 1, 0,
+ 			     adc2_switch, ARRAY_SIZE(adc2_switch), wcd939x_tx_swr_ctrl,
+ 			     SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+-	SND_SOC_DAPM_MIXER_E("ADC3_MIXER", SND_SOC_NOPM, 0, 0,
++	SND_SOC_DAPM_MIXER_E("ADC3_MIXER", SND_SOC_NOPM, 2, 0,
+ 			     adc3_switch, ARRAY_SIZE(adc3_switch), wcd939x_tx_swr_ctrl,
+ 			     SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+-	SND_SOC_DAPM_MIXER_E("ADC4_MIXER", SND_SOC_NOPM, 0, 0,
++	SND_SOC_DAPM_MIXER_E("ADC4_MIXER", SND_SOC_NOPM, 3, 0,
+ 			     adc4_switch, ARRAY_SIZE(adc4_switch), wcd939x_tx_swr_ctrl,
+ 			     SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+ 	SND_SOC_DAPM_MIXER_E("DMIC1_MIXER", SND_SOC_NOPM, 0, 0,
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index cce0ad31ff0c036e0cadd113e3a3e88b6344e02f..2eb11b9477f5712e0a732b260b29d5c772555ba8 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -145,6 +145,25 @@ struct apm_sh_module_media_fmt_cmd {
+ 
+ #define APM_PCM_OUT_FMT_CFG_PSIZE(p, n) ALIGN(struct_size(p, channel_mapping, n), 4)
+ 
++/* Qualcomm pcm_tdm_api.h: PARAM_ID_TDM_INTF_CFG (28-byte payload). */
++#define PARAM_ID_TDM_INTF_CFG 0x0800101B
++#define PARAM_ID_TDM_LANE_CFG 0x0800106A
++#define PARAM_ID_HW_INTF_CLK_CFG 0x0800113C
++struct apm_tdm_module_intf_cfg {
++	struct apm_module_param_data param_data;
++	u32 lpaif_type;
++	u32 intf_idx;
++	u16 sync_src;
++	u16 data_out_enable;
++	u32 slot_mask;
++	u16 slots_per_frame;
++	u16 slot_width;
++	u16 sync_mode;
++	u16 invert_sync;
++	u16 sync_data_delay;
++	u16 reserved;
++} __packed;
++
+ struct apm_i2s_module_intf_cfg {
+ 	struct apm_module_param_data param_data;
+ 	struct param_id_i2s_intf_cfg cfg;
+@@ -1141,6 +1160,104 @@ static int audioreach_audio_if_set_media_format(struct q6apm_graph *graph,
+ 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+ }
+ 
++static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
++					 const struct audioreach_module *module,
++					 const struct audioreach_module_config *cfg)
++{
++	struct apm_tdm_module_intf_cfg *intf;
++	struct apm_module_hw_ep_mf_cfg *hw;
++	struct apm_module_frame_size_factor_cfg *fs;
++	struct apm_module_param_data *param;
++	u32 *clock_cfg;
++	u16 *lane_cfg;
++	int intf_size = ALIGN(sizeof(*intf), 8);
++	int lane_size = ALIGN(APM_MODULE_PARAM_DATA_SIZE + 4, 8);
++	int clock_size = APM_MODULE_PARAM_DATA_SIZE + 16;
++	int size = intf_size + APM_HW_EP_CFG_PSIZE + APM_FS_CFG_PSIZE + lane_size + clock_size;
++	u16 sync_src, sync_mode, delay, invert;
++	u32 clock_attr = 0;
++	void *p;
++
++	if (!cfg->nslots_per_frame || !cfg->slot_mask ||
++	    hweight32(cfg->slot_mask) != cfg->num_channels ||
++	    cfg->bit_width > cfg->slot_width || module->sd_line_idx >= 16)
++		return -EINVAL;
++
++	switch (cfg->fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
++	case SND_SOC_DAIFMT_BP_FP: sync_src = 1; break;
++	case SND_SOC_DAIFMT_BC_FC: sync_src = 0; break;
++	default: return -EINVAL;
++	}
++	switch (cfg->fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S: sync_mode = 1; delay = 1; break;
++	case SND_SOC_DAIFMT_DSP_A: sync_mode = 0; delay = 1; break;
++	case SND_SOC_DAIFMT_DSP_B: sync_mode = 0; delay = 0; break;
++	default: return -EINVAL;
++	}
++	switch (cfg->fmt & SND_SOC_DAIFMT_INV_MASK) {
++	case SND_SOC_DAIFMT_NB_NF: invert = 0; break;
++	case SND_SOC_DAIFMT_NB_IF: invert = 1; break;
++	case SND_SOC_DAIFMT_IB_NF: invert = 0; clock_attr = 4; break;
++	case SND_SOC_DAIFMT_IB_IF: invert = 1; clock_attr = 4; break;
++	default: return -EINVAL;
++	}
++
++	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
++	if (IS_ERR(pkt))
++		return PTR_ERR(pkt);
++	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++	intf = p;
++	intf->param_data.module_instance_id = module->instance_id;
++	intf->param_data.param_id = PARAM_ID_TDM_INTF_CFG;
++	intf->param_data.param_size = sizeof(*intf) - APM_MODULE_PARAM_DATA_SIZE;
++	intf->lpaif_type = module->hw_interface_type;
++	intf->intf_idx = module->hw_interface_idx;
++	intf->sync_src = sync_src;
++	intf->data_out_enable = 1;
++	intf->slot_mask = cfg->slot_mask;
++	intf->slots_per_frame = cfg->nslots_per_frame;
++	intf->slot_width = cfg->slot_width;
++	intf->sync_mode = sync_mode;
++	intf->invert_sync = invert;
++	intf->sync_data_delay = delay;
++
++	p += intf_size;
++	hw = p;
++	hw->param_data.module_instance_id = module->instance_id;
++	hw->param_data.param_id = PARAM_ID_HW_EP_MF_CFG;
++	hw->param_data.param_size = sizeof(*hw) - APM_MODULE_PARAM_DATA_SIZE;
++	hw->mf.sample_rate = cfg->sample_rate;
++	hw->mf.bit_width = cfg->bit_width;
++	hw->mf.num_channels = cfg->num_channels;
++	hw->mf.data_format = module->data_format;
++
++	p += APM_HW_EP_CFG_PSIZE;
++	fs = p;
++	fs->param_data.module_instance_id = module->instance_id;
++	fs->param_data.param_id = PARAM_ID_HW_EP_FRAME_SIZE_FACTOR;
++	fs->param_data.param_size = sizeof(fs->frame_size_factor);
++	fs->frame_size_factor = 1;
++
++	p += APM_FS_CFG_PSIZE;
++	param = p;
++	param->module_instance_id = module->instance_id;
++	param->param_id = PARAM_ID_TDM_LANE_CFG;
++	param->param_size = 4;
++	lane_cfg = p + APM_MODULE_PARAM_DATA_SIZE;
++	lane_cfg[0] = BIT(module->sd_line_idx);
++
++	p += lane_size;
++	param = p;
++	param->module_instance_id = module->instance_id;
++	param->param_id = PARAM_ID_HW_INTF_CLK_CFG;
++	param->param_size = 16;
++	clock_cfg = p + APM_MODULE_PARAM_DATA_SIZE;
++	/* ID/frequency/root zero: derive the interface's clock automatically. */
++	clock_cfg[2] = clock_attr;
++
++	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
++}
++
+ static int audioreach_logging_set_media_format(struct q6apm_graph *graph,
+ 					       const struct audioreach_module *module)
+ {
+@@ -1489,6 +1606,9 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 	case  MODULE_ID_SMECNS_V2:
+ 		rc = audioreach_set_module_config(graph, module, cfg);
+ 		break;
++	case MODULE_ID_TDM_SINK:
++	case MODULE_ID_TDM_SOURCE:
++		return audioreach_tdm_set_media_format(graph, module, cfg);
+ 	case MODULE_ID_I2S_SOURCE:
+ 	case MODULE_ID_I2S_SINK:
+ 		rc = audioreach_i2s_set_media_format(graph, module, cfg);
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index 35541b2d8c99840563ec63a5bb584568b87a3135..d8f6128e985d75e636f6f5b4be34320f13122dff 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -22,6 +22,8 @@ struct q6apm_graph;
+ #define MODULE_ID_PLACEHOLDER_DECODER	0x07001009
+ #define MODULE_ID_I2S_SINK		0x0700100A
+ #define MODULE_ID_I2S_SOURCE		0x0700100B
++#define MODULE_ID_TDM_SINK		0x0700100E
++#define MODULE_ID_TDM_SOURCE		0x0700100F
+ #define MODULE_ID_SAL			0x07001010
+ #define MODULE_ID_MFC			0x07001015
+ #define MODULE_ID_DATA_LOGGING		0x0700101A
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index cac59c1015862bef2fe069197f49471de5d80d72..5f3189556dc93e5449ad9157e8cae8cd7f438199 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -93,11 +93,12 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
+ 				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
+ 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
+ 				 SNDRV_PCM_INFO_BATCH),
+-	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
++	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
++				 SNDRV_PCM_FMTBIT_S32_LE),
+ 	.rates =                SNDRV_PCM_RATE_8000_48000,
+ 	.rate_min =             8000,
+ 	.rate_max =             48000,
+-	.channels_min =         2,
++	.channels_min =         1,
+ 	.channels_max =         4,
+ 	.buffer_bytes_max =     CAPTURE_MAX_NUM_PERIODS * CAPTURE_MAX_PERIOD_SIZE,
+ 	.period_bytes_min =	CAPTURE_MIN_PERIOD_SIZE,
+@@ -113,7 +114,8 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_playback = {
+ 				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
+ 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
+ 				 SNDRV_PCM_INFO_BATCH),
+-	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
++	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
++				 SNDRV_PCM_FMTBIT_S32_LE),
+ 	.rates =                SNDRV_PCM_RATE_8000_192000,
+ 	.rate_min =             8000,
+ 	.rate_max =             192000,
+@@ -526,6 +528,9 @@ static int q6apm_dai_hw_params(struct snd_soc_component *component,
+ 	case SNDRV_PCM_FORMAT_S24_LE:
+ 		prtd->bits_per_sample = 24;
+ 		break;
++	case SNDRV_PCM_FORMAT_S32_LE:
++		prtd->bits_per_sample = 32;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+diff --git a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+index ab7d20580638bc8e034d3c29a370509e6ace709e..005e836e525905ef0d6f25927112e24dbc983c35 100644
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+@@ -113,7 +113,8 @@ static struct clk_hw *q6dsp_of_clk_hw_get(struct of_phandle_args *clkspec,
+ 	unsigned int idx = clkspec->args[0];
+ 	unsigned int attr = clkspec->args[1];
+ 
+-	if (idx >= Q6DSP_MAX_CLK_ID || attr > LPASS_CLK_ATTRIBUTE_COUPLE_DIVISOR) {
++	if (idx >= Q6DSP_MAX_CLK_ID || attr < LPASS_CLK_ATTRIBUTE_COUPLE_NO ||
++	    attr > LPASS_CLK_ATTRIBUTE_INVERT_COUPLE_NO) {
+ 		dev_err(cc->dev, "Invalid clk specifier (%d, %d)\n", idx, attr);
+ 		return ERR_PTR(-EINVAL);
+ 	}
+diff --git a/sound/soc/qcom/qdsp6/q6prm-clocks.c b/sound/soc/qcom/qdsp6/q6prm-clocks.c
+index b4f9abbe02cb0bb1ca8d7e5de0237f8a8e8270e8..a907c91b085bc47fbddce5a79a192d6d932a3e00 100644
+--- a/sound/soc/qcom/qdsp6/q6prm-clocks.c
++++ b/sound/soc/qcom/qdsp6/q6prm-clocks.c
+@@ -19,6 +19,7 @@
+ 	}
+ 
+ static const struct q6dsp_clk_init q6prm_clks[] = {
++	Q6PRM_CLK(LPASS_CLK_ID_SEC_TDM_IBIT),
+ 	Q6PRM_CLK(LPASS_CLK_ID_PRI_MI2S_IBIT),
+ 	Q6PRM_CLK(LPASS_CLK_ID_PRI_MI2S_EBIT),
+ 	Q6PRM_CLK(LPASS_CLK_ID_SEC_MI2S_IBIT),
+diff --git a/sound/soc/qcom/qdsp6/q6prm.h b/sound/soc/qcom/qdsp6/q6prm.h
+index cf619ef6561a119e765d2082dd89f49ce4eb8305..b633400cb8d734e60d4875b42eafa980a2ba0376 100644
+--- a/sound/soc/qcom/qdsp6/q6prm.h
++++ b/sound/soc/qcom/qdsp6/q6prm.h
+@@ -65,6 +65,8 @@
+ #define Q6PRM_LPASS_CLK_ID_MCLK_4                                 0x303
+ /* Clock ID for MCLK5 */
+ #define Q6PRM_LPASS_CLK_ID_MCLK_5                                 0x304
++/* TDM internal bit clocks, audio_hw_clk_api.h. */
++#define Q6PRM_LPASS_CLK_ID_SEC_TDM_IBIT 0x202
+ 
+ #define Q6PRM_LPASS_CLK_ID_WSA_CORE_MCLK			0x305
+ #define Q6PRM_LPASS_CLK_ID_WSA_CORE_NPL_MCLK			0x306
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index 612d8f03e6e98e0a2bb5c37cf9b34bfc9fe7f6d7..3be5a1056d99b2b16062dd95076882af61756c20 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -920,6 +920,8 @@ static int audioreach_widget_load_buffer(struct snd_soc_component *component,
+ 	case MODULE_ID_DATA_LOGGING:
+ 		audioreach_widget_log_module_load(mod, mod_array);
+ 		break;
++	case MODULE_ID_TDM_SINK:
++	case MODULE_ID_TDM_SOURCE:
+ 	case MODULE_ID_I2S_SINK:
+ 	case MODULE_ID_I2S_SOURCE:
+ 		audioreach_widget_i2s_module_load(mod, mod_array);
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 15d87769339fe69fba9d50361d0825b63321c337..4daf2ea0b17a2b1399f09f561faba75052262f38 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2022, Linaro Limited
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
++#include <linux/clk.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+@@ -10,6 +11,7 @@
+ #include <sound/pcm_params.h>
+ #include <linux/soundwire/sdw.h>
+ #include <sound/jack.h>
++#include <sound/cs35l41.h>
+ #include <linux/input-event-codes.h>
+ #include "qdsp6/q6afe.h"
+ #include "qdsp6/q6apm.h"
+@@ -71,6 +73,7 @@ struct qcom_snd_soc_common {
+ 	bool mi2s_mclk_enable;
+ 	bool mi2s_bclk_enable;
+ 	bool wcd_jack;
++	bool houji_tdm;
+ 	int (*snd_prepare)(struct snd_pcm_substream *substream);
+ };
+ 
+@@ -80,6 +83,7 @@ struct sc8280xp_snd_data {
+ 	struct snd_soc_jack jack;
+ 	struct snd_soc_jack dp_jack[8];
+ 	const struct qcom_snd_soc_common *priv;
++	struct clk *tdm_clk;
+ 	bool jack_setup;
+ };
+ 
+@@ -215,6 +219,101 @@ static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
+ 	return 0;
+ }
+ 
++#define HOUJI_TDM_SLOTS		4
++#define HOUJI_TDM_SLOT_WIDTH	32
++#define HOUJI_TDM_BCLK		(48000 * HOUJI_TDM_SLOTS * HOUJI_TDM_SLOT_WIDTH)
++
++static bool sc8280xp_is_houji_tdm(struct snd_soc_pcm_runtime *rtd)
++{
++	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	return data->priv->houji_tdm &&
++	       snd_soc_rtd_to_cpu(rtd, 0)->id == SECONDARY_TDM_RX_0;
++}
++
++/*
++ * Xiaomi 14: secondary TDM carries four 32-bit slots at 48 kHz.
++ * CS35L41 I2S slots 0/1 select the left/right LRCLK phases. On the TDM
++ * endpoint these begin at physical slots 0/2, so the active mask is 0x5.
++ * A contiguous 0x3 mask leaves the right amplifier silent.
++ */
++static int houji_tdm_startup(struct snd_soc_pcm_runtime *rtd)
++{
++	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec;
++	unsigned int slots[2];
++	int i, ret;
++
++	ret = snd_soc_dai_set_fmt(cpu, SND_SOC_DAIFMT_I2S |
++				  SND_SOC_DAIFMT_IB_NF | SND_SOC_DAIFMT_BP_FP);
++	if (ret)
++		return ret;
++
++	ret = snd_soc_dai_set_tdm_slot(cpu, 0, 0x5, HOUJI_TDM_SLOTS,
++				       HOUJI_TDM_SLOT_WIDTH);
++	if (ret)
++		return ret;
++
++	for_each_rtd_codec_dais(rtd, i, codec) {
++		const char *prefix = codec->component->name_prefix;
++
++		ret = snd_soc_dai_set_fmt(codec, SND_SOC_DAIFMT_I2S |
++					  SND_SOC_DAIFMT_NB_NF |
++					  SND_SOC_DAIFMT_BC_FC);
++		if (ret)
++			return ret;
++
++		/* The bottom amplifier plays the right channel. */
++		slots[0] = prefix && !strcmp(prefix, "B") ? 1 : 0;
++		slots[1] = !slots[0];
++		ret = snd_soc_dai_set_channel_map(codec, 0, NULL, 2, slots);
++		if (ret)
++			return ret;
++
++		ret = snd_soc_component_set_sysclk(codec->component,
++						   CS35L41_CLKID_SCLK, 0,
++						   HOUJI_TDM_BCLK,
++						   SND_SOC_CLOCK_IN);
++		if (ret)
++			return ret;
++
++		ret = snd_soc_dai_set_sysclk(codec, CS35L41_CLKID_SCLK,
++					     HOUJI_TDM_BCLK, SND_SOC_CLOCK_IN);
++		if (ret)
++			return ret;
++	}
++
++	ret = clk_set_rate(data->tdm_clk, HOUJI_TDM_BCLK);
++	if (ret)
++		return ret;
++
++	return clk_prepare_enable(data->tdm_clk);
++}
++
++static int sc8280xp_snd_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++
++	if (sc8280xp_is_houji_tdm(rtd))
++		return houji_tdm_startup(rtd);
++
++	return qcom_snd_sdw_startup(substream);
++}
++
++static void sc8280xp_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	if (sc8280xp_is_houji_tdm(rtd)) {
++		clk_disable_unprepare(data->tdm_clk);
++		return;
++	}
++
++	qcom_snd_sdw_shutdown(substream);
++}
++
+ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 				     struct snd_pcm_hw_params *params)
+ {
+@@ -226,6 +325,14 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+ 
+ 	rate->min = rate->max = 48000;
++
++	if (sc8280xp_is_houji_tdm(rtd)) {
++		channels->min = channels->max = 2;
++		snd_mask_none(fmt);
++		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
++		return 0;
++	}
++
+ 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 	channels->min = 2;
+ 	channels->max = 2;
+@@ -296,6 +403,9 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
+ 		}
+ 		break;
+ 	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
++		/* Fully configured in houji_tdm_startup() */
++		if (sc8280xp_is_houji_tdm(rtd))
++			return 0;
+ 		return sc8280xp_tdm_hw_params(substream, params);
+ 	default:
+ 		break;
+@@ -369,8 +479,8 @@ static int sc8280xp_snd_hw_free(struct snd_pcm_substream *substream)
+ }
+ 
+ static const struct snd_soc_ops sc8280xp_be_ops = {
+-	.startup = qcom_snd_sdw_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.startup = sc8280xp_snd_startup,
++	.shutdown = sc8280xp_snd_shutdown,
+ 	.hw_params = sc8280xp_snd_hw_params,
+ 	.hw_free = sc8280xp_snd_hw_free,
+ 	.prepare = sc8280xp_snd_prepare,
+@@ -413,6 +523,13 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
+ 	if (!data->priv)
+ 		return -ENODEV;
+ 
++	if (data->priv->houji_tdm) {
++		data->tdm_clk = devm_clk_get(dev, "tdm_clk");
++		if (IS_ERR(data->tdm_clk))
++			return dev_err_probe(dev, PTR_ERR(data->tdm_clk),
++					     "missing TDM clock\n");
++	}
++
+ 	card->owner = THIS_MODULE;
+ 	card->dev = dev;
+ 	dev_set_drvdata(dev, card);
+@@ -457,6 +574,13 @@ static const struct qcom_snd_soc_common hawi_priv_data = {
+ 	.wcd_jack = true,
+ };
+ 
++static const struct qcom_snd_soc_common houji_priv_data = {
++	.driver_name = "houji",
++	.dapm_widgets = sc8280xp_dapm_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
++	.houji_tdm = true,
++};
++
+ static const struct qcom_snd_soc_common kaanapali_priv_data = {
+ 	.driver_name = "kaanapali",
+ 	.dapm_widgets = sc8280xp_dapm_widgets,
+@@ -579,6 +703,7 @@ static const struct of_device_id snd_sc8280xp_dt_match[] = {
+ 	{ .compatible = "qcom,sm8550-sndcard", .data = &sm8550_priv_data },
+ 	{ .compatible = "qcom,sm8650-sndcard", .data = &sm8650_priv_data },
+ 	{ .compatible = "qcom,sm8750-sndcard", .data = &sm8750_priv_data },
++	{ .compatible = "xiaomi,houji-sndcard", .data = &houji_priv_data },
+ 	{}
+ };
+ 
