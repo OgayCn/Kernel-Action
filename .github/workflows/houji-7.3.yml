@@ -62,7 +62,7 @@ jobs:
           bash houji-7.3/ci/source.sh "$T/k" & a=$!
           fetch "$T/clang" clang/host/linux-x86 "$CLANG_COMMIT" "clang-$CLANG_VERSION" & b=$!
           # 谷歌的 rustc 是 musl 版，加载不了链接到 glibc 的宏插件；改用同一源码提交的官方 glibc 版
-          (rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src --no-self-update && rustup default "$RUST_VERSION") & c=$!
+          (rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src -c rustfmt --no-self-update && rustup default "$RUST_VERSION") & c=$!
           fetch "$T/ct" clang-tools "$CLANG_TOOLS_COMMIT" linux-x86 & d=$!
           (git clone -q --depth=1 -b v1.31 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves "$T/dw" && cmake -S "$T/dw" -B "$T/dw/b" -DCMAKE_BUILD_TYPE=Release -D__LIB=lib >/dev/null && make -s -C "$T/dw/b" -j2 && sudo make -s -C "$T/dw/b" install && sudo ldconfig) & e=$!
           for p in $a $b $c $d $e; do wait $p; done

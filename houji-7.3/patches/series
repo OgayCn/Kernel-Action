@@ -72,3 +72,4 @@
 0072-phy-qcom-qmp-ufs-sm8650-calibration-budget.patch
 0073-cpuidle-psci-houji-avoid-apss-collapse-in-s2idle.patch
 0074-power-houji-stock-battery-state.patch
+0075-input-qcom-hv-haptics-initialise-status-name.patch

@@ -1,0 +1,22 @@
+Subject: [PATCH] input: qcom-hv-haptics: initialise the traced status name
+
+haptics_get_status_data() leaves name uninitialised when sel matches none
+of the known selectors and then hands it to the trace event, which would
+dereference a garbage pointer. Clang rejects this with
+-Wsometimes-uninitialized. Fall back to "UNKNOWN".
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
+index 6a1c7c96a76822914ed91092882f2ff7d5b11d3e..ae39393958e95a3292762076578c5d169bb1eafe 100644
+--- a/drivers/input/misc/qcom-hv-haptics.c
++++ b/drivers/input/misc/qcom-hv-haptics.c
+@@ -1172,7 +1172,7 @@ static int haptics_get_status_data(struct haptics_chip *chip,
+ 		"RNAT_RCAL_INT",
+ 		"BRAKE_CAL_SCALAR",
+ 	};
+-	const char *name;
++	const char *name = "UNKNOWN";
+ 
+ 	mod_sel_val[0] = sel & 0xff;
+ 	mod_sel_val[1] = (sel >> 8) & 0xff;
