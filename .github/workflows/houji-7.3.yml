@@ -126,7 +126,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler zip
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler zip busybox-static
       - uses: actions/download-artifact@v4
         with: { pattern: 'houji-*', merge-multiple: true, path: in }
       - name: 打包并核对 ABL 约束
@@ -145,6 +145,7 @@ jobs:
           git clone -q --depth=1 "https://x-access-token:${PATCH_ACCESS_TOKEN}@github.com/OgayCn/Kernel-Patch.git" kp
           cp -r kp/AnyKernel3 ak; cp houji-7.3/anykernel/anykernel.sh ak/
           cp in/{boot,init_boot,vendor_boot,dtbo}.img ak/
+          bash houji-7.3/ci/test-ak3.sh ak busybox sh
           V="$(cat in/release.txt)-${GITHUB_SHA::8}"; mkdir dist
           (cd ak && zip -qr9 "../dist/houji-$V-AK3-TEST.zip" .)
           cp in/{modules.tar.zst,kernel.config,images.json,sm8650-xiaomi-houji.dtb} houji-7.3/README.md dist/

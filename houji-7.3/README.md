@@ -8,12 +8,12 @@
 
 条件：已解锁 BL、有同版本完整线刷包、电脑可用 fastboot。只支持 houji（N3 屏）。
 
-1. 第一次刷 AK3：**只备份** `boot`、`init_boot`、`vendor_boot`、`dtbo` 到 `/sdcard/houji73-backup`，不写分区。
+1. 第一次刷 AK3：**只备份** `boot`、`init_boot`、`vendor_boot`、`dtbo`、`vbmeta` 到 `/sdcard/houji73-backup`，不写分区。
 2. 把该目录复制到电脑，再新建空文件 `/sdcard/houji73-backup/CONFIRM`。
-3. 第二次刷同一个 ZIP：校验备份后写入当前槽位的上述四个分区，并回读校验。
-4. 恢复：按住 电源+音量下 进入 fastboot，用备份逐个刷回，例如 `fastboot flash boot_a boot_a.img`。
+3. 第二次刷同一个 ZIP：校验备份后写入当前槽位的前四个分区，把本机 `vbmeta` 的校验标志改为关闭，并逐个回读校验。
+4. 恢复：按住 电源+音量下 进入 fastboot，用备份把五个分区逐个刷回，例如 `fastboot flash boot_a boot_a.img`。
 
-不会改动 ABL、分区表、`vbmeta`、`userdata`、`persist` 和基带，也不会切换槽位。
+不会改动 ABL、分区表、`userdata`、`persist` 和基带，也不会切换槽位。
 
 ## 目录
 
