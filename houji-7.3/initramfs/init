@@ -29,20 +29,33 @@ if [ "$model" != "Xiaomi 14" ]; then
     [ -d /sys/bus/platform/drivers/sm8650-tlmm ] && echo "HOUJI-INIT: sm8650 pinctrl built in"
     echo "HOUJI-INIT: READY"; sync; poweroff -f
 fi
-for i in 1 2 3 4 5 6 7 8 9 10; do [ -n "$(ls /sys/class/udc 2>/dev/null)" ] && break; sleep 1; done
-udc=$(ls /sys/class/udc 2>/dev/null | head -1)
-if [ -n "$udc" ]; then
-    mount -t configfs configfs /config; g=/config/usb_gadget/houji; mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/acm.0
-    echo 0x1d6b >$g/idVendor; echo 0x0104 >$g/idProduct
-    echo "houji73" >$g/strings/0x409/manufacturer; echo "Xiaomi 14 7.3 bring-up" >$g/strings/0x409/product
-    echo "acm" >$g/configs/c.1/strings/0x409/configuration; ln -s $g/functions/acm.0 $g/configs/c.1/; echo "$udc" >$g/UDC
-fi
-report >/tmp/report.txt
-clear; echo "================================"; echo " Xiaomi 14 / Linux $(uname -r)"; echo "================================"
-grep -v '^=== dmesg' /tmp/report.txt | sed -n '/^=== display/,/^=== deferred/p' | head -40
-echo; echo "HOUJI-INIT: READY   USB serial: ${udc:-unavailable}"
-echo "USB: cat /tmp/report.txt | exit: Power+VolDown -> fastboot"
+usb_up() { # 控制器可能因依赖延迟探测，由主循环反复尝试
+    udc=$(ls /sys/class/udc 2>/dev/null | head -1); [ -n "$udc" ] || return 1
+    g=/config/usb_gadget/houji
+    if [ ! -d "$g" ]; then
+        mount -t configfs configfs /config 2>/dev/null
+        mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/acm.0 || return 1
+        echo 0x1d6b >$g/idVendor; echo 0x0104 >$g/idProduct
+        echo "houji73" >$g/strings/0x409/manufacturer; echo "Xiaomi 14 7.3 bring-up" >$g/strings/0x409/product
+        echo "acm" >$g/configs/c.1/strings/0x409/configuration; ln -s $g/functions/acm.0 $g/configs/c.1/
+    fi
+    echo "$udc" >$g/UDC
+}
+screen() {
+    report >/tmp/report.new; mv /tmp/report.new /tmp/report.txt
+    clear; echo "================================"; echo " Xiaomi 14 / Linux $(uname -r)"; echo "================================"
+    sed -n '/^=== display/,/^=== pstore/p' /tmp/report.txt | head -45
+    grep -cE ' sd[a-z]+[0-9]+$' /tmp/report.txt | sed 's/^/UFS partitions: /'
+    echo; echo "HOUJI-INIT: READY  uptime $(cut -d. -f1 /proc/uptime)s  USB serial: ${usb:-waiting}"
+    echo "PC: open the serial port, run: cat /tmp/report.txt"
+    echo "Exit: hold Power + Volume Down -> fastboot"
+}
+usb=; n=0
 while :; do
-    if [ -c /dev/ttyGS0 ]; then setsid sh -c 'exec sh -l </dev/ttyGS0 >/dev/ttyGS0 2>&1'; fi
-    sleep 1
+    if [ -z "$usb" ] && usb_up; then usb=$udc; fi
+    if [ $((n % 30)) -eq 0 ] && [ $n -le 120 ]; then screen; fi
+    if [ -c /dev/ttyGS0 ] && ! kill -0 "$shpid" 2>/dev/null; then
+        setsid sh -c 'exec sh -l </dev/ttyGS0 >/dev/ttyGS0 2>&1' & shpid=$!
+    fi
+    n=$((n+1)); sleep 1
 done
