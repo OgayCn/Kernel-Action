@@ -25,6 +25,7 @@ jobs:
           make -s defconfig
           make -j"$(nproc)" DTC_FLAGS=-@ qcom/sm8650-xiaomi-houji.dtb
           cp arch/arm64/boot/dts/qcom/sm8650-xiaomi-houji.dtb "$GITHUB_WORKSPACE/"
+          python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-reserved.py" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji.dtb" "$GITHUB_WORKSPACE/houji-7.3/ci/reserved-OS4.0.2.0.XNCCN.txt"
       - uses: actions/upload-artifact@v6
         with: { name: houji-dtb, path: sm8650-xiaomi-houji.dtb, retention-days: 14 }
   initramfs:
