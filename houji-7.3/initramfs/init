@@ -15,6 +15,8 @@ report() {
     echo "=== storage"; cat /proc/partitions
     echo "=== display"; for c in /sys/class/drm/card*-*; do [ -e "$c/status" ] && echo "${c##*/} $(cat $c/status)"; done
     echo "=== usb"; ls /sys/class/udc
+    echo "=== input"; for i in /sys/class/input/event*; do [ -e "$i/device/name" ] && echo "${i##*/} $(cat $i/device/name)"; done
+    echo "=== sound"; cat /proc/asound/cards 2>/dev/null
     echo "=== cpu online"; cat /sys/devices/system/cpu/online
     echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
     echo "=== deferred probe"; mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null; cat /sys/kernel/debug/devices_deferred 2>/dev/null

@@ -523,6 +523,6 @@ arch_timer: &{/timer} {
 &remoteproc_cdsp { status = "okay"; };
 &gpu { status = "okay"; };
 &gpu_zap_shader { firmware-name = "qcom/sm8650/xiaomi/houji/gen70900_zap.mbn"; };
-/* 触摸节点在对应驱动移植完成后再接入，见 DEFERRED.md。 */
+#include "touch.dtsi"
 #include "audio.dtsi"
 #include "nfc.dtsi"

@@ -76,3 +76,4 @@
 0076-usb-typec-wcd939x-usbss-declare-the-audio-hook.patch
 0077-interconnect-restore-the-disabled-debugfs-client.patch
 0078-ASoC-qcom-add-Xiaomi-14-speakers-and-microphone.patch
+0079-input-touchscreen-add-Xiaomi-14-S3910P-driver.patch
