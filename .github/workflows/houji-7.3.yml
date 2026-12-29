@@ -133,6 +133,13 @@ jobs:
         run: |
           set -euo pipefail; source houji-7.3/PINS.env
           git init -q armada; git -C armada fetch -q --depth=1 https://github.com/yoni13/armada-houji "$ARMADA_COMMIT"; git -C armada checkout -q FETCH_HEAD
+          # 测试机 OS4.0.2.0 的 boot 安全补丁级别是 2026-11-01，参考项目按 OS3 写的是 2026-02-01
+          python3 - "$BOOT_PATCH_LEVEL" <<'PY'
+          import json, sys
+          p = 'armada/ports/houji/sources.json'; d = json.load(open(p))
+          d['firmware']['bootloader_compatibility']['os_patch_level'] = sys.argv[1]
+          json.dump(d, open(p, 'w'), indent=2)
+          PY
           python3 armada/ports/houji/pack-images.py in armada/ports/houji/firmware/stock
           git clone -q --depth=1 "https://x-access-token:${PATCH_ACCESS_TOKEN}@github.com/OgayCn/Kernel-Patch.git" kp
           cp -r kp/AnyKernel3 ak; cp houji-7.3/anykernel/anykernel.sh ak/
