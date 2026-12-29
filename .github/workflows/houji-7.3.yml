@@ -86,11 +86,12 @@ jobs:
           grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
       - name: 编译
         run: |
-          set -euo pipefail; cd "$RUNNER_TEMP/k"; export ARCH=arm64 LLVM=1 CCACHE_MAXSIZE=4G KBUILD_BUILD_USER=houji KBUILD_BUILD_HOST=github
+          set -euo pipefail; cd "$RUNNER_TEMP/k"; export ARCH=arm64 LLVM=1 CCACHE_MAXSIZE=4G CCACHE_COMPILERCHECK="%compiler% --version" KBUILD_BUILD_USER=houji KBUILD_BUILD_HOST=github
           make -j"$(nproc)" -k CC="ccache clang" Image modules > build.log 2>&1 || {
             grep -nE 'error:|error\[|undefined|\*\*\*' build.log | head -80; echo "::error::内核编译失败"; exit 1; }
           grep -nE 'warning:' build.log | sort -u | head -40 || true
           O="$GITHUB_WORKSPACE/out"; mkdir -p "$O"
+          ccache -s | head -12
           make -s INSTALL_MOD_PATH="$RUNNER_TEMP/m" INSTALL_MOD_STRIP=1 modules_install
           cp arch/arm64/boot/Image "$O/"; cp .config "$O/kernel.config"; cp System.map "$O/"
           make -s kernelrelease | tee "$O/release.txt"; tar -C "$RUNNER_TEMP/m" --zstd -cf "$O/modules.tar.zst" lib; ls -lh "$O"

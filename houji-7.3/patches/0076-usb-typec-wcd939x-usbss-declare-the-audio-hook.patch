@@ -1,0 +1,68 @@
+Subject: [PATCH] usb: typec: wcd939x-usbss: declare the audio hook in a header
+
+wcd939x_usbss_audio_config() is exported but only declared by hand in its
+caller, which fails -Wmissing-prototypes and leaves the codec unlinkable
+without the switch driver. Declare it in a shared header with a stub.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/usb/typec/mux/wcd939x-usbss.c b/drivers/usb/typec/mux/wcd939x-usbss.c
+index 195a8983cd8c357bbd0b75f553d09112081a889b..754e4d79d922a21f8213199225cf5f4cbcb3c88d 100644
+--- a/drivers/usb/typec/mux/wcd939x-usbss.c
++++ b/drivers/usb/typec/mux/wcd939x-usbss.c
+@@ -14,6 +14,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/usb/typec_dp.h>
+ #include <linux/usb/typec_mux.h>
++#include <linux/usb/wcd939x-usbss.h>
+ 
+ #define WCD_USBSS_PMP_OUT1			0x2
+ 
+diff --git a/include/linux/usb/wcd939x-usbss.h b/include/linux/usb/wcd939x-usbss.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca66147c55f8cb17f9bee54713cc21f65eb787f1
+--- /dev/null
++++ b/include/linux/usb/wcd939x-usbss.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_USB_WCD939X_USBSS_H
++#define __LINUX_USB_WCD939X_USBSS_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++struct device;
++
++#if IS_REACHABLE(CONFIG_TYPEC_MUX_WCD939X_USBSS)
++int wcd939x_usbss_audio_config(struct device *dev, bool enable);
++#else
++static inline int wcd939x_usbss_audio_config(struct device *dev, bool enable)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif /* __LINUX_USB_WCD939X_USBSS_H */
+diff --git a/sound/soc/codecs/wcd939x.c b/sound/soc/codecs/wcd939x.c
+index 3997f7696ec1b4969988b98195f0761d2f6af483..70dec4ece62e6bc2d36bdd6447bc0cc98ddb40af 100644
+--- a/sound/soc/codecs/wcd939x.c
++++ b/sound/soc/codecs/wcd939x.c
+@@ -19,6 +19,7 @@
+ #include <linux/of_graph.h>
+ #include <linux/of.h>
+ #include <linux/i2c.h>
++#include <linux/usb/wcd939x-usbss.h>
+ #include <sound/jack.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -2412,9 +2413,6 @@ static void wcd939x_mbhc_moisture_polling_ctrl(struct snd_soc_component *compone
+ 				      enable);
+ }
+ 
+-/* Provided by the WCD939x USBSS analog-switch driver (built-in). */
+-int wcd939x_usbss_audio_config(struct device *dev, bool enable);
+-
+ /*
+  * Route the WCD939x USBSS into/out of audio-accessory mode when the MBHC
+  * detects an integrated 3.5mm jack via the mechanical path.  Without it the
