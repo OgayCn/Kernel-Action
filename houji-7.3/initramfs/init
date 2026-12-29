@@ -1,0 +1,48 @@
+#!/bin/sh
+# houji 7.3 诊断 initramfs：只读检查硬件并导出日志，不挂载也不写入任何手机分区。
+export PATH=/bin:/sbin
+/bin/busybox mkdir -p /proc /sys /dev /run /tmp /config
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts; mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run; mount -t tmpfs tmpfs /tmp
+exec </dev/console >/dev/console 2>&1
+model=$(tr -d '\000' </sys/firmware/devicetree/base/model 2>/dev/null)
+echo "HOUJI-INIT: start"; uname -a; echo "model: $model"
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+report() {
+    echo "=== kernel"; uname -a; cat /proc/cmdline
+    echo "=== storage"; cat /proc/partitions
+    echo "=== display"; for c in /sys/class/drm/card*-*; do [ -e "$c/status" ] && echo "${c##*/} $(cat $c/status)"; done
+    echo "=== usb"; ls /sys/class/udc
+    echo "=== cpu online"; cat /sys/devices/system/cpu/online
+    echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
+    echo "=== deferred probe"; mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null; cat /sys/kernel/debug/devices_deferred 2>/dev/null
+    echo "=== pstore"; ls -l /sys/fs/pstore 2>/dev/null
+    echo "=== dmesg"; dmesg
+}
+if [ "$model" != "Xiaomi 14" ]; then
+    # QEMU 自检
+    report >/tmp/report.txt; grep -v '^=== dmesg' /tmp/report.txt | head -30
+    [ -d /sys/module/ufs_qcom ] || [ -d /sys/bus/platform/drivers/ufshcd-qcom ] && echo "HOUJI-INIT: ufs-qcom built in"
+    [ -d /sys/bus/platform/drivers/msm_dsi ] && echo "HOUJI-INIT: msm-dsi built in"
+    [ -d /sys/bus/platform/drivers/sm8650-tlmm ] && echo "HOUJI-INIT: sm8650 pinctrl built in"
+    echo "HOUJI-INIT: READY"; sync; poweroff -f
+fi
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -n "$(ls /sys/class/udc 2>/dev/null)" ] && break; sleep 1; done
+udc=$(ls /sys/class/udc 2>/dev/null | head -1)
+if [ -n "$udc" ]; then
+    mount -t configfs configfs /config; g=/config/usb_gadget/houji; mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/acm.0
+    echo 0x1d6b >$g/idVendor; echo 0x0104 >$g/idProduct
+    echo "houji73" >$g/strings/0x409/manufacturer; echo "Xiaomi 14 7.3 bring-up" >$g/strings/0x409/product
+    echo "acm" >$g/configs/c.1/strings/0x409/configuration; ln -s $g/functions/acm.0 $g/configs/c.1/; echo "$udc" >$g/UDC
+fi
+report >/tmp/report.txt
+clear; echo "================================"; echo " Xiaomi 14 / Linux $(uname -r)"; echo "================================"
+grep -v '^=== dmesg' /tmp/report.txt | sed -n '/^=== display/,/^=== deferred/p' | head -40
+echo; echo "HOUJI-INIT: READY   USB serial: ${udc:-unavailable}"
+echo "USB: cat /tmp/report.txt | exit: Power+VolDown -> fastboot"
+while :; do
+    if [ -c /dev/ttyGS0 ]; then setsid sh -c 'exec sh -l </dev/ttyGS0 >/dev/ttyGS0 2>&1'; fi
+    sleep 1
+done

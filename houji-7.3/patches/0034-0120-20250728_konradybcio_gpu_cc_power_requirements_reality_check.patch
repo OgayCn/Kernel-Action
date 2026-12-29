@@ -1,0 +1,40 @@
+From git@z Thu Jan  1 00:00:00 1970
+Subject: [PATCH RFC 22/24] arm64: dts: qcom: sm8550: Describe GPU_CC power
+ plumbing requirements
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Mon, 28 Jul 2025 18:16:22 +0200
+Message-Id: <20250728-topic-gpucc_power_plumbing-v1-22-09c2480fe3e6@oss.qualcomm.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+A number of power rails must be powered on in order for GPU_CC to
+function. Ensure that's conveyed to the OS.
+
+Fixes: 9f7579423d2d ("arm64: dts: qcom: sm8550: Add graphics clock controller")
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+[Modified 8/9/2026 Rocknix: drop RPMHPD_GFX, GX rail is GMU owned confirmed in
+downstream kernel.]
+---
+ arch/arm64/boot/dts/qcom/sm8550.dtsi | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/0120-20250728_konradybcio_gpu_cc_power_requirements_reality_check.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm8550.dtsi b/arch/arm64/boot/dts/qcom/sm8550.dtsi
+index c20ea6dd4ad820fca1d66aa8ddf38038d1ac6b8d..91f5d933e5b37d10f5f3fd5d3ee4180ec9c913c8 100644
+--- a/arch/arm64/boot/dts/qcom/sm8550.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8550.dtsi
+@@ -3006,6 +3006,11 @@
+ 			clocks = <&bi_tcxo_div2>,
+ 				 <&gcc GCC_GPU_GPLL0_CLK_SRC>,
+ 				 <&gcc GCC_GPU_GPLL0_DIV_CLK_SRC>;
++
++			power-domains = <&rpmhpd RPMHPD_CX>,
++					<&rpmhpd RPMHPD_MX>,
++					<&rpmhpd RPMHPD_MXC>;
++
+ 			#clock-cells = <1>;
+ 			#reset-cells = <1>;
+ 			#power-domain-cells = <1>;

@@ -1,0 +1,57 @@
+From: Armada <noreply@armada.local>
+Subject: [PATCH] regulator: apply regulator-state-mem in s2idle only for opted-in drivers
+
+Mapping s2idle to regulator-state-mem for every regulator changes
+behaviour for any board whose DT carries state-mem nodes. Add a
+regulator_desc opt-in and set it for qcom-rpmh-regulator, whose s2idle
+sleep reaches the same RSC sleep-set handoff as deep suspend.
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/0526-regulator-apply-state-mem-in-s2idle-only-for-opted-in-drivers.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
+index edf2195b33c0de1749dd482b696a3e550cc2edc3..6866ac31a0feca39b98a90a159ce3057d021969e 100644
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -577,6 +577,9 @@ regulator_get_suspend_state(struct regulator_dev *rdev, suspend_state_t state)
+ 	 * has no PM_SUSPEND_TO_IDLE devicetree binding).
+ 	 */
+ 	case PM_SUSPEND_TO_IDLE:
++		if (!rdev->desc->s2idle_uses_state_mem)
++			return NULL;
++		fallthrough;
+ 	case PM_SUSPEND_MEM:
+ 		return &rdev->constraints->state_mem;
+ 	case PM_SUSPEND_MAX:
+diff --git a/drivers/regulator/qcom-rpmh-regulator.c b/drivers/regulator/qcom-rpmh-regulator.c
+index aa8a19bf6b704300ec4a7b0f2c991dfe029bc9b4..38c4a0b6ed7996e49391ffc5858e09a93426ef64 100644
+--- a/drivers/regulator/qcom-rpmh-regulator.c
++++ b/drivers/regulator/qcom-rpmh-regulator.c
+@@ -716,6 +716,7 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
+ 						"qcom,always-wait-for-ack");
+ 
+ 	vreg->rdesc.owner	= THIS_MODULE;
++	vreg->rdesc.s2idle_uses_state_mem = true;
+ 	vreg->rdesc.type	= REGULATOR_VOLTAGE;
+ 	vreg->rdesc.ops		= vreg->hw_data->ops;
+ 	vreg->rdesc.of_map_mode	= vreg->hw_data->of_map_mode;
+diff --git a/include/linux/regulator/driver.h b/include/linux/regulator/driver.h
+index cc6ce709ec8630673373d46c5dc39cc61ca93698..99a82b5a2b446ef8c1dc79fe0974258b8164864b 100644
+--- a/include/linux/regulator/driver.h
++++ b/include/linux/regulator/driver.h
+@@ -359,6 +359,7 @@ enum regulator_type {
+  * @n_ramp_values:	number of elements at @ramp_delay_table.
+  *
+  * @enable_time: Time taken for initial enable of regulator (in uS).
++ * @s2idle_uses_state_mem: apply regulator-state-mem constraints in s2idle as well
+  * @off_on_delay: guard time (in uS), before re-enabling a regulator
+  *
+  * @poll_enabled_time: The polling interval (in uS) to use while checking that
+@@ -437,6 +438,7 @@ struct regulator_desc {
+ 
+ 	unsigned int enable_time;
+ 
++	bool s2idle_uses_state_mem;
+ 	unsigned int off_on_delay;
+ 
+ 	unsigned int poll_enabled_time;

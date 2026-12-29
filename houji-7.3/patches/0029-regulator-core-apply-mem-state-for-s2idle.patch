@@ -1,0 +1,37 @@
+From: Luke Johnson <jaewun@me.com>
+Subject: [PATCH] regulator: core: apply regulator-state-mem for s2idle too
+
+On SM8550 the default suspend mode is s2idle, which converges on the same
+RPMh RSC sleep/wake handoff as deep suspend. Map PM_SUSPEND_TO_IDLE to the
+regulator-state-mem constraints so suspend sleep votes apply on the default
+path (upstream has no TO_IDLE devicetree binding).
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/0524-regulator-core-apply-mem-state-for-s2idle.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
+index e20f00c364efe5fb393c3f1660791c13894ab6c5..3e9acd2be0776e60e39f3ba3fbcaa716fc80bd6f 100644
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -466,7 +466,7 @@ int regulator_check_voltage(struct regulator_dev *rdev,
+ /* return 0 if the state is valid */
+ static int regulator_check_states(suspend_state_t state)
+ {
+-	return (state > PM_SUSPEND_MAX || state == PM_SUSPEND_TO_IDLE);
++	return (state > PM_SUSPEND_MAX);
+ }
+ 
+ /* Make sure we select a voltage that suits the needs of all
+@@ -571,6 +571,12 @@ regulator_get_suspend_state(struct regulator_dev *rdev, suspend_state_t state)
+ 	switch (state) {
+ 	case PM_SUSPEND_STANDBY:
+ 		return &rdev->constraints->state_standby;
++	/*
++	 * SM8550 s2idle reaches the same RSC sleep/wake handoff as deep,
++	 * so apply the regulator-state-mem configuration there too (upstream
++	 * has no PM_SUSPEND_TO_IDLE devicetree binding).
++	 */
++	case PM_SUSPEND_TO_IDLE:
+ 	case PM_SUSPEND_MEM:
+ 		return &rdev->constraints->state_mem;
+ 	case PM_SUSPEND_MAX:

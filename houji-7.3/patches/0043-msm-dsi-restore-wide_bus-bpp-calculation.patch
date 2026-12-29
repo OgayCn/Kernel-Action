@@ -1,0 +1,27 @@
+From 2c70d81c00e4eaa9871eff3e672b8233c7110f0d Mon Sep 17 00:00:00 2001
+From: Philippe Simons <simons.philippe@gmail.com>
+Date: Wed, 3 Jun 2026 17:37:41 +0200
+Subject: [PATCH] msm:dsi: restore wide_bus bpp calculation
+
+---
+ drivers/gpu/drm/msm/dsi/dsi_host.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/0001-msm-dsi-restore-wide_bus-bpp-calculation.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 40f9bfa7681f60cc0c774bc861b8d3c718695ed4..f6ff8d0e0fddd798a6ab020614f3fc95e6a4bd33 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1075,7 +1075,9 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ 		h_total -= hdisplay;
+ 		if (wide_bus_enabled) {
+ 			if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
+-				bits_per_pclk = dsc->bits_per_component * 3;
++				bits_per_pclk = of_machine_is_compatible("qcom,sm8250") ?
++					mipi_dsi_pixel_format_to_bpp(msm_host->format) :
++					dsc->bits_per_component * 3;
+ 			else
+ 				bits_per_pclk = 48;
+ 		} else {

@@ -1,0 +1,24 @@
+
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/ports/houji/patches/0012-houji-battery-current-polarity.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 2c05e1b1cac8e9df0dac3cc9836eaaf0e13b8163..d27a0832d7a5fce4770b7c234637f5a0395b57a8 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -633,6 +633,14 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 		break;
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+ 		val->intval = battmgr->status.current_now;
++		/* Xiaomi's gauge uses positive for discharge. The Linux ABI uses
++		 * positive for charge; keep the cached firmware value untouched.
++		 */
++		if (battmgr->variant == QCOM_BATTMGR_XIAOMI_HOUJI) {
++			if (val->intval == S32_MIN)
++				return -ENODATA;
++			val->intval = -val->intval;
++		}
+ 		break;
+ 	case POWER_SUPPLY_PROP_POWER_NOW:
+ 		val->intval = battmgr->status.power_now;

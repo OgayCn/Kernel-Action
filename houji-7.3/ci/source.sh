@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# 取固定版本的 GKI 源码，套用移植补丁和设备树。用法：source.sh <目标目录>
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd); dst=$1; source "$here/PINS.env"
+git init -q "$dst"; cd "$dst"
+git fetch -q --depth=1 --no-tags https://android.googlesource.com/kernel/common "$KERNEL_COMMIT"
+git checkout -q FETCH_HEAD
+while read -r p; do git apply --whitespace=nowarn "$here/patches/$p" || { echo "::error::补丁失败 $p"; exit 1; }; done < "$here/patches/series"
+cp "$here"/dts/* arch/arm64/boot/dts/qcom/
+echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-xiaomi-houji.dtb' >> arch/arm64/boot/dts/qcom/Makefile
+echo "已套用 $(wc -l < "$here/patches/series") 个补丁"

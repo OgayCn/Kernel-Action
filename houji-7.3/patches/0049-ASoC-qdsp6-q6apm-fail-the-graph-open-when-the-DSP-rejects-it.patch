@@ -1,0 +1,43 @@
+From: Armada <noreply@armada.local>
+Subject: [PATCH] ASoC: qdsp6: q6apm: fail the graph open when the DSP rejects it
+
+q6apm_get_audioreach_graph() ignores the result of the graph-open
+command, so a rejected or timed-out open returns a graph the DSP does not
+have. Drop the reference and return the error.
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/0529-ASoC-qdsp6-q6apm-fail-the-graph-open-when-the-DSP-rejects-it.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index dea1dc2a79358271b541d42727323b042d6bb84f..f3d3c2e36a61be565ecc84d155ec21cdcc2d11f3 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -38,11 +38,13 @@ int q6apm_send_cmd_sync(struct q6apm *apm, const struct gpr_pkt *pkt,
+ 					NULL, &apm->wait, pkt, rsp_opcode);
+ }
+ 
++static void q6apm_put_audioreach_graph(struct kref *ref);
++
+ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, uint32_t graph_id)
+ {
+ 	struct audioreach_graph_info *info;
+ 	struct audioreach_graph *graph;
+-	int id;
++	int id, ret;
+ 
+ 	mutex_lock(&apm->lock);
+ 	graph = idr_find(&apm->graph_idr, graph_id);
+@@ -87,7 +89,12 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
+ 
+ 	kref_init(&graph->refcount);
+ 
+-	q6apm_send_cmd_sync(apm, graph->graph, 0);
++	ret = q6apm_send_cmd_sync(apm, graph->graph, 0);
++	if (ret) {
++		dev_err(apm->dev, "Failed to open graph %d in the DSP (%d)\n", graph_id, ret);
++		kref_put(&graph->refcount, q6apm_put_audioreach_graph);
++		return ERR_PTR(ret);
++	}
+ 
+ 	return graph;
+ }

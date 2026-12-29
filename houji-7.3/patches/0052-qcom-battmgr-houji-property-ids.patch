@@ -1,0 +1,77 @@
+
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/ports/houji/patches/0003-qcom-battmgr-houji-property-ids.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 404d79809594556b23d0218e0bcc98a333cb91a4..2ec10350ca47714bce156c7e2f6a9e9040e07d05 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -9,6 +9,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+@@ -24,6 +25,7 @@ enum qcom_battmgr_variant {
+ 	QCOM_BATTMGR_SC8280XP,
+ 	QCOM_BATTMGR_SM8350,
+ 	QCOM_BATTMGR_SM8550,
++	QCOM_BATTMGR_XIAOMI_HOUJI,
+ 	QCOM_BATTMGR_X1E80100,
+ };
+ 
+@@ -467,6 +469,11 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
+ 		return -EINVAL;
+ 
+ 	prop = sm8350_bat_prop_map[psp];
++	/* Xiaomi inserts CONSTANT_CHARGE_CURRENT at wire ID 12. */
++	if (battmgr->variant == QCOM_BATTMGR_XIAOMI_HOUJI &&
++	    prop >= BATT_TEMP && prop <= BATT_POWER_AVG)
++		prop++;
++
+ 
+ 	mutex_lock(&battmgr->lock);
+ 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, prop, 0);
+@@ -1445,6 +1452,16 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 	switch (opcode) {
+ 	case BATTMGR_BAT_PROPERTY_GET:
+ 		property = le32_to_cpu(resp->intval.property);
++		/* Normalize the Xiaomi wire IDs before decoding the payload. */
++		if (battmgr->variant == QCOM_BATTMGR_XIAOMI_HOUJI) {
++			if (property <= BATT_CHG_CTRL_LIM_MAX) {
++				/* IDs 0..11 have the standard layout. */
++			} else if (property > BATT_TEMP && property <= BATT_POWER_AVG + 1) {
++				property--;
++			} else {
++				return;
++			}
++		}
+ 		if (property == BATT_MODEL_NAME) {
+ 			if (payload_len != sizeof(resp->strval)) {
+ 				dev_warn(battmgr->dev,
+@@ -1659,6 +1676,12 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 	struct qcom_battmgr *battmgr = priv;
+ 	unsigned int opcode = le32_to_cpu(hdr->opcode);
+ 
++	/* Xiaomi's 0x50 vendor reports are unsolicited, not replies to our
++	 * reads. Do not let them complete an unrelated pending request.
++	 */
++	if (battmgr->variant == QCOM_BATTMGR_XIAOMI_HOUJI && opcode == 0x50)
++		return;
++
+ 	if (opcode == BATTMGR_NOTIFICATION)
+ 		qcom_battmgr_notification(battmgr, data, len);
+ 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+@@ -1742,6 +1765,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	else
+ 		battmgr->variant = QCOM_BATTMGR_SM8350;
+ 
++	if (of_machine_is_compatible("xiaomi,houji"))
++		battmgr->variant = QCOM_BATTMGR_XIAOMI_HOUJI;
++
+ 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret,

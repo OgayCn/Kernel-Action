@@ -1,0 +1,25 @@
+From 835401d628f5e5850900be90a061271fb817a73e Mon Sep 17 00:00:00 2001
+From: Philippe Simons <simons.philippe@gmail.com>
+Date: Mon, 19 Jan 2026 12:53:14 +0100
+Subject: [PATCH] power:supply: rename qcom battmgr sysfs
+
+---
+ drivers/power/supply/qcom_battmgr.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/0503-ROCKNIX-battery-name.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 636d6f6acecc5e5e9b945aa823a67ebd61a6f707..06b8dc2fad017c032503aa9d523158dea40dd6cc 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -923,7 +923,7 @@ static const enum power_supply_property sm8550_bat_props[] = {
+ };
+ 
+ static const struct power_supply_desc sm8550_bat_psy_desc = {
+-	.name = "qcom-battmgr-bat",
++	.name = "battery",
+ 	.type = POWER_SUPPLY_TYPE_BATTERY,
+ 	.properties = sm8550_bat_props,
+ 	.num_properties = ARRAY_SIZE(sm8550_bat_props),

@@ -1,0 +1,22 @@
+From: Armada <noreply@armada.local>
+Subject: [PATCH] Input: qcom-haptics: update __assign_str for Linux 7.1
+
+Linux 7.1's tracepoint __assign_str() macro takes only the field name; it
+derives the source expression from the matching __string() declaration.
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/1001-input-qcom-haptics-update-assign-str.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/include/trace/events/qcom_haptics.h b/include/trace/events/qcom_haptics.h
+index e7166dd0318429016754a7905b4ab3b6538fd139..883f6e3b4f3d7e05531d70825517a6cc90af5c55 100644
+--- a/include/trace/events/qcom_haptics.h
++++ b/include/trace/events/qcom_haptics.h
+@@ -84,7 +84,7 @@ TRACE_EVENT(qcom_haptics_status,
+ 	),
+ 
+ 	TP_fast_assign(
+-		__assign_str(id_name, name);
++		__assign_str(id_name);
+ 		__entry->msb = msb;
+ 		__entry->lsb = lsb;
+ 	),

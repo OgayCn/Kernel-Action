@@ -1,0 +1,119 @@
+From git@z Thu Jan  1 00:00:00 1970
+Subject: [PATCH 1/6] dt-bindings: clock: qcom: gcc-sm8450: Add missing
+ power-domains property
+From: Neil Armstrong <neil.armstrong@linaro.org>
+Date: Fri, 24 Apr 2026 11:07:55 +0200
+Message-Id: <20260424-topic-sm8x50-tie-gcc-to-cx-v1-1-4b6e09d532ce@linaro.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+In order for the GCC votes on the GDSCs it provides to be propagated
+to CX, CX needs to be declared as power domain of the GCC.
+
+Document the missing power-domains property to that purpose.
+
+Fixes: 72a0ca203ca7 ("dt-bindings: clock: Add SM8450 GCC clock bindings")
+Signed-off-by: Neil Armstrong <neil.armstrong@linaro.org>
+---
+ Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/20260424_neil_armstrong_arm64_dts_qcom_sm8_456_50_add_missing_cx_power_domain_to_gcc.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml b/Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml
+index 3169ac05e1d8ac704566d36943e9cf35b4674ebf..16fd5a42f3a0d83844fabb59f59b596daf6b9d72 100644
+--- a/Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml
++++ b/Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml
+@@ -47,10 +47,15 @@ properties:
+       - const: usb3_phy_wrapper_gcc_usb30_pipe_clk # Optional clock
+     minItems: 2
+ 
++  power-domains:
++    items:
++      - description: CX domain
++
+ required:
+   - compatible
+   - clocks
+   - clock-names
++  - power-domains
+   - '#power-domain-cells'
+ 
+ allOf:
+diff --git a/Documentation/devicetree/bindings/clock/qcom,sm8550-gcc.yaml b/Documentation/devicetree/bindings/clock/qcom,sm8550-gcc.yaml
+index c4e9b9bb63f51bf2b09cc88c6a0513e4d5f128d2..8c40e93bf336954f3586147bd0e74dadf23bb28e 100644
+--- a/Documentation/devicetree/bindings/clock/qcom,sm8550-gcc.yaml
++++ b/Documentation/devicetree/bindings/clock/qcom,sm8550-gcc.yaml
+@@ -31,9 +31,14 @@ properties:
+       - description: UFS Phy Tx symbol 0 clock source
+       - description: USB3 Phy wrapper pipe clock source
+ 
++  power-domains:
++    items:
++      - description: CX domain
++
+ required:
+   - compatible
+   - clocks
++  - power-domains
+   - '#power-domain-cells'
+ 
+ allOf:
+diff --git a/Documentation/devicetree/bindings/clock/qcom,sm8650-gcc.yaml b/Documentation/devicetree/bindings/clock/qcom,sm8650-gcc.yaml
+index c7143e2abc80c209ddb455ff7263b6505cac4444..43b06e0abd1d56ebb3a6eea4e5b908916a149983 100644
+--- a/Documentation/devicetree/bindings/clock/qcom,sm8650-gcc.yaml
++++ b/Documentation/devicetree/bindings/clock/qcom,sm8650-gcc.yaml
+@@ -32,9 +32,14 @@ properties:
+       - description: UFS Phy Tx symbol 0 clock source
+       - description: USB3 Phy wrapper pipe clock source
+ 
++  power-domains:
++    items:
++      - description: CX domain
++
+ required:
+   - compatible
+   - clocks
++  - power-domains
+   - '#power-domain-cells'
+ 
+ allOf:
+diff --git a/arch/arm64/boot/dts/qcom/sm8450.dtsi b/arch/arm64/boot/dts/qcom/sm8450.dtsi
+index b8793482b1815babe50a8cb8f9869d5d1a46938f..54dad9d8718391d703a116ac7fae7a49752b6409 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450.dtsi
+@@ -921,6 +921,7 @@
+ 		gcc: clock-controller@100000 {
+ 			compatible = "qcom,gcc-sm8450";
+ 			reg = <0x0 0x00100000 0x0 0x1f4200>;
++			power-domains = <&rpmhpd RPMHPD_CX>;
+ 			#clock-cells = <1>;
+ 			#reset-cells = <1>;
+ 			#power-domain-cells = <1>;
+diff --git a/arch/arm64/boot/dts/qcom/sm8550.dtsi b/arch/arm64/boot/dts/qcom/sm8550.dtsi
+index 0e701e709235c6e0a5efd7f8447dfa6ef6f6e21f..c20ea6dd4ad820fca1d66aa8ddf38038d1ac6b8d 100644
+--- a/arch/arm64/boot/dts/qcom/sm8550.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8550.dtsi
+@@ -1184,6 +1184,7 @@
+ 		gcc: clock-controller@100000 {
+ 			compatible = "qcom,sm8550-gcc";
+ 			reg = <0 0x00100000 0 0x1f4200>;
++			power-domains = <&rpmhpd RPMHPD_CX>;
+ 			#clock-cells = <1>;
+ 			#reset-cells = <1>;
+ 			#power-domain-cells = <1>;
+diff --git a/arch/arm64/boot/dts/qcom/sm8650.dtsi b/arch/arm64/boot/dts/qcom/sm8650.dtsi
+index b679fd8afb7d533f2ca42316cea6fb34997feb75..962797c15abf51ab307ffeb14abdac3a85874d8a 100644
+--- a/arch/arm64/boot/dts/qcom/sm8650.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8650.dtsi
+@@ -2019,6 +2019,8 @@
+ 				 <&ufs_mem_phy 2>,
+ 				 <&usb_dp_qmpphy QMP_USB43DP_USB3_PIPE_CLK>;
+ 
++			power-domains = <&rpmhpd RPMHPD_CX>;
++
+ 			#clock-cells = <1>;
+ 			#reset-cells = <1>;
+ 			#power-domain-cells = <1>;

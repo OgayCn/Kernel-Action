@@ -1,0 +1,30 @@
+
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/ports/houji/patches/0006-houji-usb-charger-type.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 2ec10350ca47714bce156c7e2f6a9e9040e07d05..5b19c6893616ba88d4e4ebebd6f48a62826ce9c4 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -1032,6 +1032,10 @@ static int qcom_battmgr_usb_sm8350_update(struct qcom_battmgr *battmgr,
+ 		return -EINVAL;
+ 
+ 	prop = sm8350_usb_prop_map[psp];
++	/* Xiaomi exports USB_TYPE through the adapter-type wire property. */
++	if (battmgr->variant == QCOM_BATTMGR_XIAOMI_HOUJI &&
++	    psp == POWER_SUPPLY_PROP_USB_TYPE)
++		prop = USB_ADAP_TYPE;
+ 
+ 	mutex_lock(&battmgr->lock);
+ 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, prop, 0);
+@@ -1571,6 +1575,9 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		break;
+ 	case BATTMGR_USB_PROPERTY_GET:
+ 		property = le32_to_cpu(resp->intval.property);
++		if (battmgr->variant == QCOM_BATTMGR_XIAOMI_HOUJI &&
++		    property == USB_ADAP_TYPE)
++			property = USB_TYPE;
+ 		if (payload_len != sizeof(resp->intval)) {
+ 			dev_warn(battmgr->dev,
+ 				 "invalid payload length for %#x request: %zd\n",

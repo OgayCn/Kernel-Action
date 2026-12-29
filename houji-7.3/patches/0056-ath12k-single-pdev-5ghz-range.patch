@@ -1,0 +1,23 @@
+
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/ports/houji/patches/0007-ath12k-single-pdev-5ghz-range.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/net/wireless/ath/ath12k/reg.c b/drivers/net/wireless/ath/ath12k/reg.c
+index 89abf2e87ad1012f04af3862be882fd6a966d174..be2ef59e79157944538ba538a9d5a179a4504d24 100644
+--- a/drivers/net/wireless/ath/ath12k/reg.c
++++ b/drivers/net/wireless/ath/ath12k/reg.c
+@@ -310,7 +310,12 @@ int ath12k_regd_update(struct ath12k *ar, bool init)
+ 		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+ 	}
+ 
+-	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && !ar->supports_6ghz) {
++	/* A single-pdev device combines 5 and 6 GHz on the same radio. Its
++	 * 6 GHz capability must not exclude 5 GHz from the firmware channel
++	 * list, including countries where there are no permitted 6 GHz rules.
++	 */
++	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP &&
++	    (!ar->supports_6ghz || ab->hw_params->single_pdev_only)) {
+ 		if (ab->hw_params->single_pdev_only) {
+ 			phy_id = ar->pdev->cap.band[WMI_HOST_WLAN_5GHZ_CAP].phy_id;
+ 			reg_cap = &ab->hal_reg_cap[phy_id];

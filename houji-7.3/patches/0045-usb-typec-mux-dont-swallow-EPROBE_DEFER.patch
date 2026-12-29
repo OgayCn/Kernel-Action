@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:03 2001
+From: Anze <aanzdev@gmail.com>
+Date: Mon, 27 Jul 2026 18:00:00 +0200
+Subject: [PATCH] usb: typec: mux: initialize duplicate-filter arrays
+
+The switch and mux match callbacks scan every slot in the output arrays
+to skip duplicates. fwnode_connection_find_matches() populates those arrays
+incrementally without clearing them first, so a valid device can be
+discarded by a comparison against an uninitialized stack value.
+
+Zero-initialize both arrays before passing them to the lookup helper.
+Linux 7.2.6 already defers probing when either provider is not registered.
+
+Signed-off-by: Anze <aanzdev@gmail.com>
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/0517-usb-typec-mux-dont-swallow-EPROBE_DEFER.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/usb/typec/mux.c b/drivers/usb/typec/mux.c
+index afa6fc181397811b5ab6528d55ae6627f086f926..37f87d3d6b926d76bc136968aed7a8c1ecd5d9a1 100644
+--- a/drivers/usb/typec/mux.c
++++ b/drivers/usb/typec/mux.c
+@@ -81,7 +81,7 @@ static void *typec_switch_match(const struct fwnode_handle *fwnode,
+  */
+ struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *fwnode)
+ {
+-	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS];
++	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS] = {};
+ 	struct typec_switch *sw;
+ 	int count;
+ 	int err;
+@@ -319,7 +319,7 @@ static void *typec_mux_match(const struct fwnode_handle *fwnode,
+  */
+ struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *fwnode)
+ {
+-	struct typec_mux_dev *mux_devs[TYPEC_MUX_MAX_DEVS];
++	struct typec_mux_dev *mux_devs[TYPEC_MUX_MAX_DEVS] = {};
+ 	struct typec_mux *mux;
+ 	int count;
+ 	int err;

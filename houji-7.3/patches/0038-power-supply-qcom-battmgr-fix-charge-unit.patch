@@ -1,0 +1,32 @@
+Subject: [PATCH] power: supply: qcom_battmgr: fix CHARGE_FULL* on SM8350-class firmware
+
+SM8350-class firmware does not send BATTMGR_BAT_INFO, so the charge unit
+remains unset even though charge-domain values are returned by property reads.
+Set the unit explicitly so CHARGE_FULL* can be reported to userspace.
+
+---
+ drivers/power/supply/qcom_battmgr.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+Origin: https://github.com/yoni13/armada-houji/blob/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/packages/kernel/patches/0901-power-supply-qcom-battmgr-fix-charge-unit.patch
+Ported-to: android18-7.3-lts (clean)
+---
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 06b8dc2fad017c032503aa9d523158dea40dd6cc..08ca15f55ffcbf23dab8097a993492d97f088ce3 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -1717,6 +1717,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
+ 					     "failed to register wireless charing power supply\n");
+ 	} else {
++		/*
++		 * The SM8350-class firmware has no BATTMGR_BAT_INFO request, so
++		 * @unit is never populated from the firmware. It reports charge
++		 * domain values, so set it statically here - otherwise the
++		 * CHARGE_* properties are rejected with -ENODATA.
++		 */
++		battmgr->unit = QCOM_BATTMGR_UNIT_mAh;
++
+ 		if (battmgr->variant == QCOM_BATTMGR_SM8550)
+ 			psy_desc = &sm8550_bat_psy_desc;
+ 		else
