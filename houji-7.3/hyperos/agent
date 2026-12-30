@@ -1,15 +1,16 @@
 #!/bin/sh
 # 与 HyperOS 并行运行：修正挂载表、显示进度、收集日志。
+exec 2>/dev/kmsg # 任何错误都要留在内核日志里
 # 首先把自己搬到独立的 tmpfs 根目录：init 会清空启动内存盘，并连带卸载其中的挂载点。
 T=/run/houji; mkdir -p $T; mount -t tmpfs tmpfs $T; mkdir -p $T/bin $T/proc $T/sys $T/dev $T/mnt $T/config $T/tmp
-cp /bin/busybox $T/bin/; cp /houji/agent $T/agent; $T/bin/busybox --install -s $T/bin
+cp /bin/busybox $T/bin/
 if [ -z "$HOUJI_IN" ]; then
     export HOUJI_IN=1; mount -t proc proc $T/proc; mount -t sysfs sysfs $T/sys; mount -t devtmpfs devtmpfs $T/dev; mount -t debugfs debugfs $T/sys/kernel/debug
-    sed '1,/^#MAIN$/d' /houji/agent >$T/main; cd $T; mount --move . /; exec chroot . /bin/sh /main
+    sed '1,/^#MAIN$/d' /houji/agent >$T/main; cd $T; mount --move . /; exec chroot . /bin/busybox sh /main
 fi
 exit
 #MAIN
-export PATH=/bin
+export PATH=/bin; /bin/busybox --install -s /bin # 链接必须在新根目录内创建
 # 进入 init 的挂载空间后，根目录就是 HyperOS 的 /；系统里没有 chroot 命令，也不需要
 in1() { nsenter --mount=/proc/1/ns/mnt "$@"; }
 log() { echo "HOUJI-AGENT: $*" >/dev/kmsg; }
@@ -42,7 +43,7 @@ share() {
     echo 1 >$g/functions/mass_storage.0/lun.0/ro; echo /tmp/disk.img >$g/functions/mass_storage.0/lun.0/file
     ln -s $g/functions/mass_storage.0 $g/configs/c.1/ 2>/dev/null; echo "$udc" >$g/UDC
 }
-dmesg -n 1
+dmesg -n 1; log "running, limit ${LIMIT}s"
 while :; do
     [ -z "$fixed" ] && fix_fstab
     if [ $((n % 10)) -eq 0 ]; then

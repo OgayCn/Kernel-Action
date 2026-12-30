@@ -34,7 +34,7 @@ rm -f /tmp/z
 say "HOUJI-ATTEMPT: storage protected, starting HyperOS"
 # 模块移出 /lib，避免 init 误加载；代理进程使用独立的挂载空间
 mkdir -p /houji/lib; mv /lib/modules /houji/lib/ 2>/dev/null; rmdir /lib 2>/dev/null
-unshare -m /houji/agent >/dev/null 2>&1 </dev/null &
+unshare -m /houji/agent >/dev/null 2>/dev/kmsg </dev/null &
 sleep 1
 exec </dev/null >/dev/null 2>&1
 umount -l /sys/fs/pstore; umount -l /sys; umount -l /dev; umount -l /proc
