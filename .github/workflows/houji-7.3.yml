@@ -178,8 +178,8 @@ jobs:
           bash houji-7.3/ci/pack-gpu.sh in hy armada/build_files/vendor/mkbootimg/mkbootimg.py gp
           GPU_RD="$PWD/gpu.rd" bash houji-7.3/ci/test-ak3.sh gp busybox sh
           mkdir -p seg/houji; cp gpu.rd.sha256 seg/houji/fw.sha256; { cat gpu.rd; (cd seg && find houji | cpio -o -H newc -R 0:0 --quiet); } > gpu-ok.rd
-          bash houji-7.3/ci/qemu.sh in/Image gpu.rd cortex-a76 gpu-diag.log > /dev/null & a=$!
-          bash houji-7.3/ci/qemu.sh in/Image gpu-ok.rd cortex-a76 gpu-ok.log & b=$!; wait $a || { tail -80 gpu-diag.log; exit 1; }; wait $b
+          bash houji-7.3/ci/qemu.sh in/Image gpu.rd cortex-a76 gpu-diag.log > gpu-diag.txt & a=$!
+          bash houji-7.3/ci/qemu.sh in/Image gpu-ok.rd cortex-a76 gpu-ok.log & b=$!; wait $a || { cat gpu-diag.txt; exit 1; }; wait $b
           grep -q 'HOUJI-INIT: gpu firmware ok state ready' gpu-ok.log
           for want in 'gpu firmware BAD state done' 'gpu driver loads' 'gpu test without a GPU returns 1' 'gpu marks ok'; do grep -q "HOUJI-INIT: $want" gpu-diag.log || { echo "::error::GPU 诊断缺少: $want"; exit 1; }; done
           for f in gen70900_sqe.fw gmu_gen70900.bin gen70900_zap.mbn; do grep -q "^$f: FAILED" gpu-diag.log || { echo "::error::固件没有解包: $f"; exit 1; }; done

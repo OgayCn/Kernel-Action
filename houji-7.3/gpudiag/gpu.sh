@@ -5,7 +5,7 @@ H=/houji; G=/tmp/gpu.txt
 mark() { echo "<0>HOUJI-GPU: $*" >/dev/kmsg; echo "HOUJI-GPU $(cut -d' ' -f1 /proc/uptime) $*" >/dev/pmsg0 2>/dev/null; echo "== $(cut -d' ' -f1 /proc/uptime) $*" >>$G; }
 gpu_boot() {
     gpu=ready; : >$G; grep -qs 'HOUJI-GPU' /sys/fs/pstore/* && gpu=review
-    (cd $H/fw && sha256sum -c $H/fw.sha256) >>$G 2>&1 && fw=ok || { fw=BAD; gpu=done; }
+    (cd $H/fw && sha256sum -c $H/fw.sha256 2>/dev/null) >>$G && fw=ok || { fw=BAD; gpu=done; }
 }
 gpu_state() {
     echo "-- state: $1"
