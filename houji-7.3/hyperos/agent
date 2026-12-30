@@ -63,7 +63,7 @@ early_hide() {
         chmod 644 $R$k; echo "/dev/busybox mount --bind $k $f || exit 1" >>$R/dev/houji-early.sh
     done
     nsenter --mount=/proc/1/ns/mnt /dev/busybox sh /dev/houji-early.sh || { log "hiding declarations failed"; early=failed; return; }
-    if cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\000' '\n' | grep -qx /system/bin/servicemanager; then early=late; else early=1; fi
+    if cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\000' '\n' | grep -qx "/system/bin/service[m]anager"; then early=late; else early=1; fi
     log "declarations hidden before servicemanager: $early"
 }
 fix_secure() { # 全部核对通过才设置 secured；缺少任何一个文件都算失败
