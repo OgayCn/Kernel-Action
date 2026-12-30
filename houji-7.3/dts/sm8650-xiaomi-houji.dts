@@ -25,12 +25,6 @@
 /delete-node/ &hwfence_shbuf;
 
 / {
-	/* Stock recovery offers to wipe data and runs without the bring-up
-	 * write protection, so send "reboot recovery" to fastboot instead. */
-	reboot-mode {
-		mode-recovery = <0x02>;
-	};
-
 	model = "Xiaomi 14";
 	compatible = "xiaomi,houji", "qcom,sm8650";
 	chassis-type = "handset";
@@ -537,3 +531,11 @@ arch_timer: &{/timer} {
 #include "touch.dtsi"
 #include "audio.dtsi"
 #include "nfc.dtsi"
+
+/ {
+	/* Stock recovery offers to wipe data and runs without the bring-up
+	 * write protection, so send "reboot recovery" to fastboot instead. */
+	reboot-mode {
+		mode-recovery = <0x02>;
+	};
+};
