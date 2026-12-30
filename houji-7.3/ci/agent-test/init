@@ -32,7 +32,7 @@ grep -q gatekeeper /vendor/etc/vintf/manifest_pineapple.xml || { grep -q hardwar
 grep -q 'vendor.all.modules.ready=1' /dev/setprops && grep -q 'ctl.stop=vendor.qseecomd' /dev/setprops && echo "AGENT-TEST: properties set"
 grep -q ' /vendor/etc/fstab.qcom ' /proc/mounts && echo "AGENT-TEST: bind mount visible"
 grep -q IKeyMintDevice /vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml && [ -e /dev/houji-keymint.ready ] && echo "AGENT-TEST: software keymint started first"
-cp /system/bin/sh /dev/bb; exec unshare -m --propagation unchanged /dev/bb sh /system/bin/stub2
+cp /system/bin/sh /dev/bb; exec unshare -m --propagation shared /dev/bb sh /system/bin/stub2
 E
 # 模拟 init 换到新的挂载空间，且那里暂时什么命令都不能执行
 cat >system/bin/stub2 <<'E'

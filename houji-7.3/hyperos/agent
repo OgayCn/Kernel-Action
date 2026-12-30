@@ -54,7 +54,7 @@ fix_secure() { # 全部核对通过才设置 secured；缺少任何一个文件�
     in1 /system/bin/cat $P >/tmp/m 2>/dev/null
     awk '/<hal /{b=""; h=1} h{b=b $0 "\n"; if(/<\/hal>/){h=0; if(b !~ /android.hardware.gatekeeper</) printf "%s", b}; next} {print}' /tmp/m >/tmp/m2
     grep -q '</manifest>' /tmp/m2 && over $P 644 </tmp/m2
-    bad=; for f in $BLOCK $HIDE $KMXML; do in1 /system/bin/cat $f 2>/dev/null | grep -q houji-blocked || bad="$bad $f"
+    bad=; for f in $BLOCK $HIDE $KMXML; do in1 /system/bin/cat $f 2>/dev/null | grep -q houji-blocked || { bad="$bad $f"; continue; }
         # 必须是共享挂载，才会同步到 init 稍后使用的新挂载空间
         awk -v f=$f '$5==f && / shared:/{ok=1} END{exit !ok}' /proc/1/mountinfo || bad="$bad $f(not shared)"; done
     in1 /system/bin/cat $P >/tmp/m3 2>/dev/null; grep -q '</manifest>' /tmp/m3 && ! grep -q 'android.hardware.gatekeeper<' /tmp/m3 || bad="$bad $P"
