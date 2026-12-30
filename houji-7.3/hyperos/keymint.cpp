@@ -19,11 +19,7 @@
 #include <string>
 #include <vector>
 
-// SharedRefBase::init() is private and only reachable through make<T>(),
-// which needs the platform's class definitions.
-#define private public
 #include <android/binder_interface_utils.h>
-#undef private
 
 using Ref = std::shared_ptr<ndk::ICInterface>;
 
@@ -47,9 +43,8 @@ static Ref construct(void* ctor, const Ref& device) {
     void* mem = calloc(1, 256);
     if (!mem) exit(1);
     reinterpret_cast<void (*)(void*, const Ref&)>(ctor)(mem, device);
-    Ref ref(static_cast<ndk::ICInterface*>(mem), [](ndk::ICInterface*) {});
-    ref->init(ref);
-    return ref;
+    // What SharedRefBase::make<T>() does after constructing the object.
+    return static_cast<ndk::ICInterface*>(mem)->ref<ndk::ICInterface>();
 }
 
 int main() {
