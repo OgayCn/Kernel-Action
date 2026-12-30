@@ -1,63 +1,119 @@
 #!/bin/sh
 # houji 7.3 诊断 initramfs：只读检查硬件并导出日志，不挂载也不写入任何手机分区。
 export PATH=/bin:/sbin
-/bin/busybox mkdir -p /proc /sys /dev /run /tmp /config
+/bin/busybox mkdir -p /proc /sys /dev /run /tmp /config /mnt
 /bin/busybox --install -s /bin
 mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev
 mkdir -p /dev/pts; mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /run; mount -t tmpfs tmpfs /tmp
-exec </dev/console >/dev/console 2>&1
 model=$(tr -d '\000' </sys/firmware/devicetree/base/model 2>/dev/null)
+# 小米 ABL 会在命令行末尾追加 console=ttynull，/dev/console 因此没有输出。
+# 真机直接写屏幕终端，QEMU 仍用串口控制台。
+if [ "$model" = "Xiaomi 14" ]; then dmesg -n 1; exec </dev/tty1 >/dev/tty1 2>&1; else exec </dev/console >/dev/console 2>&1; fi
 echo "HOUJI-INIT: start"; uname -a; echo "model: $model"
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null
-report() {
-    echo "=== kernel"; uname -a; cat /proc/cmdline
-    echo "=== storage"; cat /proc/partitions
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+
+summary() {
+    echo "=== kernel"; uname -r
+    echo "=== storage"; echo "disks: $(ls -d /sys/block/sd* 2>/dev/null | wc -l)  partitions: $(ls -d /sys/block/sd*/sd* 2>/dev/null | wc -l)"
     echo "=== display"; for c in /sys/class/drm/card*-*; do [ -e "$c/status" ] && echo "${c##*/} $(cat $c/status)"; done
-    echo "=== usb"; ls /sys/class/udc
+    echo "=== gpu"; for d in /sys/class/drm/renderD*; do [ -e "$d" ] && echo "${d##*/}"; done
+    echo "=== usb"; for u in /sys/class/udc/*; do [ -e "$u/state" ] && echo "${u##*/} $(cat $u/state) $(cat $u/current_speed)"; done
     echo "=== input"; for i in /sys/class/input/event*; do [ -e "$i/device/name" ] && echo "${i##*/} $(cat $i/device/name)"; done
-    echo "=== sound"; cat /proc/asound/cards 2>/dev/null
     echo "=== cpu online"; cat /sys/devices/system/cpu/online
+    echo "=== max temp (mC)"; cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1
+    echo "=== deferred probe"; cat /sys/kernel/debug/devices_deferred 2>/dev/null
+}
+report() {
+    summary
+    echo "=== cmdline"; cat /proc/cmdline
+    echo "=== partitions"; cat /proc/partitions
     echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
-    echo "=== deferred probe"; mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null; cat /sys/kernel/debug/devices_deferred 2>/dev/null
+    echo "=== iomem"; cat /proc/iomem
+    echo "=== regulators"; cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
     echo "=== pstore"; ls -l /sys/fs/pstore 2>/dev/null
     echo "=== dmesg"; dmesg
 }
+# 去掉序列号、屏幕编号和 MAC 地址，方便直接贴到公开 issue
+redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)=)[^ ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
+make_disk() { # 内存中的 FAT 小盘，只装报告
+    report | redact >/tmp/report.txt
+    rm -f /tmp/disk.img # 旧文件可能仍被 USB 占用，换新 inode
+    dd if=/dev/zero of=/tmp/disk.img bs=1M count=16 2>/dev/null && mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null &&
+        mount -t vfat -o loop /tmp/disk.img /mnt || return 1
+    sed 's/$/\r/' /tmp/report.txt >/mnt/report.txt; cp -r /sys/fs/pstore /mnt/pstore 2>/dev/null
+    umount /mnt
+}
+
 if [ "$model" != "Xiaomi 14" ]; then
     # QEMU 自检
-    report >/tmp/report.txt; grep -v '^=== dmesg' /tmp/report.txt | head -30
-    [ -d /sys/module/ufs_qcom ] || [ -d /sys/bus/platform/drivers/ufshcd-qcom ] && echo "HOUJI-INIT: ufs-qcom built in"
-    [ -d /sys/bus/platform/drivers/msm_dsi ] && echo "HOUJI-INIT: msm-dsi built in"
-    [ -d /sys/bus/platform/drivers/sm8650-tlmm ] && echo "HOUJI-INIT: sm8650 pinctrl built in"
+    summary
+    make_disk && mount -t vfat -o loop,ro /tmp/disk.img /mnt && grep -q '=== dmesg' /mnt/report.txt && echo "HOUJI-INIT: report disk ok"
+    [ "$(echo 'a serialno=abc b 01:23:45:67:89:ab' | redact)" = 'a serialno=REDACTED b xx:xx:xx:xx:xx:xx' ] && echo "HOUJI-INIT: redact ok"
+    [ -c /dev/tty1 ] && echo "HOUJI-INIT: tty1 ok"
+    for d in ufshcd-qcom msm_dsi sm8650-tlmm; do [ -d /sys/bus/platform/drivers/$d ] && echo "HOUJI-INIT: driver $d ok"; done
     echo "HOUJI-INIT: READY"; sync; poweroff -f
 fi
-usb_up() { # 控制器可能因依赖延迟探测，由主循环反复尝试
+
+g=/config/usb_gadget/houji
+usb_start() { # disk | serial
     udc=$(ls /sys/class/udc 2>/dev/null | head -1); [ -n "$udc" ] || return 1
-    g=/config/usb_gadget/houji
-    if [ ! -d "$g" ]; then
-        mount -t configfs configfs /config 2>/dev/null
-        mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/acm.0 || return 1
-        echo 0x1d6b >$g/idVendor; echo 0x0104 >$g/idProduct
-        echo "houji73" >$g/strings/0x409/manufacturer; echo "Xiaomi 14 7.3 bring-up" >$g/strings/0x409/product
-        echo "acm" >$g/configs/c.1/strings/0x409/configuration; ln -s $g/functions/acm.0 $g/configs/c.1/
+    mount -t configfs configfs /config 2>/dev/null
+    if [ -d $g ]; then
+        echo "" >$g/UDC 2>/dev/null; rm -f $g/configs/c.1/*.0; rmdir $g/configs/c.1/strings/0x409 $g/configs/c.1 $g/functions/* $g/strings/0x409 $g 2>/dev/null
+    fi
+    mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 || return 1
+    # 两种模式用不同的产品号和序列号，避免 Windows 沿用上次失败的设备记录
+    echo 0x1d6b >$g/idVendor; echo 0x0200 >$g/bcdUSB; echo high-speed >$g/max_speed
+    echo "houji73" >$g/strings/0x409/manufacturer; echo "Xiaomi 14 7.3 $1" >$g/strings/0x409/product
+    echo "HOUJI73$1" | tr a-z A-Z >$g/strings/0x409/serialnumber
+    echo "$1" >$g/configs/c.1/strings/0x409/configuration; echo 250 >$g/configs/c.1/MaxPower
+    if [ "$1" = disk ]; then
+        echo 0x0173 >$g/idProduct; mkdir -p $g/functions/mass_storage.0/lun.0 || return 1
+        echo 1 >$g/functions/mass_storage.0/lun.0/ro; echo 1 >$g/functions/mass_storage.0/lun.0/removable
+        echo /tmp/disk.img >$g/functions/mass_storage.0/lun.0/file; ln -s $g/functions/mass_storage.0 $g/configs/c.1/
+    else
+        # 带 IAD 的 CDC 设备必须声明为 EF/02/01，否则 Windows 可能报错误码 10
+        echo 0x0174 >$g/idProduct; echo 0xEF >$g/bDeviceClass; echo 0x02 >$g/bDeviceSubClass; echo 0x01 >$g/bDeviceProtocol
+        mkdir -p $g/functions/acm.0 || return 1; ln -s $g/functions/acm.0 $g/configs/c.1/
     fi
     echo "$udc" >$g/UDC
 }
 screen() {
-    report >/tmp/report.new; mv /tmp/report.new /tmp/report.txt
-    clear; echo "================================"; echo " Xiaomi 14 / Linux $(uname -r)"; echo "================================"
-    sed -n '/^=== display/,/^=== pstore/p' /tmp/report.txt | head -45
-    grep -cE ' sd[a-z]+[0-9]+$' /tmp/report.txt | sed 's/^/UFS partitions: /'
-    echo; echo "HOUJI-INIT: READY  uptime $(cut -d. -f1 /proc/uptime)s  USB serial: ${usb:-waiting}"
-    echo "PC: open the serial port, run: cat /tmp/report.txt"
-    echo "Exit: hold Power + Volume Down -> fastboot"
+    printf '\033[2J\033[H'
+    echo "=================================================="; echo " Xiaomi 14 / Linux $(uname -r)"; echo " HOUJI-INIT: READY    uptime $(cut -d. -f1 /proc/uptime)s"
+    echo "=================================================="; summary | cut -c1-72 | head -48
+    echo "=== last errors"; dmesg -r | grep -E '^<[0-3]>' | sed 's/^<.>//' | tail -8 | cut -c1-72
+    echo "--------------------------------------------------"; echo " USB mode: ${mode:-preparing}"
+    case $mode in
+        disk) echo " PC: open the HOUJI73 drive, send report.txt"; echo " Volume Up: switch to serial (COM) mode";;
+        serial) echo " PC: open the new COM port, press Enter"; echo " Volume Up: refresh report, back to drive mode";;
+    esac
+    echo " Exit: hold Power + Volume Down -> fastboot"
 }
-usb=; n=0
+watch_key() { # 音量上键：gpio-keys 产生任意一次按键事件
+    for i in /sys/class/input/event*; do
+        [ "$(cat $i/device/name 2>/dev/null)" = gpio-keys ] || continue
+        ( dd if=/dev/input/${i##*/} of=/dev/null bs=24 count=1 2>/dev/null; sleep 1; : >/tmp/key ) &
+        return
+    done
+}
+mode=; n=0; shpid=; screen; watch_key
 while :; do
-    if [ -z "$usb" ] && usb_up; then usb=$udc; fi
-    if [ $((n % 30)) -eq 0 ] && [ $n -le 120 ]; then screen; fi
-    if [ -c /dev/ttyGS0 ] && ! kill -0 "$shpid" 2>/dev/null; then
+    # 等 40 秒让延迟探测的驱动就绪，再生成报告
+    if [ -z "$mode" ] && [ $n -ge 40 ] && [ $((n % 5)) -eq 0 ]; then make_disk && usb_start disk && mode=disk; screen; fi
+    if [ -e /tmp/key ]; then
+        rm -f /tmp/key
+        if [ "$mode" = disk ]; then usb_start serial && mode=serial
+        elif [ "$mode" = serial ]; then
+            [ -n "$shpid" ] && kill "$shpid" 2>/dev/null; shpid=; make_disk && usb_start disk && mode=disk
+        fi
+        screen; watch_key
+    fi
+    if [ "$mode" = serial ] && [ -c /dev/ttyGS0 ] && ! kill -0 "$shpid" 2>/dev/null; then
         setsid sh -c 'exec sh -l </dev/ttyGS0 >/dev/ttyGS0 2>&1' & shpid=$!
     fi
+    [ $((n % 20)) -eq 0 ] && [ $n -gt 0 ] && screen
     n=$((n+1)); sleep 1
 done
