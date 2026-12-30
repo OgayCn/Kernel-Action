@@ -4,7 +4,7 @@ export PATH=/bin HOUJI_LIMIT=1000 HOUJI_TRIES=1000
 /bin/busybox mkdir -p /proc /sys /dev /new; /bin/busybox --install -s /bin
 mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; exec </dev/console >/dev/console 2>&1
 grep -q 'linux,dummy-virt' /sys/firmware/devicetree/base/compatible || { echo "AGENT-TEST: not QEMU"; poweroff -f; }
-insmod /houji/msm_kgsl.ko && echo "AGENT-TEST: GPU driver loads and unloads: $(rmmod msm_kgsl 2>&1 && echo yes)"
+insmod /houji/msm_kgsl.ko && sh /houji/gpu-trace on && sh /houji/gpu-trace off && echo "AGENT-TEST: GPU trace works"; echo "AGENT-TEST: GPU driver loads and unloads: $(rmmod msm_kgsl 2>&1 && echo yes)"
 unshare -m /houji/agent >/dev/null 2>/dev/kmsg </dev/null &
 sleep 1; umount -l /sys; umount -l /dev; umount -l /proc
 mount -t tmpfs tmpfs /new; cd /new; mkdir -p system/bin vendor/etc dev proc sys data

@@ -3,3 +3,4 @@
 0003-kgsl-adapt-to-other-7.3-API-changes.patch
 0004-kgsl-gen7.9-only-use-features-available-on-7.3.patch
 0005-kgsl-recognise-the-upstream-SMMU-500-node.patch
+0006-kgsl-start-the-GMU-without-protected-memory.patch

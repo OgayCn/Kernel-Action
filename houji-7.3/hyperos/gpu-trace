@@ -1,0 +1,17 @@
+#!/bin/busybox sh
+# 记录 KGSL 启动 GPU 时每个步骤的返回值，用来定位不打日志的失败。用法：gpu-trace on|show|off（on 之前要先加载 msm_kgsl.ko）
+T=/sys/kernel/tracing; I=$T/instances/houji
+F="gen7_hwsched_first_boot gen7_microcode_read gen7_aqe_microcode_read gen7_init gen7_gmu_parse_fw gen7_gmu_memory_init gmu_core_hwsched_memory_init gen7_hwsched_hfi_init
+gen7_hwsched_gmu_first_boot kgsl_pwrctrl_enable_cx_gdsc gmu_core_enable_clks gen7_gmu_load_fw gen7_gmu_itcm_shadow gen7_load_pdc_ucode gen7_scm_gpu_init_cx_regs gen7_gmu_version_info gen7_gmu_device_start
+gen7_hwsched_hfi_start gen7_gmu_hfi_start gen7_hfi_send_generic_req gen7_hfi_send_core_fw_start send_start_msg adreno_hwsched_process_mem_alloc gmu_core_clock_set_rate
+gen7_hwsched_gpu_boot gen7_hwsched_boot_gpu gen7_start kgsl_mmu_start gen7_rb_start adreno_zap_shader_load gen7_hwsched_cp_init"
+case $1 in
+on)
+    [ -e $T/kprobe_events ] || mount -t tracefs tracefs $T; mkdir -p $I; n=0; miss=
+    for f in $F; do echo "r:houji/$f msm_kgsl:$f ret=\$retval:s32" >>$T/kprobe_events && n=$((n+1)) || miss="$miss $f"; done 2>/dev/null
+    # 每次 GMU 申请内存：用途、标志、大小（struct hfi_mem_alloc_desc）
+    echo 'p:houji/gmu_mem msm_kgsl:adreno_hwsched_process_mem_alloc kind=+12(%x1):u32 flags=+8(%x1):x32 size=+28(%x1):u32' >>$T/kprobe_events && n=$((n+1))
+    echo 1 >$I/events/houji/enable && echo "tracing $n points, not available:${miss:- none}";;
+show) grep -v '^#' $I/trace | head -n "${2:-400}";;
+off) echo 0 >$I/events/houji/enable; rmdir $I; for f in $F gmu_mem; do echo "-:houji/$f" >>$T/kprobe_events; done 2>/dev/null; [ ! -e $T/events/houji ];;
+esac

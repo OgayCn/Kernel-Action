@@ -3,7 +3,7 @@
 exec 2>/dev/kmsg # 任何错误都要留在内核日志里
 # 首先把自己搬到独立的 tmpfs 根目录：init 会清空启动内存盘，并连带卸载其中的挂载点。
 T=/run/houji; mkdir -p $T; mount -t tmpfs tmpfs $T; mkdir -p $T/bin $T/proc $T/sys $T/dev $T/mnt $T/config $T/tmp
-cp /bin/busybox $T/bin/; cp /houji/keymint /houji/mirror /houji/msm_kgsl.ko /houji/kgsltest $T/; ln -s /mirror $T/textmode
+cp /bin/busybox $T/bin/; cp /houji/keymint /houji/mirror /houji/msm_kgsl.ko /houji/kgsltest /houji/gpu-trace $T/; ln -s /mirror $T/textmode
 if [ -z "$HOUJI_IN" ]; then
     export HOUJI_IN=1; mount -t proc proc $T/proc; mount -t sysfs sysfs $T/sys; mount -t devtmpfs devtmpfs $T/dev; mount -t debugfs debugfs $T/sys/kernel/debug
     sed '1,/^#MAIN$/d' /houji/agent >$T/main; cd $T; mount --move . /; exec chroot . /bin/busybox sh /main
@@ -155,7 +155,8 @@ gpu_run() { # 逐步推进，任何一步失败就返回，由 gpu_test 统一�
     i=0; while [ ! -e $R/dev/kgsl-3d0 ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done
     ls -l /dev/kgsl-3d0 $R/dev/kgsl-3d0 >>/tmp/gpu.txt 2>&1; [ -e /dev/kgsl-3d0 ] || { stage "no /dev/kgsl-3d0"; return 1; }
     tell "Step 2 of 4: the GPU writes to memory, the CPU checks it"; stage "direct memory test"
-    timeout 90 /kgsltest >>/tmp/gpu.txt 2>&1; r=$?; stage "direct memory test returned $r"; [ $r = 0 ] || return 1
+    stage "$(sh /gpu-trace on 2>&1)"; timeout 90 /kgsltest >>/tmp/gpu.txt 2>&1; r=$?
+    { echo "== driver steps"; sh /gpu-trace show; } >>/tmp/gpu.txt 2>&1; sh /gpu-trace off; stage "direct memory test returned $r"; [ $r = 0 ] || return 1
     tell "Step 3 of 4: Qualcomm Vulkan library"; setp persist.sys.disable_rescue true; setp persist.sys.rescuepartyplus.disable true; setp ctl.stop zygote
     in1 /system/bin/killall gpuservice; sleep 3; in1 /system/bin/timeout 40 /system/bin/cmd gpu vkjson >/tmp/vk.txt 2>&1; r=$?
     head -c 60000 /tmp/vk.txt >>/tmp/gpu.txt; stage "vkjson returned $r, $(grep -o '"deviceName" : "[^"]*"' /tmp/vk.txt | head -n 1)"

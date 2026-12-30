@@ -17,7 +17,7 @@ while d:
 PY
 for c in "$w"/part*; do (cd "$w/r" && cpio -idu --quiet < "$c"); done
 mkdir -p "$w/r/houji" "$w/r/first_stage_ramdisk"; mv "$w/r/init" "$w/r/houji/diag"
-install -m755 "$here/hyperos/start" "$here/hyperos/agent" "$w/r/houji/"; bash "$here/ci/mirror-test.sh"; bash "$here/ci/keymint.sh" "$w/r/houji/keymint"; install -m644 "$in/msm_kgsl.ko" "$w/r/houji/"; install -m644 "$here/hyperos/fstab.qcom" "$w/r/first_stage_ramdisk/"
+install -m755 "$here/hyperos/start" "$here/hyperos/agent" "$here/hyperos/gpu-trace" "$w/r/houji/"; bash "$here/ci/mirror-test.sh"; bash "$here/ci/keymint.sh" "$w/r/houji/keymint"; install -m644 "$in/msm_kgsl.ko" "$w/r/houji/"; install -m644 "$here/hyperos/fstab.qcom" "$w/r/first_stage_ramdisk/"
 [ ! -e "$w/r/init" ] && [ -x "$w/r/bin/busybox" ] && ls "$w/r/lib/modules"/*/modules.dep
 (cd "$w/r" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet) > "$w/r.cpio"; lz4 -l -12 -q -f "$w/r.cpio" "$out/ramdisk-houji.lz4"
 printf '%s\n' androidboot.hardware=qcom androidboot.memcg=1 androidboot.usbcontroller=a600000.dwc3 > "$w/bootconfig"
