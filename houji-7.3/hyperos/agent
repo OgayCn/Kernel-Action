@@ -14,11 +14,32 @@ export PATH=/bin; /bin/busybox --install -s /bin # 链接必须在新根目录�
 # 进入 init 的挂载空间后，根目录就是 HyperOS 的 /；系统里没有 chroot 命令，也不需要
 in1() { nsenter --mount=/proc/1/ns/mnt "$@"; }
 log() { echo "HOUJI-AGENT: $*" >/dev/kmsg; }
-fixed=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-240}
+fixed=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-300}
 fix_fstab() { # 临时 /data 不加密：7.3 上还没有安全芯片接口
     in1 /system/bin/cat /vendor/etc/fstab.qcom >/tmp/f 2>/dev/null && [ -s /tmp/f ] || return
     sed -E '/[[:space:]]\/data[[:space:]]/{/mifs/d; s/,(fileencryption|metadata_encryption|keydirectory)=[^,[:space:]]*//g; s/,inlinecrypt//g; s/,(quota|checkpoint=fs)//g}; s/,avb(_keys)?=[^,[:space:]]*//g; s/,avb([,[:space:]])/\1/g' /tmp/f >/tmp/g
-    in1 /system/bin/sh -c 'cat >/dev/houji-fstab && chmod 644 /dev/houji-fstab && mount --bind /dev/houji-fstab /vendor/etc/fstab.qcom' </tmp/g && fixed=1 && log "fstab adjusted"
+    in1 /system/bin/sh -c 'cat >/dev/houji-fstab && chmod 644 /dev/houji-fstab && mount --bind /dev/houji-fstab /vendor/etc/fstab.qcom' </tmp/g && fixed=1 && log "fstab adjusted" && fix_secure
+}
+# 用只读绑定挂载替换一个系统文件的内容（来自标准输入），只在内存中生效
+over() { # 目标路径
+    cat >/tmp/ov; k=/dev/houji-$(echo "$1" | tr / _)
+    in1 /system/bin/sh -c "[ -f '$1' ] && cat >'$k' && chmod 644 '$k' && mount --bind '$k' '$1'" </tmp/ov && log "replaced $1"
+}
+setp() { in1 /system/bin/setprop "$1" "$2" 2>/dev/null; }
+# 7.3 上没有 smcinvoke/qseecom 接口：不再声明依赖安全芯片的 HAL，系统会改用自带的软件实现
+SECURE="vendor.qseecomd vendor.keymint-qti vendor.keymint-strongbox vendor.gatekeeper_default qseecom-service vendor.soter vendor.trustedui vendor.trusteduilistener vendor.mitrustedui vendor.miface vendor.face-default vendor.mlipay vendor.tidaservice vendor.audioadsprpcd vendor.audioadsprpcd_audiopd vendor.adsprpcd"
+fix_secure() {
+    for f in vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml vendor/etc/vintf/manifest/vendor.qti.hardware.qseecom@1.0-service.xml vendor/etc/vintf/manifest/vendor.qti.hardware.soter-service.xml \
+        odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml odm/etc/vintf/manifest/android.hardware.security.sharedsecret3-service.strongbox.nxp.xml odm/etc/vintf/manifest/android.hardware.weaver-service.nxp.xml; do
+        echo '<manifest version="1.0" type="device"></manifest>' | over "/$f"
+    done
+    in1 /system/bin/cat /vendor/etc/vintf/manifest_pineapple.xml >/tmp/m 2>/dev/null
+    awk '/<hal /{b=""; h=1} h{b=b $0 "\n"; if(/<\/hal>/){h=0; if(b !~ /android.hardware.gatekeeper</) printf "%s", b}; next} {print}' /tmp/m >/tmp/m2
+    grep -q '</manifest>' /tmp/m2 && over /vendor/etc/vintf/manifest_pineapple.xml </tmp/m2
+    for s in $SECURE; do setp ctl.stop $s; done
+}
+fix_waits() { # 原厂 6.1 模块在 7.3 上无法加载，加载脚本因此不会发出这个信号
+    [ "$(in1 /system/bin/getprop vendor.all.modules.ready 2>/dev/null)" = 1 ] || { setp vendor.all.modules.ready 1 && log "set vendor.all.modules.ready"; }
 }
 redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)[]=: []+)[^] ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
 collect() {
@@ -27,7 +48,7 @@ collect() {
     in1 /system/bin/logcat -d -b all -v threadtime 2>&1 | redact | tail -c 12000000 >/tmp/o/logcat.txt
     in1 /system/bin/getprop 2>&1 | redact >/tmp/o/getprop.txt; in1 /system/bin/ps -AZ >/tmp/o/ps.txt 2>&1
     in1 /system/bin/dumpsys -l >/tmp/o/dumpsys-l.txt 2>&1 & in1 /system/bin/lshal >/tmp/o/lshal.txt 2>&1 & in1 /system/bin/service list >/tmp/o/services.txt 2>&1 & sleep 8
-    in1 /system/bin/sh -c 'cat /proc/mounts; ls -l /data/tombstones; cat /data/tombstones/tombstone_0?' 2>&1 | redact | head -c 4000000 >/tmp/o/mounts-tombstones.txt
+    in1 /system/bin/sh -c 'cat /proc/mounts; ls -l /data /data/tombstones; for t in /data/tombstones/tombstone_??; do head -c 60000 $t; done' 2>&1 | redact | head -c 6000000 >/tmp/o/mounts-tombstones.txt
     redact </proc/bootconfig >/tmp/o/bootconfig.txt
     { cat /sys/module/ufshcd_core/parameters/houji_overlay_used_mb; cat /proc/meminfo; cat /sys/kernel/debug/devices_deferred; } >/tmp/o/state.txt 2>&1
     rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=40 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt
@@ -47,9 +68,10 @@ dmesg -n 1; log "running, limit ${LIMIT}s"
 ( sleep 20; log "display: $(cat /sys/class/drm/card*-DSI-1/status 2>/dev/null || echo none), usb: $(ls /sys/class/udc | tr '\n' ' '), deferred: $(cut -f1 /sys/kernel/debug/devices_deferred | tr '\n' ' ')" ) &
 while :; do
     [ -z "$fixed" ] && fix_fstab
+    [ -n "$fixed" ] && [ $((n % 20)) -eq 0 ] && fix_waits
     if [ $((n % 10)) -eq 0 ]; then
         { printf '\033[2J\033[H'; echo "=========================================="; echo " Xiaomi 14 / Linux $(uname -r) / HyperOS attempt"; echo " real user data: hidden, writes stay in RAM"; echo " time $((n/2))s of ${LIMIT}s    fstab: ${fixed:-waiting}"; echo "=========================================="
-          for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.zygote init.svc.surfaceflinger vendor.all.modules.ready vold.decrypt sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
+          for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.keystore2 init.svc.zygote init.svc.surfaceflinger init.svc.bootanim apexd.status odsign.verification.done vendor.all.modules.ready sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
           echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | tail -22 | cut -c1-74
           [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive,"; echo " then hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
     fi

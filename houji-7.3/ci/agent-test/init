@@ -12,6 +12,9 @@ printf '#!/system/bin/sh\necho "[ro.serialno]: [SECRET123]"\necho "[init.svc.zyg
 printf '#!/system/bin/sh\necho "12-30 fake log line from HyperOS serialno=SECRET123"\n' >system/bin/logcat
 for a in service lshal dumpsys; do printf '#!/system/bin/sh\necho fake\n' >system/bin/$a; done
 echo '/dev/block/bootdevice/by-name/userdata /data f2fs noatime,inlinecrypt latemount,wait,check,formattable,fileencryption=aes-256-xts:aes-256-cts:v2,keydirectory=/metadata/vold/metadata_encryption,quota,reservedsize=128M' >vendor/etc/fstab.qcom
+mkdir -p vendor/etc/vintf/manifest; echo '<manifest>keymint</manifest>' >vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml
+printf '<manifest version="1.0" type="device">\n<hal format="hidl">\n<name>android.hardware.gatekeeper</name>\n</hal>\n<hal format="hidl">\n<name>android.hardware.power</name>\n</hal>\n</manifest>\n' >vendor/etc/vintf/manifest_pineapple.xml
+printf '#!/system/bin/sh\necho "$1=$2" >>/dev/setprops\n' >system/bin/setprop
 cat >system/bin/stub <<'E'
 #!/system/bin/sh
 export PATH=/system/bin
@@ -19,6 +22,9 @@ mount -t proc proc /proc; mount -t devtmpfs devtmpfs /dev; mount -t sysfs sysfs 
 echo "AGENT-TEST: switched root, old ramdisk gone: $(ls / | grep -c houji)"
 chmod 755 /system/bin/*; sleep 6
 grep -q fileencryption /vendor/etc/fstab.qcom && echo "AGENT-TEST: fstab still encrypted" || echo "AGENT-TEST: fstab adjusted in init namespace"
+grep -q keymint /vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml || echo "AGENT-TEST: keymint hidden"
+grep -q gatekeeper /vendor/etc/vintf/manifest_pineapple.xml || { grep -q hardware.power /vendor/etc/vintf/manifest_pineapple.xml && echo "AGENT-TEST: gatekeeper removed only"; }
+grep -q 'vendor.all.modules.ready=1' /dev/setprops && grep -q 'ctl.stop=vendor.qseecomd' /dev/setprops && echo "AGENT-TEST: properties set"
 grep -q ' /vendor/etc/fstab.qcom ' /proc/mounts && echo "AGENT-TEST: bind mount visible"
 sleep 34; echo "AGENT-TEST: done"; poweroff -f
 E
