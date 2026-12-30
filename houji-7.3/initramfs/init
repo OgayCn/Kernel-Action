@@ -17,6 +17,7 @@ mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
 summary() {
     echo "=== kernel"; uname -r
     echo "=== storage"; echo "disks: $(ls -d /sys/block/sd* 2>/dev/null | wc -l)  partitions: $(ls -d /sys/block/sd*/sd* 2>/dev/null | wc -l)"
+    echo "write protection: read-only disks $(cat /sys/block/sd*/ro 2>/dev/null | grep -c 1), rejected commands $(cat /sys/module/ufshcd_core/parameters/houji_blocked_writes 2>/dev/null)"
     echo "=== display"; for c in /sys/class/drm/card*-*; do [ -e "$c/status" ] && echo "${c##*/} $(cat $c/status)"; done
     echo "=== gpu"; for d in /sys/class/drm/renderD*; do [ -e "$d" ] && echo "${d##*/}"; done
     echo "=== usb"; for u in /sys/class/udc/*; do [ -e "$u/state" ] && echo "${u##*/} $(cat $u/state) $(cat $u/current_speed)"; done

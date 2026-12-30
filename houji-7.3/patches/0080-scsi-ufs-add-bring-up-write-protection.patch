@@ -1,0 +1,131 @@
+Subject: [PATCH] scsi: ufs: add a build-time write protection for bring-up
+
+Booting the vendor's Android on an unfinished kernel can make it repair,
+upgrade or wipe partitions on its own. Reject everything except an allow
+list of non-modifying commands at the single SCSI entry point of the UFS
+host, refuse raw UPIU passthrough, and mark the disks read-only.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/scsi/sd.c b/drivers/scsi/sd.c
+index 66664d08c15a0556f0db3552b21a9eccccfdab0e..98407500bd907f41160f6d52c19ece43ed60d59a 100644
+--- a/drivers/scsi/sd.c
++++ b/drivers/scsi/sd.c
+@@ -3055,6 +3055,14 @@ sd_read_write_protect_flag(struct scsi_disk *sdkp, unsigned char *buffer)
+ 	struct scsi_mode_data data;
+ 	int old_wp = sdkp->write_prot;
+ 
++	/* The UFS host rejects writes; let file systems see that up front. */
++	if (IS_ENABLED(CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT) &&
++	    !strcmp(sdp->host->hostt->proc_name ?: "", "ufshcd")) {
++		sdkp->write_prot = 1;
++		set_disk_ro(sdkp->disk, 1);
++		return;
++	}
++
+ 	set_disk_ro(sdkp->disk, 0);
+ 	if (sdp->skip_ms_page_3f) {
+ 		sd_first_printk(KERN_NOTICE, sdkp, "Assuming Write Enabled\n");
+diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
+index 817208ee64ecffd8997f727d079e45b803e9f095..0035fa8765b85c7ef08c17e99569dfb6e1d59e2c 100644
+--- a/drivers/ufs/core/Kconfig
++++ b/drivers/ufs/core/Kconfig
+@@ -50,3 +50,14 @@ config SCSI_UFS_HWMON
+ 	  a hardware monitoring device will be created for the UFS device.
+ 
+ 	  If unsure, say N.
++
++config SCSI_UFS_HOUJI_WRITE_PROTECT
++	bool "Refuse every write to UFS storage"
++	depends on SCSI_UFSHCD
++	help
++	  Bring-up safety net: only commands known not to modify the medium
++	  reach the UFS device. Writes, discards, RPMB writes and user space
++	  passthrough requests are rejected, and disks are marked read-only.
++	  There is deliberately no way to turn this off at run time.
++
++	  The system cannot store anything with this enabled. If unsure, say N.
+diff --git a/drivers/ufs/core/ufs_bsg.c b/drivers/ufs/core/ufs_bsg.c
+index baf6ae917d36e417eebae70fbe419d76474be526..84855d35054655dd196a931db05af39539560055 100644
+--- a/drivers/ufs/core/ufs_bsg.c
++++ b/drivers/ufs/core/ufs_bsg.c
+@@ -145,6 +145,12 @@ static int ufs_bsg_request(struct bsg_job *job)
+ 
+ 	memset(job->reply, 0, job->reply_len);
+ 
++	/* Raw UPIUs could change descriptors, purge data or write RPMB. */
++	if (IS_ENABLED(CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT)) {
++		ret = -EPERM;
++		goto out_complete;
++	}
++
+ 	if (job->request_len < sizeof(*bsg_request)) {
+ 		ret = -EINVAL;
+ 		goto out_complete;
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index b5c88c6e897936f30385802d8eb287259c2521cc..9cd668f7de14af37446e32f0af1996bce5cdbda5 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -3127,6 +3127,50 @@ static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT
++static unsigned int ufshcd_wp_blocked;
++module_param_named(houji_blocked_writes, ufshcd_wp_blocked, uint, 0444);
++MODULE_PARM_DESC(houji_blocked_writes, "Commands rejected by write protection");
++
++/* Allow list: anything unknown is treated as a write. */
++static bool ufshcd_wp_reject(struct scsi_cmnd *cmd)
++{
++	switch (cmd->cmnd[0]) {
++	case TEST_UNIT_READY:
++	case REQUEST_SENSE:
++	case INQUIRY:
++	case REPORT_LUNS:
++	case MODE_SENSE:
++	case MODE_SENSE_10:
++	case LOG_SENSE:
++	case MAINTENANCE_IN:
++	case READ_CAPACITY:
++	case SERVICE_ACTION_IN_16:
++	case READ_6:
++	case READ_10:
++	case READ_12:
++	case READ_16:
++	case VERIFY:
++	case START_STOP:
++	case SYNCHRONIZE_CACHE:
++	case SYNCHRONIZE_CACHE_16:
++	case SECURITY_PROTOCOL_IN:
++		return false;
++	}
++
++	ufshcd_wp_blocked++;
++	pr_notice_ratelimited("ufshcd: write protection rejected opcode %#x on LUN %llu\n",
++			      cmd->cmnd[0], cmd->device->lun);
++	scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0x00);
++	return true;
++}
++#else
++static inline bool ufshcd_wp_reject(struct scsi_cmnd *cmd)
++{
++	return false;
++}
++#endif
++
+ /**
+  * ufshcd_queuecommand - main entry point for SCSI requests
+  * @host: SCSI host pointer
+@@ -3142,6 +3186,11 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 	int err = 0;
+ 	struct ufs_hw_queue *hwq = NULL;
+ 
++	if (ufshcd_wp_reject(cmd)) {
++		scsi_done(cmd);
++		return 0;
++	}
++
+ 	switch (hba->ufshcd_state) {
+ 	case UFSHCD_STATE_OPERATIONAL:
+ 		break;

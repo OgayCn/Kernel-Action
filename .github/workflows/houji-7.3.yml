@@ -120,9 +120,23 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: 'qemu-${{ matrix.cpu }}', path: 'boot-*.log', retention-days: 14 }
+  writeprotect:
+    name: UFS 写保护（虚拟磁盘）
+    needs: [kernel, initramfs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'houji-*', merge-multiple: true, path: in }
+      - run: bash houji-7.3/ci/wp-test/run.sh in/Image in/initramfs.cpio.gz
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with: { name: wp-test, path: wp-test.log, retention-days: 14 }
   package:
     name: AK3 测试包
-    needs: [dtb, qemu]
+    needs: [dtb, qemu, writeprotect]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -136,6 +150,8 @@ jobs:
           set -euo pipefail; source houji-7.3/PINS.env
           git init -q armada; git -C armada fetch -q --depth=1 https://github.com/yoni13/armada-houji "$ARMADA_COMMIT"; git -C armada checkout -q FETCH_HEAD
           bash houji-7.3/ci/modules.sh in/modules.tar.zst in/initramfs.cpio.gz
+          if zcat in/initramfs.cpio.gz | grep -aq wptest; then echo '::error::成品中混入了写入测试程序'; exit 1; fi
+          grep -qx 'CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT=y' in/kernel.config
           # 测试机 OS4.0.2.0 的 boot 安全补丁级别是 2026-11-01，参考项目按 OS3 写的是 2026-02-01
           python3 - "$BOOT_PATCH_LEVEL" <<'PY'
           import json, sys

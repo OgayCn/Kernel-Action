@@ -1,0 +1,15 @@
+#!/bin/sh
+# 仅限 CI：在 QEMU 临时磁盘上验证写保护
+export PATH=/bin
+/bin/busybox mkdir -p /proc /sys /dev; /bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; exec </dev/console >/dev/console 2>&1
+stop() { echo "WP-TEST: $1"; poweroff -f; }
+grep -q 'linux,dummy-virt' /sys/firmware/devicetree/base/compatible || stop "not QEMU virt, refusing"
+i=0; while [ ! -b /dev/sda ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
+grep -q QEMU /sys/block/sda/device/vendor || stop "not a QEMU disk, refusing"
+[ "$(cat /sys/block/sda/ro)" = 1 ] && echo "WP-TEST: disk is read-only"
+wptest && echo "WP-TEST: raw write rejected"
+dd if=/dev/zero of=/dev/sda bs=4096 count=64 conv=fsync 2>&1 | tail -1; blkdiscard /dev/sda 2>&1 | tail -1; sync
+echo "WP-TEST: rejected $(cat /sys/module/ufshcd_core/parameters/houji_blocked_writes)"
+dd if=/dev/sda of=/dev/null bs=1M count=8 2>/dev/null && echo "WP-TEST: read ok"
+stop done
