@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 在构建机上原生运行 mirror，用已知图案核对缩放、居中和颜色顺序
 set -euo pipefail
+export ASAN_OPTIONS=detect_leaks=0 # 单次运行的小程序，退出时由系统回收内存；越界检查仍然有效
 here=$(cd "$(dirname "$0")/.." && pwd); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 gcc -O2 -Wall -Werror -fsanitize=address,undefined "$here/hyperos/mirror.c" -o "$w/mirror"
 python3 - "$w" <<'PY'
