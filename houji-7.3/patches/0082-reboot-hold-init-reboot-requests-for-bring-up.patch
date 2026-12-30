@@ -1,0 +1,93 @@
+Subject: [PATCH] reboot: optionally hold init's reboot request for bring-up
+
+Android's init reboots into the bootloader when a critical service keeps
+crashing, which loses every log. With houji_hold_reboot=1 a reboot asked
+for by init itself is logged and held for ten minutes, then turned into a
+panic so that pstore keeps the kernel log. Other processes can still
+reboot. The default is unchanged.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/tty/sysrq.c b/drivers/tty/sysrq.c
+index 39d0f288a18ba123065b5b3b7aeb120f7be57d19..6e8f67f1853a2181ec21c592fbd313c1b822cbf4 100644
+--- a/drivers/tty/sysrq.c
++++ b/drivers/tty/sysrq.c
+@@ -433,6 +433,12 @@ static const struct sysrq_key_op sysrq_thaw_op = {
+ 
+ static void sysrq_handle_kill(u8 key)
+ {
++	/* Android's init does this before rebooting; keep the log collector. */
++	if (houji_hold_reboot) {
++		pr_warn("HOUJI: ignoring kill-all\n");
++		return;
++	}
++
+ 	send_sig_all(SIGKILL);
+ 	console_loglevel = CONSOLE_LOGLEVEL_DEBUG;
+ }
+diff --git a/include/linux/reboot.h b/include/linux/reboot.h
+index aa08c3bbbf59a9dec65d775d280902b1455427c2..1c487474a35e8ce79ebcc4db2974544b37ec4af3 100644
+--- a/include/linux/reboot.h
++++ b/include/linux/reboot.h
+@@ -216,6 +216,7 @@ static inline void hw_protection_trigger(const char *reason, int ms_until_forced
+  */
+ 
+ extern void emergency_restart(void);
++extern bool houji_hold_reboot;
+ #include <asm/emergency-restart.h>
+ 
+ #endif /* _LINUX_REBOOT_H */
+diff --git a/kernel/reboot.c b/kernel/reboot.c
+index b7eb66287b23f0cc62fac9de0624b44059eaae36..ebe8044f5b3eb4b4336ec9e993679777052d9224 100644
+--- a/kernel/reboot.c
++++ b/kernel/reboot.c
+@@ -730,6 +730,39 @@ EXPORT_SYMBOL_GPL(kernel_power_off);
+ 
+ DEFINE_MUTEX(system_transition_mutex);
+ 
++/*
++ * Bring-up only: when init gives up on the boot, stop there so that the log
++ * collector can still save the reason. Off unless given at boot.
++ */
++bool houji_hold_reboot __ro_after_init;
++static int __init houji_hold_reboot_setup(char *str)
++{
++	return kstrtobool(str, &houji_hold_reboot) == 0;
++}
++__setup("houji_hold_reboot=", houji_hold_reboot_setup);
++
++static void houji_hold(unsigned int cmd, void __user *arg)
++{
++	char why[128] = "";
++
++	switch (cmd) {
++	case LINUX_REBOOT_CMD_RESTART2:
++		if (strncpy_from_user(why, arg, sizeof(why) - 1) < 0)
++			why[0] = '\0';
++		fallthrough;
++	case LINUX_REBOOT_CMD_RESTART:
++	case LINUX_REBOOT_CMD_HALT:
++	case LINUX_REBOOT_CMD_POWER_OFF:
++		break;
++	default:
++		return;
++	}
++
++	pr_emerg("HOUJI-ATTEMPT: init asked to reboot (%#x \"%s\"), holding\n", cmd, why);
++	schedule_timeout_idle(600 * HZ);
++	panic("HOUJI-ATTEMPT: reboot hold expired");
++}
++
+ /*
+  * Reboot system call: for obvious reasons only root may call it,
+  * and even root needs to set up some magic numbers in the registers
+@@ -757,6 +790,9 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+ 			magic2 != LINUX_REBOOT_MAGIC2C))
+ 		return -EINVAL;
+ 
++	if (houji_hold_reboot && is_global_init(current->group_leader))
++		houji_hold(cmd, arg);
++
+ 	/*
+ 	 * If pid namespaces are enabled and the current task is in a child
+ 	 * pid_namespace, the command is handled by reboot_pid_ns() which will

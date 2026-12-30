@@ -20,7 +20,7 @@ in1() {
     else nsenter --mount=/proc/self/fd/8 "$@"; fi
 }
 log() { echo "HOUJI-AGENT: $*" >/dev/kmsg; }
-fixed=; secured=; released=; switched=; km=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-300}
+fixed=; secured=; released=; switched=; km=; held=; live=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-300}
 fix_fstab() { # 临时 /data 不加密：7.3 上还没有安全芯片接口
     in1 /system/bin/cat /vendor/etc/fstab.qcom >/tmp/f 2>/dev/null && [ -s /tmp/f ] || return
     sed -E '/[[:space:]]\/data[[:space:]]/{/mifs/d; s/,(fileencryption|metadata_encryption|keydirectory)=[^,[:space:]]*//g; s/,inlinecrypt//g; s/,(quota|checkpoint=fs)//g}; s/,avb(_keys)?=[^,[:space:]]*//g; s/,avb([,[:space:]])/\1/g' /tmp/f >/tmp/g
@@ -70,6 +70,9 @@ fix_waits() {
     for x in $STOP; do setp ctl.stop $x; done; sleep 1
     left=$(cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\000' '\n' | grep -E '^/(vendor|odm)/bin/.*(qseecomd|keymint|weaver|strongbox|gatekeeper|secure_element|nqnfc|qseecom@)')
     [ -z "$left" ] || { log "NOT continuing, still running: $(echo $left)"; return; }
+    if [ -z "$live" ]; then # 从现在起持续录制系统日志，日志服务之后被杀也不会丢
+        live=1; in1 /system/bin/logcat -b all -v threadtime 2>/dev/null | head -c 60000000 >/tmp/live.log &
+    fi
     if [ -z "$km" ]; then # 纯软件实现，不接触任何安全硬件；先就绪，再让密钥库启动
         in1 /system/bin/sh -c 'cat >/dev/houji-keymint && chmod 755 /dev/houji-keymint' </keymint
         in1 /dev/houji-keymint >/dev/kmsg 2>&1 & km=1; i=0
@@ -90,19 +93,22 @@ collect() {
     echo w >/proc/sysrq-trigger; echo l >/proc/sysrq-trigger; sleep 1 # 记录卡住的任务
     dmesg | redact >/tmp/o/dmesg.txt
     in1 /system/bin/logcat -d -b all -v threadtime 2>&1 | redact | tail -c 12000000 >/tmp/o/logcat.txt
+    # 开头和结尾都保留：第一次出错的原因往往在前面
+    { head -c 6000000 /tmp/live.log; echo; echo "=== tail"; tail -c 6000000 /tmp/live.log; } 2>/dev/null | redact >/tmp/o/logcat-live.txt
+    grep -E ' F (DEBUG|libc)|FATAL|panicked|keystore2|HOUJI|critical process' /tmp/live.log 2>/dev/null | redact | head -c 4000000 >/tmp/o/crashes.txt
     in1 /system/bin/getprop 2>&1 | redact >/tmp/o/getprop.txt; in1 /system/bin/ps -AZ >/tmp/o/ps.txt 2>&1
     in1 /system/bin/dumpsys -l >/tmp/o/dumpsys-l.txt 2>&1 & in1 /system/bin/lshal >/tmp/o/lshal.txt 2>&1 & in1 /system/bin/service list >/tmp/o/services.txt 2>&1 & sleep 8
     in1 /system/bin/sh -c 'cat /proc/mounts; ls -l /data /data/tombstones; for t in /data/tombstones/tombstone_??; do head -c 60000 $t; done' 2>&1 | redact | head -c 6000000 >/tmp/o/mounts-tombstones.txt
     redact </proc/bootconfig >/tmp/o/bootconfig.txt
     { cat /sys/module/ufshcd_core/parameters/houji_overlay_used_mb; cat /proc/meminfo; cat /sys/kernel/debug/devices_deferred; } >/tmp/o/state.txt 2>&1
-    rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=40 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt
+    rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=60 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt
     log "logs ready: $(ls /tmp/o | wc -l) files, $(wc -c </tmp/o/logcat.txt) bytes of logcat"
 }
 share() {
     udc=$(ls /sys/class/udc | head -1); [ -n "$udc" ] || return 1
     mount -t configfs configfs /config 2>/dev/null
     for g in /config/usb_gadget/*; do [ -e "$g/UDC" ] && echo "" >$g/UDC 2>/dev/null; done
-    in1 /system/bin/setprop ctl.stop adbd 2>/dev/null
+    timeout 3 nsenter --mount=/proc/self/fd/8 /system/bin/setprop ctl.stop adbd 2>/dev/null # init 可能已被内核停住
     g=/config/usb_gadget/houjilog; mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/mass_storage.0
     echo 0x1d6b >$g/idVendor; echo 0x0175 >$g/idProduct; echo HOUJI73LOG >$g/strings/0x409/serialnumber; echo "Xiaomi 14 7.3 logs" >$g/strings/0x409/product
     echo 1 >$g/functions/mass_storage.0/lun.0/ro; echo /tmp/disk.img >$g/functions/mass_storage.0/lun.0/file
@@ -113,10 +119,14 @@ dmesg -n 1; log "running, limit ${LIMIT}s"
 while :; do
     [ -n "$switched" ] || check_switched
     [ -z "$fixed" ] && fix_fstab
+    # init 放弃启动（例如关键服务反复崩溃）：内核 0082 把它停住，这里立即采集
+    if [ -z "$held" ] && dmesg | grep -q 'HOUJI-ATTEMPT: init asked to reboot'; then held=1; log "$(dmesg | grep -o 'init asked to reboot.*' | tail -1)"; n=$((LIMIT*2)); fi
+    # 让 pstore 的末尾始终带有标记，重启后据此进入诊断界面，而不是再次尝试
+    [ $((n % 40)) -eq 0 ] && echo "HOUJI-ATTEMPT: alive at $((n/2))s" >/dev/kmsg
     [ -n "$fixed" ] && [ -z "$secured" ] && [ $((n % 4)) -eq 0 ] && fix_secure
     [ -n "$secured" ] && [ $((n % 10)) -eq 0 ] && fix_waits
     if [ $((n % 10)) -eq 0 ]; then
-        { printf '\033[2J\033[H'; echo "=========================================="; echo " Xiaomi 14 / Linux $(uname -r) / HyperOS attempt"; echo " real user data: hidden, writes stay in RAM"; echo " time $((n/2))s of ${LIMIT}s    fstab: ${fixed:-waiting}  keys blocked: ${secured:-NO}"; echo "=========================================="
+        { printf '\033[2J\033[H'; echo "=========================================="; echo " Xiaomi 14 / Linux $(uname -r) / HyperOS attempt"; echo " real user data: hidden, writes stay in RAM"; echo " time $((n/2))s of ${LIMIT}s    fstab: ${fixed:-waiting}  keys blocked: ${secured:-NO}  keymint: $([ -e /proc/1/root/dev/houji-keymint.ready ] && echo ready || echo no)"; [ -n "$held" ] && echo " HyperOS gave up and asked to reboot - held, saving logs"; echo "=========================================="
           for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.keystore2 init.svc.zygote init.svc.surfaceflinger init.svc.bootanim apexd.status odsign.verification.done vendor.all.modules.ready sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
           echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | tail -22 | cut -c1-74
           [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive,"; echo " then hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1

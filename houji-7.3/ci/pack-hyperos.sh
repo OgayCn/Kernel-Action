@@ -21,7 +21,7 @@ install -m755 "$here/hyperos/start" "$here/hyperos/agent" "$w/r/houji/"; bash "$
 [ ! -e "$w/r/init" ] && [ -x "$w/r/bin/busybox" ] && ls "$w/r/lib/modules"/*/modules.dep
 (cd "$w/r" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet) > "$w/r.cpio"; lz4 -l -12 -q -f "$w/r.cpio" "$out/ramdisk-houji.lz4"
 printf '%s\n' androidboot.hardware=qcom androidboot.memcg=1 androidboot.usbcontroller=a600000.dwc3 > "$w/bootconfig"
-c='rdinit=/houji/start console=tty0 consoleblank=0 fbcon=font:TER16x32 loglevel=4 clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=10 reboot=w reboot=panic_warm printk.devkmsg=on ufshcd_core.houji_overlay=1 houji_permissive=1'
+c='rdinit=/houji/start console=tty0 consoleblank=0 fbcon=font:TER16x32 loglevel=4 clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=10 reboot=w reboot=panic_warm printk.devkmsg=on ufshcd_core.houji_overlay=1 houji_permissive=1 houji_hold_reboot=1'
 python3 "$mk" --header_version 4 --kernel "$in/Image" --cmdline "$c" --os_version 14.0.0 --os_patch_level "$BOOT_PATCH_LEVEL" --output "$out/boot.img"
 python3 "$mk" --header_version 4 --dtb "$w/dtb" --pagesize 4096 --base 0 --kernel_offset 32768 --ramdisk_offset 16777216 --dtb_offset 32505856 --tags_offset 256 \
   --vendor_cmdline bootconfig --vendor_bootconfig "$w/bootconfig" --vendor_boot "$out/vendor_boot.img"
