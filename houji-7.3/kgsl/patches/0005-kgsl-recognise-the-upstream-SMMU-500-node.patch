@@ -1,0 +1,18 @@
+Subject: [PATCH] kgsl: recognise the upstream SMMU-500 node
+
+Upstream calls the same hardware "qcom,smmu-500".
+---
+diff --git a/kgsl_iommu.c b/kgsl_iommu.c
+index a314b24..06a8ea8 100644
+--- a/kgsl_iommu.c
++++ b/kgsl_iommu.c
+@@ -2803,7 +2803,8 @@ static void kgsl_iommu_check_config(struct kgsl_mmu *mmu,
+ 	phandle = of_parse_phandle(node, "iommus", 0);
+ 
+ 	if (phandle) {
+-		if (of_device_is_compatible(phandle, "qcom,qsmmu-v500"))
++		if (of_device_is_compatible(phandle, "qcom,qsmmu-v500") ||
++		    of_device_is_compatible(phandle, "qcom,smmu-500"))
+ 			mmu->subtype = KGSL_IOMMU_SMMU_V500;
+ 		if (of_device_is_compatible(phandle, "qcom,adreno-smmu"))
+ 			set_bit(KGSL_MMU_IOPGTABLE, &mmu->features);

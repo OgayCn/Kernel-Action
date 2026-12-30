@@ -81,3 +81,4 @@
 0081-selinux-allow-a-permissive-bring-up-boot.patch
 0082-reboot-hold-init-reboot-requests-for-bring-up.patch
 0083-dma-buf-heaps-offer-system-heap-under-qcom-names.patch
+0084-iommu-arm-smmu-qcom-identity-domain-for-KGSL.patch
