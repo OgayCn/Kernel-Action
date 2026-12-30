@@ -1,0 +1,10 @@
+# houji 7.3 first-stage mounts: read-only system partitions only
+system /system erofs ro wait,slotselect,logical,first_stage_mount
+system_ext /system_ext erofs ro wait,slotselect,logical,first_stage_mount
+product /product erofs ro wait,slotselect,logical,first_stage_mount
+vendor /vendor erofs ro wait,slotselect,logical,first_stage_mount
+vendor_dlkm /vendor_dlkm erofs ro wait,slotselect,logical,first_stage_mount,nofail
+system_dlkm /system_dlkm erofs ro wait,slotselect,logical,first_stage_mount,nofail
+odm /odm erofs ro wait,slotselect,logical,first_stage_mount
+mi_ext /mnt/vendor/mi_ext erofs ro wait,slotselect,logical,first_stage_mount,nofail
+/dev/block/by-name/metadata /metadata f2fs noatime,nosuid,nodev wait,check,formattable,first_stage_mount

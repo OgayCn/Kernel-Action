@@ -141,7 +141,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler zip busybox-static kmod cpio zstd
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler zip busybox-static kmod cpio zstd lz4 qemu-system-arm
       - uses: actions/download-artifact@v4
         with: { pattern: 'houji-*', merge-multiple: true, path: in }
       - name: 打包并核对 ABL 约束
@@ -164,8 +164,16 @@ jobs:
           cp -r kp/AnyKernel3 ak; cp houji-7.3/anykernel/anykernel.sh ak/
           cp in/{boot,init_boot,vendor_boot,dtbo}.img ak/
           bash houji-7.3/ci/test-ak3.sh ak busybox sh
+          # HyperOS 尝试包：小米的 init 不在包内，刷机时从手机自己的备份中取
+          bash houji-7.3/ci/pack-hyperos.sh in armada/build_files/vendor/mkbootimg/mkbootimg.py in/dtbo.img hy
+          timeout 200 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a76 -smp 4 -m 3G -nographic -no-reboot -kernel in/Image -initrd hy/ramdisk-houji.lz4 \
+            -append 'console=ttyAMA0 rdinit=/houji/start panic=-1 ufshcd_core.houji_overlay=1 houji_permissive=1' > hy.log 2>&1 </dev/null || true
+          grep -E 'HOUJI-(START|INIT)' hy.log; grep -q 'diagnostic mode: not a Xiaomi 14' hy.log; grep -q 'HOUJI-INIT: READY' hy.log
+          bash houji-7.3/ci/test-ak3.sh hy busybox sh
+          cp -r kp/AnyKernel3 ak2; cp houji-7.3/anykernel/anykernel.sh hy/{boot,vendor_boot,dtbo}.img hy/ramdisk-houji.lz4 ak2/
           V="$(cat in/release.txt)-${GITHUB_SHA::8}"; mkdir dist
           (cd ak && zip -qr9 "../dist/houji-$V-AK3-TEST.zip" .)
+          (cd ak2 && zip -qr9 "../dist/houji-$V-HYPEROS-ATTEMPT.zip" .)
           cp in/{modules.tar.zst,kernel.config,images.json,sm8650-xiaomi-houji.dtb} houji-7.3/README.md dist/
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/upload-artifact@v6

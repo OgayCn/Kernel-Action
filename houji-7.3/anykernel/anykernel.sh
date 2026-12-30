@@ -27,7 +27,9 @@ case "$SUFFIX" in _a|_b) ;; *) abort "  -> Unknown slot: '$SUFFIX'" ;; esac
 hash() { sha256sum "$1" | cut -d' ' -f1; }
 dev() { echo "/dev/block/by-name/$1$SUFFIX"; }
 
+HYPER=; [ -f "$AKHOME/ramdisk-houji.lz4" ] && HYPER=1 # HyperOS 尝试包：init_boot 由本机备份现场组装
 for p in $PARTS; do
+    [ "$p$HYPER" = init_boot1 ] && continue
     [ -f "$AKHOME/$p.img" ] || abort "  -> Package is missing $p.img"
     [ -b "$(dev $p)" ] || abort "  -> Partition $p$SUFFIX not found"
     want=$(wc -c < "$AKHOME/$p.img"); have=$(blockdev --getsize64 "$(dev $p)")
@@ -51,6 +53,20 @@ if [ ! -f "$BK/COMPLETE$SUFFIX" ]; then
 fi
 [ -f "$BK/CONFIRM" ] || abort "  -> Create $BK/CONFIRM after copying the backup to a PC."
 (cd "$BK" && sha256sum -c "SHA256SUMS$SUFFIX" >/dev/null 2>&1) || abort "  -> Backup is damaged, nothing written"
+if [ "$HYPER" ]; then
+    # 手机自带 ramdisk（含小米的 init）+ 测试用 ramdisk，两段都是 lz4 legacy，首尾相接
+    st="$BK/init_boot$SUFFIX.img"; ib="$AKHOME/init_boot.img"
+    byte() { dd if="$st" bs=1 skip=$1 count=1 2>/dev/null | od -An -tu1 | tr -d ' '; }
+    rs=$(( $(byte 12) + $(byte 13) * 256 + $(byte 14) * 65536 + $(byte 15) * 16777216 ))
+    magic=$(dd if="$st" bs=1 skip=4096 count=4 2>/dev/null | od -An -tx1 | tr -d ' ')
+    [ "$(head -c 8 "$st")" = 'ANDROID!' ] && [ "$(byte 40)" = 4 ] && [ "$magic" = 02214c18 ] && [ $rs -gt 1500000 ] && [ $rs -lt 7000000 ] ||
+        abort "  -> Backup init_boot is not a stock image, nothing written"
+    dd if="$st" of="$ib" bs=4096 count=1 2>/dev/null
+    { tail -c +4097 "$st" | head -c $rs; cat "$AKHOME/ramdisk-houji.lz4"; } >> "$ib"
+    n=$(( rs + $(wc -c < "$AKHOME/ramdisk-houji.lz4") ))
+    printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((n & 255)) $((n >> 8 & 255)) $((n >> 16 & 255)) $((n >> 24 & 255)))" | dd of="$ib" bs=1 seek=12 conv=notrunc 2>/dev/null
+    [ "$(wc -c < "$ib")" = $((4096 + n)) ] && [ $((4096 + n)) -le "$(blockdev --getsize64 "$(dev init_boot)")" ] || abort "  -> Cannot assemble init_boot, nothing written"
+fi
 cp "$BK/vbmeta$SUFFIX.img" "$AKHOME/vbmeta.img" || abort "  -> Cannot prepare vbmeta, nothing written"
 printf '\000\000\000\003' | dd of="$AKHOME/vbmeta.img" bs=1 seek=120 conv=notrunc 2>/dev/null
 [ "$(wc -c < "$AKHOME/vbmeta.img")" = "$(wc -c < "$BK/vbmeta$SUFFIX.img")" ] || abort "  -> Cannot prepare vbmeta, nothing written"

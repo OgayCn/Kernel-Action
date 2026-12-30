@@ -1,0 +1,38 @@
+Subject: [PATCH] selinux: allow a bring-up boot to stay permissive
+
+A user build of Android always switches SELinux to enforcing, while the
+policy knows nothing about the mainline drivers. houji_permissive=1 keeps
+the denials in the log without enforcing them. The default is unchanged.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
+index c7d91476971cb5af8a7178d9e0575db4dc489b5f..f48d6bbfac0087674cbdf4e1283f783d403b8f04 100644
+--- a/security/selinux/selinuxfs.c
++++ b/security/selinux/selinuxfs.c
+@@ -129,6 +129,14 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
+ }
+ 
+ #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
++/* Bring-up only: log denials but never enforce. Off unless given at boot. */
++static bool houji_permissive __ro_after_init;
++static int __init houji_permissive_setup(char *str)
++{
++	return kstrtobool(str, &houji_permissive) == 0;
++}
++__setup("houji_permissive=", houji_permissive_setup);
++
+ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 				 size_t count, loff_t *ppos)
+ 
+@@ -154,6 +162,10 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 		goto out;
+ 
+ 	new_value = !!scan_value;
++	if (new_value && houji_permissive) {
++		pr_warn_once("SELinux: enforcing mode suppressed by houji_permissive\n");
++		new_value = false;
++	}
+ 
+ 	old_value = enforcing_enabled();
+ 	if (new_value != old_value) {
