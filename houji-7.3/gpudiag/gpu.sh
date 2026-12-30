@@ -16,7 +16,7 @@ gpu_state() {
     for f in gpu_model gpuclk reset_count pagefaults pwrscale; do [ -f /sys/class/kgsl/kgsl-3d0/$f ] && echo "$f: $(timeout 5 cat /sys/class/kgsl/kgsl-3d0/$f 2>&1 | head -c 400)"; done
 }
 run_test() { # 参数传给 kgsltest；超过 60 秒则记录卡住的位置并放弃等待
-    mark "kgsltest $* starts"; $H/kgsltest "$@" >>$G 2>&1 & t=$!; i=0
+    run=$((${run:-0}+1)); mark "run #$run kgsltest $* starts"; $H/kgsltest "$@" >>$G 2>&1 & t=$!; i=0
     while kill -0 $t 2>/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
     if kill -0 $t 2>/dev/null; then echo w >/proc/sysrq-trigger; kill -9 $t; hung=1; mark "kgsltest $* HANGS"; return 99; fi
     wait $t; r=$?; mark "kgsltest $* returned $r"; return $r
@@ -33,10 +33,10 @@ stage1() {
     gpu_state "after close" >>$G 2>&1; sleep 3; gpu_state "3s later" >>$G 2>&1
 }
 powered_off() { # close 不会报告关电失败，要看驱动自己的记录
-    # 只看本轮测试开始之后的记录：至少一条，而且全部为 0
-    r=$(dmesg | power_offs); mark "GPU power off: ${r% *} logged, ${r#* } failed"; [ "${r#* }" = 0 ] && [ "${r% *}" -gt 0 ]
+    # 只看本轮编号之后的记录：找不到本轮标记、没有记录或任一条非 0 都算失败
+    r=$(dmesg | power_offs "$run"); mark "GPU power off: ${r% *} logged, ${r#* } failed"; [ "${r#* }" = 0 ] && [ "${r% *}" -gt 0 ]
 }
-power_offs() { awk '/HOUJI-GPU: kgsltest .* starts/ { n = 0; b = 0 } /GPU power off returned / { n++; if ($NF != "0") b++ } END { print n + 0, b + 0 }'; }
+power_offs() { awk -v m="HOUJI-GPU: run #$1 kgsltest " 'index($0, m) { on = 1 } on && /GPU power off returned / { n++; if ($NF != "0") b++ } END { print n + 0, b + 0 }'; }
 stage2() { run_test 1 || return 1; sleep 3; powered_off || return 1; gpu_state "idle after one round" >>$G 2>&1; run_test 200 || return 1; sleep 3; powered_off || return 1; gpu_state "end" >>$G 2>&1; }
 gpu_key() {
     case $gpu in
