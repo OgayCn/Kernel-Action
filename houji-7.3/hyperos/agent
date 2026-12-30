@@ -3,7 +3,7 @@
 exec 2>/dev/kmsg # 任何错误都要留在内核日志里
 # 首先把自己搬到独立的 tmpfs 根目录：init 会清空启动内存盘，并连带卸载其中的挂载点。
 T=/run/houji; mkdir -p $T; mount -t tmpfs tmpfs $T; mkdir -p $T/bin $T/proc $T/sys $T/dev $T/mnt $T/config $T/tmp
-cp /bin/busybox $T/bin/; cp /houji/keymint /houji/mirror $T/; ln -s /mirror $T/textmode
+cp /bin/busybox $T/bin/; cp /houji/keymint /houji/mirror /houji/msm_kgsl.ko /houji/kgsltest $T/; ln -s /mirror $T/textmode
 if [ -z "$HOUJI_IN" ]; then
     export HOUJI_IN=1; mount -t proc proc $T/proc; mount -t sysfs sysfs $T/sys; mount -t devtmpfs devtmpfs $T/dev; mount -t debugfs debugfs $T/sys/kernel/debug
     sed '1,/^#MAIN$/d' /houji/agent >$T/main; cd $T; mount --move . /; exec chroot . /bin/busybox sh /main
@@ -99,7 +99,7 @@ fix_waits() {
     if [ -z "$live" ]; then # 从现在起持续录制系统日志，日志服务之后被杀也不会丢
         live=1; in1 /system/bin/logcat -b all -v threadtime 2>/dev/null | head -c 60000000 >/tmp/live.log &
     fi
-    [ -n "$km" ] || { fix_audio; setp vendor.gralloc.disable_ubwc 1; } # CPU 渲染读不了压缩格式的缓冲区
+    [ -n "$km" ] || { fix_audio; }
     if [ -z "$km" ]; then # 纯软件实现，不接触任何安全硬件；先就绪，再让密钥库启动
         in1 /system/bin/sh -c 'cat >/dev/houji-keymint && chmod 755 /dev/houji-keymint' </keymint
         in1 /dev/houji-keymint >/dev/kmsg 2>&1 & km=1; i=0
@@ -114,16 +114,16 @@ check_switched() { # init 换到新挂载空间后立即复核；此时密钥相
     [ -z "$bad" ] && { log "secure services still blocked in the new namespace"; return; }
     log "STOPPING, reachable again:$bad"; sleep 1; echo c >/proc/sysrq-trigger
 }
-# 画面测试：日志已经导出、机主按下音量上键之后才开始。
+# GPU 测试：日志已经导出、机主按下音量上键之后才开始。
 gpu_wait() { # 等待音量上键（gpio-keys 的任意一次按键事件）
     for i in /sys/class/input/event*; do
         [ "$(cat $i/device/name 2>/dev/null)" = gpio-keys ] || continue
         ( dd if=/dev/input/${i##*/} of=/dev/null bs=24 count=1 2>/dev/null && : >/tmp/key ) & return
-    done; log "picture test: no volume key"
+    done; log "GPU test: no volume key"
 }
-# 高通的 GPU 驱动在主线内核上不完整，先用手机自带的 CPU 渲染（ANGLE + SwiftShader），不使用 GPU。
-# 显示服务还不能驱动屏幕，所以反复截图，再由 mirror 搬到屏幕上，会很慢。
-tell() { /textmode; printf '\033[2J\033[H\n\n PICTURE TEST\n\n %s\n\n The touch screen does not work yet.\n' "$*" >/dev/tty1; }
+# 高通 GPU 驱动（KGSL）的分步验证。驱动不随开机加载，死机也不会丢掉前面的日志。
+# 显示服务还不能驱动屏幕，所以反复截图，再由 mirror 搬到屏幕上，会比较慢。
+tell() { /textmode; printf '\033[2J\033[H\n\n GPU TEST\n\n %s\n\n The touch screen does not work yet.\n' "$*" >/dev/tty1; }
 since() { echo $(($(cut -d. -f1 /proc/uptime)-t0)); }
 rec() { in1 /system/bin/logcat -b main,system,crash -v threadtime -T 1 2>&1 | head -c $2 >/tmp/pic-$1.raw & }
 frame() { # 截一张并搬到屏幕；失败时写明是哪一步、什么原因
@@ -134,43 +134,51 @@ frame() { # 截一张并搬到屏幕；失败时写明是哪一步、什么原�
 png() { in1 /system/bin/timeout 40 /system/bin/screencap -p >/tmp/o/screen-$1.png 2>/dev/null; }
 # 名称 渲染后端 EGL 模糊算法（空为小米默认）。应用框架此时是停止的，只有图形服务和开机动画
 try() {
-    tell "Trying method $1 (up to 3 minutes each, 2 in total)"; rec $1 6000000; ok=0
+    rec $1 6000000; ok=0
     setp debug.renderengine.backend $2; setp persist.graphics.egl $3; setp debug.renderengine.blur_algorithm "$4"; setp service.bootanim.exit 0
-    # 启动时会预热 267 个着色器：CPU 上很慢，还会用到 CPU 渲染不支持的高通视频格式而崩溃
-    setp service.sf.prime_shader_cache 0
     before=$(ls /proc/1/root/data/tombstones 2>/dev/null | grep -cv pb); setp ctl.restart surfaceflinger; sleep 10; setp ctl.start bootanim; t1=$(since)
-    while [ $(($(since)-t1)) -lt 170 ]; do
-        if frame "$1"; then ok=$((ok+1)); [ $ok = 1 ] && log "picture test: method $1 works after $(since)s"; [ $ok = 2 ] && png "method-$1"; [ $ok -ge 6 ] && break
+    while [ $(($(since)-t1)) -lt 75 ]; do
+        if frame "$1"; then ok=$((ok+1)); [ $ok = 1 ] && log "GPU test: $1 works after $(since)s"; [ $ok = 2 ] && png "method-$1"; [ $ok -ge 6 ] && break
         else sleep 2; fi
     done
     { echo "== method $1: backend=$2 egl=$3 blur=${4:-default} frames=$ok tombstones=$before->$(ls /proc/1/root/data/tombstones 2>/dev/null | grep -cv pb) sf=$(in1 /system/bin/getprop init.svc.surfaceflinger)"
       in1 /system/bin/timeout 15 /system/bin/dumpsys SurfaceFlinger 2>&1 | grep -aE 'GLES:|EGL|RenderEngine|Vulkan|renderer|ANGLE' | head -n 20
       n1=$(ls -t /proc/1/root/data/tombstones 2>/dev/null | grep -v pb | head -n 1); [ -n "$n1" ] && head -c 40000 /proc/1/root/data/tombstones/$n1; } >>/tmp/gpu.txt 2>&1
-    log "picture test: method $1: $ok frames"; setp ctl.stop bootanim; [ $ok -ge 3 ]
+    log "GPU test: $1: $ok frames"; setp ctl.stop bootanim; [ $ok -ge 3 ]
+}
+stage() { log "GPU test: $*"; echo "== $(since)s $*" >>/tmp/gpu.txt; }
+gpu_run() { # 逐步推进，任何一步失败就返回，由 gpu_test 统一收集结果
+    R=/proc/1/root; D=$R/dev/houji-fw; tell "Step 1 of 4: loading the Qualcomm GPU driver"
+    mkdir -p $D; for f in gen70900_sqe.fw gen70900_aqe.fw gmu_gen70900.bin; do cp $R/vendor/firmware/$f $D/ || return 1; done; cp $R/odm/firmware/gen70900_zap.mbn $D/ || return 1
+    echo -n /dev/houji-fw >/sys/module/firmware_class/parameters/path; ls -l $D >>/tmp/gpu.txt
+    stage "loading msm_kgsl.ko"; insmod /msm_kgsl.ko >>/tmp/gpu.txt 2>&1; r=$?; stage "insmod returned $r"; [ $r = 0 ] || return 1
+    i=0; while [ ! -e $R/dev/kgsl-3d0 ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done
+    ls -l /dev/kgsl-3d0 $R/dev/kgsl-3d0 >>/tmp/gpu.txt 2>&1; [ -e /dev/kgsl-3d0 ] || { stage "no /dev/kgsl-3d0"; return 1; }
+    tell "Step 2 of 4: the GPU writes to memory, the CPU checks it"; stage "direct memory test"
+    timeout 90 /kgsltest >>/tmp/gpu.txt 2>&1; r=$?; stage "direct memory test returned $r"; [ $r = 0 ] || return 1
+    tell "Step 3 of 4: Qualcomm Vulkan library"; setp persist.sys.disable_rescue true; setp persist.sys.rescuepartyplus.disable true; setp ctl.stop zygote
+    in1 /system/bin/killall gpuservice; sleep 3; in1 /system/bin/timeout 40 /system/bin/cmd gpu vkjson >/tmp/vk.txt 2>&1; r=$?
+    head -c 60000 /tmp/vk.txt >>/tmp/gpu.txt; stage "vkjson returned $r, $(grep -o '"deviceName" : "[^"]*"' /tmp/vk.txt | head -n 1)"
+    tell "Step 4 of 4: HyperOS draws with the GPU"; try gpu "" "" "" || return 1
+    tell "The GPU works. Starting HyperOS, please wait"; rec system 12000000; setp ctl.start zygote; in1 /system/bin/svc power stayon true 2>/dev/null
+    t1=$(since); frames=0; shots=0
+    while t=$(($(since)-t1)); [ $t -lt 300 ]; do
+        frame system && { frames=$((frames+1)); [ $((t/45)) -ge $shots ] && { png "system-${t}s"; shots=$((t/45+1)); }; } || sleep 3
+        [ $((frames % 40)) -eq 39 ] && in1 /system/bin/timeout 10 /system/bin/input keyevent 224
+        dmesg | tail -n 400 | grep -q 'init asked to reboot' && { stage "HyperOS asked to reboot"; break; }
+    done
+    stage "$frames system frames"
 }
 gpu_test() {
-    gpu=1; echo "HOUJI-ATTEMPT: picture test starts" >/dev/kmsg; H=/vendor/lib64/hw; : >/tmp/gpu.txt; t0=$(cut -d. -f1 /proc/uptime); good=
-    # 第 0 步：图形服务现在是稳定的（GPU 空跑，画面应为全黑），先确认截图和搬运本身可用
-    tell "Checking the screen copy, a black screen is expected"; frame baseline && { log "picture test: screen copy works"; echo "baseline ok $(od -An -tu4 -N16 /tmp/shot.raw)" >>/tmp/gpu.txt; }
-    setp persist.sys.disable_rescue true; setp persist.sys.rescuepartyplus.disable true; setp ctl.stop zygote
-    in1 /dev/busybox mount --bind $H/vulkan.pastel.so $H/vulkan.adreno.so && log "picture test: CPU Vulkan in place" || log "picture test: CPU Vulkan NOT in place"
-    try gl skiaglthreaded angle "" && good=gl
-    [ -n "$good" ] || { try gl-kawase skiaglthreaded angle kawase && good=gl-kawase; }
-    # Vulkan 后端不用再试：SwiftShader 缺少 SurfaceFlinger 必需的同步能力（2026-12-30 真机确认）
-    if [ -n "$good" ]; then
-        tell "Method $good works. Starting HyperOS, please wait a few minutes"; rec system 12000000; setp ctl.start zygote; in1 /system/bin/svc power stayon true 2>/dev/null
-        t1=$(since); frames=0; shots=0
-        while t=$(($(since)-t1)); [ $t -lt 480 ]; do
-            frame system && { frames=$((frames+1)); [ $((t/60)) -ge $shots ] && { png "system-${t}s"; shots=$((t/60+1)); }; } || sleep 3
-            [ $((frames % 15)) -eq 14 ] && in1 /system/bin/timeout 10 /system/bin/input keyevent 224
-            dmesg | tail -n 400 | grep -q 'init asked to reboot' && { log "picture test: HyperOS asked to reboot"; break; }
-        done
-        log "picture test: $frames system frames"
-    fi
-    tell "Saving the pictures and logs..."
-    { echo "== end: good=${good:-none} at $(since)s"; in1 /system/bin/getprop | grep -E 'boot_completed|graphics.egl|renderengine|init.svc.(surfaceflinger|zygote|bootanim)'; } >>/tmp/gpu.txt
-    rm -f /tmp/shot.raw; for f in /tmp/pic-*.raw; do redact <$f >/tmp/o/$(basename $f .raw).txt; rm -f $f; done
-    dmesg | tail -n 6000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
+    gpu=1; echo "HOUJI-ATTEMPT: GPU test starts" >/dev/kmsg; : >/tmp/gpu.txt; t0=$(cut -d. -f1 /proc/uptime)
+    gpu_run && stage "ALL STEPS PASSED" || stage "stopped here"
+    tell "Saving the results..."
+    { for f in gpu_model gpuclk gpu_busy_percentage gmu_model reset_count pagefault_count; do echo "$f: $(timeout 5 cat /sys/class/kgsl/kgsl-3d0/$f 2>&1)"; done
+      in1 /system/bin/getprop | grep -E 'boot_completed|graphics.egl|renderengine|init.svc.(surfaceflinger|zygote|bootanim)'; } >>/tmp/gpu.txt
+    # 出过故障时驱动会留下现场，最多取 12 MB
+    timeout 20 head -c 12000000 /sys/class/kgsl/kgsl-3d0/snapshot/dump >/tmp/o/kgsl-snapshot.bin 2>/dev/null; [ -s /tmp/o/kgsl-snapshot.bin ] || rm -f /tmp/o/kgsl-snapshot.bin
+    rm -f /tmp/shot.raw; for f in /tmp/pic-*.raw; do [ -f $f ] && { redact <$f >/tmp/o/$(basename $f .raw).txt; rm -f $f; }; done
+    dmesg | tail -n 8000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
     echo "" >/config/usb_gadget/houjilog/UDC; echo "" >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file
     mkdisk; echo /tmp/disk.img >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file; ls /sys/class/udc | head -1 >/config/usb_gadget/houjilog/UDC; gpu=done
 }
@@ -224,7 +232,7 @@ while :; do
           for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.keystore2 init.svc.zygote init.svc.surfaceflinger init.svc.bootanim apexd.status odsign.verification.done vendor.all.modules.ready sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
           echo "--- keystore errors"; grep -aE ' [EF] (keystore2|DEBUG|libc)' /tmp/live.log 2>/dev/null | cut -c32- | sort | uniq -c | sort -rn | head -7 | cut -c1-148
           echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | grep -v ipacm | tail -14 | cut -c1-74
-          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the PICTURE TEST (5 to 14 minutes).";; done*) echo " PICTURE TEST DONE. Copy everything again.";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
+          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the GPU TEST (2 to 10 minutes).";; done*) echo " GPU TEST DONE. Copy everything again.";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
     fi
     [ -n "$fixed" ] && [ $n -lt 40 ] || sleep 0.5
     [ -z "$fixed" ] && usleep 20000
