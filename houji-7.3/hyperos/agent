@@ -155,7 +155,7 @@ gpu_test() {
     try gl skiaglthreaded angle "" && good=gl
     [ -n "$good" ] || { try gl-kawase skiaglthreaded angle kawase && good=gl-kawase; }
     [ -n "$good" ] || { try vk skiavkthreaded angle kawase && good=vk; }
-    [ -n "$good" ] || { try graphite graphitevkthreaded angle kawase && good=graphite; }
+    [ -n "$good" ] || { try vk-miblur skiavkthreaded angle "" && good=vk-miblur; }
     if [ -n "$good" ]; then
         tell "Method $good works. Starting HyperOS, please wait a few minutes"; rec system 12000000; setp ctl.start zygote; in1 /system/bin/svc power stayon true 2>/dev/null
         t1=$(since); frames=0; shots=0
