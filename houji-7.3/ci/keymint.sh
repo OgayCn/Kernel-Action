@@ -3,6 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); b="${ANDROID_NDK_ROOT:?}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 "$b/aarch64-linux-android34-clang++" -std=c++20 -O2 -Wall -Werror -fPIE -pie -static-libstdc++ -s "$here/hyperos/keymint.cpp" -o "$1" -lbinder_ndk
+"$b/aarch64-linux-android34-clang" -O2 -Wall -Werror -static -s "$here/hyperos/mirror.c" -o "$(dirname "$1")/mirror"
 "$b/llvm-readelf" -hld "$1" | grep -E 'Machine|interpreter|NEEDED'
 "$b/llvm-readelf" -l "$1" | grep -q '/system/bin/linker64'
 # 除公开的系统库外不能依赖任何东西

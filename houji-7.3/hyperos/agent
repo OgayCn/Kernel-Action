@@ -3,7 +3,7 @@
 exec 2>/dev/kmsg # 任何错误都要留在内核日志里
 # 首先把自己搬到独立的 tmpfs 根目录：init 会清空启动内存盘，并连带卸载其中的挂载点。
 T=/run/houji; mkdir -p $T; mount -t tmpfs tmpfs $T; mkdir -p $T/bin $T/proc $T/sys $T/dev $T/mnt $T/config $T/tmp
-cp /bin/busybox $T/bin/; cp /houji/keymint $T/
+cp /bin/busybox $T/bin/; cp /houji/keymint /houji/mirror $T/; ln -s /mirror $T/textmode
 if [ -z "$HOUJI_IN" ]; then
     export HOUJI_IN=1; mount -t proc proc $T/proc; mount -t sysfs sysfs $T/sys; mount -t devtmpfs devtmpfs $T/dev; mount -t debugfs debugfs $T/sys/kernel/debug
     sed '1,/^#MAIN$/d' /houji/agent >$T/main; cd $T; mount --move . /; exec chroot . /bin/busybox sh /main
@@ -99,7 +99,7 @@ fix_waits() {
     if [ -z "$live" ]; then # 从现在起持续录制系统日志，日志服务之后被杀也不会丢
         live=1; in1 /system/bin/logcat -b all -v threadtime 2>/dev/null | head -c 60000000 >/tmp/live.log &
     fi
-    [ -n "$km" ] || fix_audio
+    [ -n "$km" ] || { fix_audio; setp vendor.gralloc.disable_ubwc 1; } # CPU 渲染读不了压缩格式的缓冲区
     if [ -z "$km" ]; then # 纯软件实现，不接触任何安全硬件；先就绪，再让密钥库启动
         in1 /system/bin/sh -c 'cat >/dev/houji-keymint && chmod 755 /dev/houji-keymint' </keymint
         in1 /dev/houji-keymint >/dev/kmsg 2>&1 & km=1; i=0
@@ -114,35 +114,33 @@ check_switched() { # init 换到新挂载空间后立即复核；此时密钥相
     [ -z "$bad" ] && { log "secure services still blocked in the new namespace"; return; }
     log "STOPPING, reachable again:$bad"; sleep 1; echo c >/proc/sysrq-trigger
 }
-# 单独试一次 GPU：高通的库只认 renderD129，固件名也与主线驱动不同。
-# 可能让手机死机，所以只在日志已经导出、机主按下音量上键之后才试；用 gpuservice 里的 Vulkan 查询来试。
+# 画面测试：日志已经导出、机主按下音量上键之后才开始。
 gpu_wait() { # 等待音量上键（gpio-keys 的任意一次按键事件）
     for i in /sys/class/input/event*; do
         [ "$(cat $i/device/name 2>/dev/null)" = gpio-keys ] || continue
         ( dd if=/dev/input/${i##*/} of=/dev/null bs=24 count=1 2>/dev/null && : >/tmp/key ) & return
-    done; log "GPU test: no volume key"
+    done; log "picture test: no volume key"
 }
+# 高通的 GPU 驱动在主线内核上不完整，先用手机自带的 CPU 渲染（ANGLE + SwiftShader），不使用 GPU。
+# 显示服务还不能驱动屏幕，所以反复截图，再由 mirror 搬到屏幕上，会很慢。
 gpu_test() {
-    gpu=1; echo "HOUJI-ATTEMPT: GPU test starts" >/dev/kmsg; printf "\n\n GPU test running, about 3 minutes. The drive will reconnect.\n" >/dev/tty1; R=/proc/1/root; D=$R/dev/houji-fw/qcom; [ -e $R/dev/dri/renderD128 ] || { log "GPU test: no renderD128"; return; }
-    log "GPU test: before: $(in1 /system/bin/getprop init.svc.surfaceflinger) $(in1 /system/bin/getprop init.svc.zygote) boot_completed=$(in1 /system/bin/getprop sys.boot_completed)"
-    mkdir -p $D/sm8650/xiaomi/houji
-    for f in gen70900_sqe.fw gen70900_aqe.fw gmu_gen70900.bin; do cp $R/vendor/firmware/$f $D/; done; cp $R/odm/firmware/gen70900_zap.mbn $D/sm8650/xiaomi/houji/
-    old=$(cat /sys/module/firmware_class/parameters/path); echo -n /dev/houji-fw >/sys/module/firmware_class/parameters/path
-    ln -s renderD128 $R/dev/dri/renderD129; chmod 666 $R/dev/dri/renderD128
-    in1 /system/bin/ls -l /dev/dri /dev/dma_heap >/tmp/gpu.txt 2>&1
-    in1 /system/bin/killall gpuservice; sleep 3
-    in1 /system/bin/timeout 40 /system/bin/cmd gpu vkjson >>/tmp/gpu.txt 2>&1; echo "vkjson exit $?" >>/tmp/gpu.txt
-    # 再让图形服务用上真正的 GPU：它重启后应用框架会跟着重启，等画面出来后截图
-    log "GPU test: restarting surfaceflinger on the GPU"; in1 /system/bin/setprop ctl.restart surfaceflinger
-    for t in 20 40 60; do
-        sleep $t; echo "=== screenshot $t" >>/tmp/gpu.txt
-        in1 /system/bin/timeout 20 /system/bin/screencap -p /dev/houji-shot.png >>/tmp/gpu.txt 2>&1; echo "screencap exit $?" >>/tmp/gpu.txt
-        cp $R/dev/houji-shot.png /tmp/o/screen-$t.png 2>/dev/null; rm -f $R/dev/houji-shot.png
+    gpu=1; echo "HOUJI-ATTEMPT: picture test starts" >/dev/kmsg; R=/proc/1/root; H=/vendor/lib64/hw
+    printf '\033[2J\033[H\n\n PICTURE TEST\n\n HyperOS is restarting with CPU rendering.\n This is slow: wait up to 5 minutes for a picture.\n It then stays for a few minutes and changes slowly.\n The touch screen does not work yet.\n' >/dev/tty1
+    in1 /dev/busybox mount --bind $H/vulkan.pastel.so $H/vulkan.adreno.so && log "picture test: CPU Vulkan in place" || log "picture test: CPU Vulkan NOT in place"
+    in1 /system/bin/setprop persist.graphics.egl angle; in1 /system/bin/svc power stayon true
+    in1 /system/bin/setprop ctl.restart surfaceflinger; : >/tmp/gpu.txt; shots=0; frames=0; t0=$(cut -d. -f1 /proc/uptime)
+    while t=$(($(cut -d. -f1 /proc/uptime)-t0)); [ $t -lt 540 ]; do
+        if in1 /system/bin/timeout 25 /system/bin/screencap >/tmp/shot.raw 2>/tmp/shot.err && /mirror /dev/fb0 </tmp/shot.raw 2>>/tmp/shot.err; then
+            frames=$((frames+1)); [ $frames = 1 ] && log "picture test: first frame after ${t}s"
+            if [ $((t/75)) -ge $shots ] && [ $shots -lt 7 ]; then
+                in1 /system/bin/timeout 40 /system/bin/screencap -p >/tmp/o/screen-$t.png 2>/dev/null; shots=$((t/75+1))
+            fi
+        else echo "${t}s: $(tail -n 1 /tmp/shot.err)" >>/tmp/gpu.txt; sleep 3; fi
+        [ $((frames % 15)) -eq 14 ] && in1 /system/bin/timeout 10 /system/bin/input keyevent 224
     done
-    in1 /system/bin/timeout 20 /system/bin/dumpsys SurfaceFlinger 2>&1 | head -c 300000 >>/tmp/gpu.txt
-    { echo "=== kernel gpu state"; head -c 200000 /sys/kernel/debug/dri/*/gpu; } >>/tmp/gpu.txt 2>/dev/null
-    echo -n "$old" >/sys/module/firmware_class/parameters/path
-    log "GPU test: done, $(wc -c </tmp/gpu.txt) bytes"
+    log "picture test: $frames frames"
+    { echo "frames $frames"; in1 /system/bin/getprop | grep -E 'boot_completed|graphics.egl|init.svc.(surfaceflinger|zygote)'; in1 /system/bin/timeout 30 /system/bin/dumpsys SurfaceFlinger 2>&1 | head -c 300000; } >>/tmp/gpu.txt
+    rm -f /tmp/shot.raw; /textmode; printf '\033[2J\033[H\n\n Saving the pictures and logs...\n' >/dev/tty1
     dmesg | tail -n 3000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
     in1 /system/bin/logcat -d -b all -v threadtime 2>/dev/null | tail -c 12000000 | redact >/tmp/o/logcat-gpu.txt
     echo "" >/config/usb_gadget/houjilog/UDC; echo "" >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file
@@ -198,7 +196,7 @@ while :; do
           for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.keystore2 init.svc.zygote init.svc.surfaceflinger init.svc.bootanim apexd.status odsign.verification.done vendor.all.modules.ready sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
           echo "--- keystore errors"; grep -aE ' [EF] (keystore2|DEBUG|libc)' /tmp/live.log 2>/dev/null | cut -c32- | sort | uniq -c | sort -rn | head -7 | cut -c1-148
           echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | grep -v ipacm | tail -14 | cut -c1-74
-          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the GPU test (drive reconnects).";; done*) echo " GPU TEST DONE. Copy everything again (screen-*.png too).";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
+          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the PICTURE TEST (about 10 minutes).";; done*) echo " PICTURE TEST DONE. Copy everything again (screen-*.png too).";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
     fi
     [ -n "$fixed" ] && [ $n -lt 40 ] || sleep 0.5
     [ -z "$fixed" ] && usleep 20000
