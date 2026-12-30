@@ -1,0 +1,156 @@
+Subject: [PATCH] kgsl: keep the upstream SMMU powered
+
+Nothing told the upstream SMMU driver that KGSL was using it, so it gated
+its clocks 20 ms after bind, under a running GMU.
+---
+diff --git a/kgsl_iommu.c b/kgsl_iommu.c
+index 06a8ea8..41ea0d4 100644
+--- a/kgsl_iommu.c
++++ b/kgsl_iommu.c
+@@ -40,6 +40,7 @@
+ #define IDR1_PAGESIZE BIT(31)
+ 
+ static const struct kgsl_mmu_pt_ops secure_pt_ops;
++static void kgsl_iommu_unlink_smmu(struct kgsl_iommu *iommu);
+ static const struct kgsl_mmu_pt_ops default_pt_ops;
+ static const struct kgsl_mmu_pt_ops iopgtbl_pt_ops;
+ 
+@@ -1744,6 +1745,7 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
+ 
+ 	if (pm_runtime_enabled(&iommu->pdev->dev))
+ 		pm_runtime_disable(&iommu->pdev->dev);
++	kgsl_iommu_unlink_smmu(iommu);
+ 
+ 	kmem_cache_destroy(addr_entry_cache);
+ 	addr_entry_cache = NULL;
+@@ -2791,6 +2793,54 @@ static const char * const kgsl_iommu_clocks[] = {
+ 
+ static const struct kgsl_mmu_ops kgsl_iommu_ops;
+ 
++/*
++ * The upstream SMMU driver gates its clocks 20 ms after the last user is gone.
++ * KGSL, the GMU and the GPU use the SMMU behind its back, so make it follow the
++ * power state of the KGSL IOMMU device.
++ */
++static int kgsl_iommu_link_smmu(struct kgsl_iommu *iommu)
++{
++	struct device *dev = &iommu->pdev->dev;
++	struct device_node *node, *smmu_node;
++	struct platform_device *smmu;
++
++	node = of_find_node_by_name(of_node_get(dev->of_node), "gfx3d_user");
++	smmu_node = of_parse_phandle(node, "iommus", 0);
++	of_node_put(node);
++	smmu = of_find_device_by_node(smmu_node);
++	of_node_put(smmu_node);
++	if (!smmu)
++		return -EPROBE_DEFER;
++
++	iommu->smmu_link = device_link_add(dev, &smmu->dev,
++			DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
++	platform_device_put(smmu);
++
++	return iommu->smmu_link ? 0 : -EINVAL;
++}
++
++static void kgsl_iommu_unlink_smmu(struct kgsl_iommu *iommu)
++{
++	if (iommu->smmu_link)
++		device_link_del(iommu->smmu_link);
++	iommu->smmu_link = NULL;
++}
++
++int kgsl_iommu_get_power(struct kgsl_device *device)
++{
++	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
++
++	return iommu->smmu_link ? pm_runtime_resume_and_get(&iommu->pdev->dev) : 0;
++}
++
++void kgsl_iommu_put_power(struct kgsl_device *device)
++{
++	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
++
++	if (iommu->smmu_link)
++		pm_runtime_put_sync(&iommu->pdev->dev);
++}
++
+ static void kgsl_iommu_check_config(struct kgsl_mmu *mmu,
+ 		struct device_node *parent)
+ {
+@@ -2876,6 +2926,11 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
+ 	 */
+ 	if (of_property_read_bool(pdev->dev.of_node, "power-domains")) {
+ 		pm_runtime_enable(&pdev->dev);
++		ret = kgsl_iommu_link_smmu(iommu);
++		if (ret) {
++			dev_err(&pdev->dev, "Unable to link to the SMMU: %d\n", ret);
++			goto err;
++		}
+ 	} else {
+ 		struct regulator *cx_regulator = devm_regulator_get(&pdev->dev, "vddcx");
+ 
+@@ -2946,6 +3001,7 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
+ err:
+ 	if (pm_runtime_enabled(&pdev->dev))
+ 		pm_runtime_disable(&pdev->dev);
++	kgsl_iommu_unlink_smmu(iommu);
+ 
+ 	kmem_cache_destroy(addr_entry_cache);
+ 	addr_entry_cache = NULL;
+diff --git a/kgsl_iommu.h b/kgsl_iommu.h
+index 855ca72..553cf47 100644
+--- a/kgsl_iommu.h
++++ b/kgsl_iommu.h
+@@ -186,6 +186,8 @@ struct kgsl_iommu {
+ 	struct kgsl_memdesc *smmu_info;
+ 	/** @pdev: Pointer to the platform device for the IOMMU device */
+ 	struct platform_device *pdev;
++	/** @smmu_link: Keeps the upstream SMMU powered while @pdev is in use */
++	struct device_link *smmu_link;
+ 	/**
+ 	 * @ppt_active: Set when the first per process pagetable is created.
+ 	 * This is used to warn when global buffers are created that might not
+@@ -243,4 +245,8 @@ int kgsl_set_smmu_aperture(struct kgsl_device *device,
+ int kgsl_set_smmu_lpac_aperture(struct kgsl_device *device,
+ 		struct kgsl_iommu_context *context);
+ 
++/* Hold the SMMU on for as long as the GMU or GPU may access memory. */
++int kgsl_iommu_get_power(struct kgsl_device *device);
++void kgsl_iommu_put_power(struct kgsl_device *device);
++
+ #endif
+diff --git a/kgsl_pwrctrl.c b/kgsl_pwrctrl.c
+index dd13d3d..bd94f11 100644
+--- a/kgsl_pwrctrl.c
++++ b/kgsl_pwrctrl.c
+@@ -1694,8 +1694,19 @@ int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)
+ 	else
+ 		ret = pm_runtime_resume_and_get(pwr->gmu_cx_pd);
+ 
+-	if (ret)
++	if (ret) {
+ 		dev_err(device->dev, "Failed to enable CX gdsc, error %d\n", ret);
++	} else {
++		ret = kgsl_iommu_get_power(device);
++		if (ret) {
++			dev_err(device->dev, "Failed to power the SMMU, error %d\n", ret);
++			if (pwr->cx_regulator)
++				regulator_disable(pwr->cx_regulator);
++			else
++				pm_runtime_put_sync(pwr->gmu_cx_pd);
++			return ret;
++		}
++	}
+ 
+ 	kgsl_mmu_send_tlb_hint(&device->mmu,
+ 		skip_tlb_flush ? KGSL_MMU_TLB_HINT_SKIP_FLUSH : 0);
+@@ -1735,6 +1746,8 @@ void kgsl_pwrctrl_disable_cx_gdsc(struct kgsl_device *device)
+ 	reinit_completion(&pwr->cx_gdsc_gate);
+ 	pwr->cx_gdsc_wait = true;
+ 
++	kgsl_iommu_put_power(device);
++
+ 	if (pwr->cx_regulator)
+ 		regulator_disable(pwr->cx_regulator);
+ 	else

@@ -4,3 +4,5 @@
 0004-kgsl-gen7.9-only-use-features-available-on-7.3.patch
 0005-kgsl-recognise-the-upstream-SMMU-500-node.patch
 0006-kgsl-start-the-GMU-without-protected-memory.patch
+0007-kgsl-keep-the-upstream-SMMU-powered.patch
+0008-kgsl-DEBUG-log-every-GPU-start-step.patch

@@ -37,7 +37,8 @@ static void say(const char *fmt, ...)
 	if (n > (int)sizeof(buf) - 2)
 		n = sizeof(buf) - 2;
 	buf[n++] = '\n';
-	if (kmsg >= 0 && write(kmsg, buf, n) < 0)
+	/* Level 0 reaches ramoops at once and survives a hard reset. */
+	if (kmsg >= 0 && dprintf(kmsg, "<0>%.*s", n, buf) < 0)
 		kmsg = -1;
 	fwrite(buf, 1, n, stdout);
 	fflush(stdout);
