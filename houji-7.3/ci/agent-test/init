@@ -22,7 +22,9 @@ cat >system/bin/stub <<'E'
 export PATH=/system/bin
 mount -t proc proc /proc; mount -t devtmpfs devtmpfs /dev; mount -t sysfs sysfs /sys; exec >/dev/console 2>&1
 echo "AGENT-TEST: switched root, old ramdisk gone: $(ls / | grep -c houji)"
-mount --make-rshared /; chmod 755 /system/bin/*; sleep 6
+mount --make-rshared /; chmod 755 /system/bin/*; sleep 3
+grep -q houji-blocked /odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml && ! grep -q gatekeeper /vendor/etc/vintf/manifest_pineapple.xml && echo "AGENT-TEST: strongbox undeclared when servicemanager reads"
+sleep 3
 grep -q modules.ready /dev/setprops 2>/dev/null && echo "AGENT-TEST: RELEASED TOO EARLY" || echo "AGENT-TEST: held back while weaver was unblocked"
 cat /late-file >/odm/bin/hw/android.hardware.weaver-service.nxp-qti; sleep 9
 left=; for f in $(cat /blocklist /hidelist); do grep -q houji-blocked $f || left="$left $f"; done
@@ -39,7 +41,8 @@ cat >system/bin/stub2 <<'E'
 b=/dev/busybox; $b mount --make-rprivate /; $b mount -t tmpfs tmpfs /system/bin
 [ -e /system/bin/sh ] || echo "AGENT-TEST: switched namespace, commands unavailable"
 $b sleep 3
-( $b sleep 40; echo "AGENT-TEST: done"; $b poweroff -f ) &
+( $b sleep 40; echo "AGENT-TEST: done"; echo o >/proc/sysrq-trigger ) &
+( $b sleep 5; $b reboot -f; echo "AGENT-TEST: CHILD REBOOT RETURNED" ) &
 echo "AGENT-TEST: init gives up"; echo i >/proc/sysrq-trigger; exec $b reboot -f
 E
 chmod 755 system/bin/*

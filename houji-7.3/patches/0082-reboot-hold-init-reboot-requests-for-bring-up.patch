@@ -1,10 +1,11 @@
 Subject: [PATCH] reboot: optionally hold init's reboot request for bring-up
 
 Android's init reboots into the bootloader when a critical service keeps
-crashing, which loses every log. With houji_hold_reboot=1 a reboot asked
-for by init itself is logged and held for ten minutes, then turned into a
-panic so that pstore keeps the kernel log. Other processes can still
-reboot. The default is unchanged.
+crashing, which loses every log. With houji_hold_reboot=1 every reboot
+system call is logged and held for ten minutes, then turned into a panic
+so that pstore keeps the kernel log. This includes callers other than
+PID 1: init's fatal handler forks a child that reboots after five
+seconds. SysRq still works. The default is unchanged.
 
 Origin: new for android18-7.3-lts
 ---
@@ -38,16 +39,18 @@ index aa08c3bbbf59a9dec65d775d280902b1455427c2..1c487474a35e8ce79ebcc4db2974544b
  
  #endif /* _LINUX_REBOOT_H */
 diff --git a/kernel/reboot.c b/kernel/reboot.c
-index b7eb66287b23f0cc62fac9de0624b44059eaae36..ebe8044f5b3eb4b4336ec9e993679777052d9224 100644
+index b7eb66287b23f0cc62fac9de0624b44059eaae36..edcd4f6c7232cc08914ed13dc0d50014f1776980 100644
 --- a/kernel/reboot.c
 +++ b/kernel/reboot.c
-@@ -730,6 +730,39 @@ EXPORT_SYMBOL_GPL(kernel_power_off);
+@@ -730,6 +730,42 @@ EXPORT_SYMBOL_GPL(kernel_power_off);
  
  DEFINE_MUTEX(system_transition_mutex);
  
 +/*
 + * Bring-up only: when init gives up on the boot, stop there so that the log
-+ * collector can still save the reason. Off unless given at boot.
++ * collector can still save the reason. Every caller is held, because on a
++ * fatal error init forks a child that reboots five seconds later.
++ * Off unless given at boot.
 + */
 +bool houji_hold_reboot __ro_after_init;
 +static int __init houji_hold_reboot_setup(char *str)
@@ -73,7 +76,8 @@ index b7eb66287b23f0cc62fac9de0624b44059eaae36..ebe8044f5b3eb4b4336ec9e993679777
 +		return;
 +	}
 +
-+	pr_emerg("HOUJI-ATTEMPT: init asked to reboot (%#x \"%s\"), holding\n", cmd, why);
++	pr_emerg("HOUJI-ATTEMPT: init asked to reboot (%#x \"%s\") by %s/%d, holding\n",
++		 cmd, why, current->comm, task_pid_nr(current));
 +	schedule_timeout_idle(600 * HZ);
 +	panic("HOUJI-ATTEMPT: reboot hold expired");
 +}
@@ -81,11 +85,11 @@ index b7eb66287b23f0cc62fac9de0624b44059eaae36..ebe8044f5b3eb4b4336ec9e993679777
  /*
   * Reboot system call: for obvious reasons only root may call it,
   * and even root needs to set up some magic numbers in the registers
-@@ -757,6 +790,9 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+@@ -757,6 +793,9 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
  			magic2 != LINUX_REBOOT_MAGIC2C))
  		return -EINVAL;
  
-+	if (houji_hold_reboot && is_global_init(current->group_leader))
++	if (houji_hold_reboot)
 +		houji_hold(cmd, arg);
 +
  	/*

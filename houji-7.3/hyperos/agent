@@ -20,7 +20,7 @@ in1() {
     else nsenter --mount=/proc/self/fd/8 "$@"; fi
 }
 log() { echo "HOUJI-AGENT: $*" >/dev/kmsg; }
-fixed=; secured=; released=; switched=; km=; held=; live=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-300}
+fixed=; secured=; released=; switched=; km=; held=; live=; early=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-300}
 fix_fstab() { # 临时 /data 不加密：7.3 上还没有安全芯片接口
     in1 /system/bin/cat /vendor/etc/fstab.qcom >/tmp/f 2>/dev/null && [ -s /tmp/f ] || return
     sed -E '/[[:space:]]\/data[[:space:]]/{/mifs/d; s/,(fileencryption|metadata_encryption|keydirectory)=[^,[:space:]]*//g; s/,inlinecrypt//g; s/,(quota|checkpoint=fs)//g}; s/,avb(_keys)?=[^,[:space:]]*//g; s/,avb([,[:space:]])/\1/g' /tmp/f >/tmp/g
@@ -47,6 +47,25 @@ $V/vendor.qti.hardware.qseecom@1.0-service.xml $V/vendor.qti.hardware.soter-serv
 STOP="vendor.qseecomd vendor.keymint-qti qseecom-service vendor.audioadsprpcd vendor.audioadsprpcd_audiopd vendor.adsprpcd"
 KMXML=$V/android.hardware.security.keymint-service-qti.xml # 由临时软件密钥服务接替
 hal() { echo "<hal format=\"aidl\"><name>android.hardware.security.$1</name>$3<fqname>$2/default</fqname></hal>"; }
+# servicemanager 约在 4.0 秒读取一次声明并一直缓存，必须赶在它之前改好。
+# 那时手机自带的命令还不能执行，所以把静态 busybox 放进它的 /dev，分区一挂载就动手。
+early_hide() {
+    R=/proc/1/root; grep -q ' /dev ' /proc/1/mounts || return
+    for f in $HIDE $KMXML $P; do [ -f $R$f ] || return; done
+    cp /bin/busybox $R/dev/busybox && chmod 755 $R/dev/busybox || return
+    awk '/<hal /{b=""; h=1} h{b=b $0 "\n"; if(/<\/hal>/){h=0; if(b !~ /android.hardware.gatekeeper</) printf "%s", b}; next} {print}' $R$P >/tmp/m2
+    grep -q '</manifest>' /tmp/m2 || return
+    { echo '<manifest version="1.0" type="device"><!-- houji-blocked -->'; hal keymint IKeyMintDevice '<version>3</version>'; hal secureclock ISecureClock; hal sharedsecret ISharedSecret; echo '</manifest>'; } >/tmp/km.xml
+    : >$R/dev/houji-early.sh
+    for f in $HIDE $KMXML $P; do
+        k=/dev/houji-$(echo $f | tr / _)
+        case $f in $KMXML) cat /tmp/km.xml;; $P) cat /tmp/m2;; *) echo '<manifest version="1.0" type="device"><!-- houji-blocked --></manifest>';; esac >$R$k
+        chmod 644 $R$k; echo "/dev/busybox mount --bind $k $f || exit 1" >>$R/dev/houji-early.sh
+    done
+    nsenter --mount=/proc/1/ns/mnt /dev/busybox sh /dev/houji-early.sh || { log "hiding declarations failed"; early=failed; return; }
+    if cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\000' '\n' | grep -qx /system/bin/servicemanager; then early=late; else early=1; fi
+    log "declarations hidden before servicemanager: $early"
+}
 fix_secure() { # 全部核对通过才设置 secured；缺少任何一个文件都算失败
     for f in $BLOCK; do printf '#!/system/bin/sh\n# houji-blocked\nexit 0\n' | over $f 755; done
     for f in $HIDE; do echo '<manifest version="1.0" type="device"><!-- houji-blocked --></manifest>' | over $f 644; done
@@ -64,6 +83,7 @@ fix_secure() { # 全部核对通过才设置 secured；缺少任何一个文件�
 # hal 类服务要等它之后才启动，所以封锁没有核对通过时绝不能发。
 fix_waits() {
     [ -z "$released" ] || return
+    [ "$early" = 1 ] || { log "NOT continuing, declarations were hidden too late (${early:-never})"; return; }
     # 通往密钥芯片、TEE、UFS 底层命令的接口；这个内核本来就不该有
     nodes=$(ls -d /dev/smcinvoke /dev/qseecom /dev/tee* /dev/nq-nci /dev/st54* /dev/p73 /dev/spidev* /dev/i2c-* /dev/sg[0-9]* /dev/mem 2>/dev/null)
     [ -z "$nodes" ] || { log "NOT continuing, device nodes present: $(echo $nodes)"; return; }
@@ -118,6 +138,7 @@ dmesg -n 1; log "running, limit ${LIMIT}s"
 ( sleep 20; log "display: $(cat /sys/class/drm/card*-DSI-1/status 2>/dev/null || echo none), usb: $(ls /sys/class/udc | tr '\n' ' '), deferred: $(cut -f1 /sys/kernel/debug/devices_deferred | tr '\n' ' ')" ) &
 while :; do
     [ -n "$switched" ] || check_switched
+    [ -z "$early" ] && early_hide
     [ -z "$fixed" ] && fix_fstab
     # init 放弃启动（例如关键服务反复崩溃）：内核 0082 把它停住，这里立即采集
     if [ -z "$held" ] && dmesg | grep -q 'HOUJI-ATTEMPT: init asked to reboot'; then held=1; log "$(dmesg | grep -o 'init asked to reboot.*' | tail -1)"; n=$((LIMIT*2)); fi
@@ -126,9 +147,10 @@ while :; do
     [ -n "$fixed" ] && [ -z "$secured" ] && [ $((n % 4)) -eq 0 ] && fix_secure
     [ -n "$secured" ] && [ $((n % 10)) -eq 0 ] && fix_waits
     if [ $((n % 10)) -eq 0 ]; then
-        { printf '\033[2J\033[H'; echo "=========================================="; echo " Xiaomi 14 / Linux $(uname -r) / HyperOS attempt"; echo " real user data: hidden, writes stay in RAM"; echo " time $((n/2))s of ${LIMIT}s    fstab: ${fixed:-waiting}  keys blocked: ${secured:-NO}  keymint: $([ -e /proc/1/root/dev/houji-keymint.ready ] && echo ready || echo no)"; [ -n "$held" ] && echo " HyperOS gave up and asked to reboot - held, saving logs"; echo "=========================================="
+        { printf '\033[2J\033[H'; echo "=========================================="; echo " Xiaomi 14 / Linux $(uname -r) / HyperOS attempt"; echo " real user data: hidden, writes stay in RAM"; echo " time $((n/2))s of ${LIMIT}s    fstab: ${fixed:-waiting}  keys blocked: ${secured:-NO}  early: ${early:-NO}  keymint: $([ -e /proc/1/root/dev/houji-keymint.ready ] && echo ready || echo no)"; [ -n "$held" ] && echo " HyperOS gave up and asked to reboot - held, saving logs"; echo "=========================================="
           for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.keystore2 init.svc.zygote init.svc.surfaceflinger init.svc.bootanim apexd.status odsign.verification.done vendor.all.modules.ready sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
-          echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | tail -22 | cut -c1-74
+          echo "--- keystore errors"; grep -aE ' [EF] (keystore2|DEBUG|libc)' /tmp/live.log 2>/dev/null | cut -c32- | sort | uniq -c | sort -rn | head -7 | cut -c1-148
+          echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | grep -v ipacm | tail -14 | cut -c1-74
           [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive,"; echo " then hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
     fi
     [ -n "$fixed" ] && [ $n -lt 40 ] || sleep 0.5
