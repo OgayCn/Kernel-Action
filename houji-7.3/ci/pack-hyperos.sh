@@ -3,7 +3,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); in=$(realpath "$1"); mk=$(realpath "$2"); dtbo=$(realpath "$3"); out=$(realpath -m "$4"); source "$here/PINS.env"; mkdir -p "$out"; w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 # 原厂设备路径是 /soc/... 和 a600000.dwc3，HyperOS 按这些名字找存储和 USB
-dtc -q -I dtb -O dts "$in/sm8650-xiaomi-houji.dtb" | sed 's#soc@0#soc#g; s#usb@a600000#dwc3@a600000#g' | dtc -q -I dts -O dtb -o "$w/dtb" -
+python3 "$here/ci/rename-nodes.py" "$in/sm8650-xiaomi-houji.dtb" "$w/dtb" soc@0=soc usb@a600000=dwc3@a600000
+[ "$(fdtget "$w/dtb" /soc/rsc@17a00000/regulators-0/bob1 regulator-min-microvolt)" = 3296000 ] || { echo '::error::bob1 电压参数损坏'; exit 1; }
 for p in /soc/ufshc@1d84000 /soc/dwc3@a600000 "$(fdtget "$w/dtb" /__symbols__ arch_timer)"; do fdtget -p "$w/dtb" "$p" >/dev/null || { echo "::error::设备树缺少 $p"; exit 1; }; done
 python3 "$here/ci/check-reserved.py" "$w/dtb" "$here/ci/reserved-OS4.0.2.0.XNCCN.txt"
 # 诊断环境 + 启动器；诊断脚本改名，避免覆盖手机自带的 /init

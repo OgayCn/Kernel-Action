@@ -1,6 +1,6 @@
 #!/bin/sh
 # 仅限 CI：假的 HyperOS。模拟 init 切换根目录并清空启动内存盘，检验 agent 仍能工作。
-export PATH=/bin HOUJI_LIMIT=15
+export PATH=/bin HOUJI_LIMIT=15 HOUJI_TRIES=1000
 /bin/busybox mkdir -p /proc /sys /dev /new; /bin/busybox --install -s /bin
 mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; exec </dev/console >/dev/console 2>&1
 grep -q 'linux,dummy-virt' /sys/firmware/devicetree/base/compatible || { echo "AGENT-TEST: not QEMU"; poweroff -f; }

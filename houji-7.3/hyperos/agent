@@ -44,6 +44,7 @@ share() {
     ln -s $g/functions/mass_storage.0 $g/configs/c.1/ 2>/dev/null; echo "$udc" >$g/UDC
 }
 dmesg -n 1; log "running, limit ${LIMIT}s"
+( sleep 20; log "display: $(cat /sys/class/drm/card*-DSI-1/status 2>/dev/null || echo none), usb: $(ls /sys/class/udc | tr '\n' ' '), deferred: $(cut -f1 /sys/kernel/debug/devices_deferred | tr '\n' ' ')" ) &
 while :; do
     [ -z "$fixed" ] && fix_fstab
     if [ $((n % 10)) -eq 0 ]; then
@@ -57,6 +58,10 @@ while :; do
     n=$((n+1))
     if [ $n -ge $((LIMIT*2)) ] && [ -z "$usb" ]; then
         [ -n "$got" ] || { collect; got=1; }
-        share && usb=1 || sleep 2
+        if share; then usb=1; else
+            # 没有 USB 就带不出日志：重启进诊断界面，由 pstore 保留内核日志
+            tries=$((${tries:-0}+1)); sleep 2
+            [ $tries -ge ${HOUJI_TRIES:-15} ] && { log "no USB controller, rebooting to diagnostics"; sync; sleep 1; echo c >/proc/sysrq-trigger; }
+        fi
     fi
 done
