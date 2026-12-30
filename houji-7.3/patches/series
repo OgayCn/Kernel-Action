@@ -80,3 +80,4 @@
 0080-scsi-ufs-add-bring-up-write-protection.patch
 0081-selinux-allow-a-permissive-bring-up-boot.patch
 0082-reboot-hold-init-reboot-requests-for-bring-up.patch
+0083-dma-buf-heaps-offer-system-heap-under-qcom-names.patch

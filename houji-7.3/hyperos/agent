@@ -20,7 +20,7 @@ in1() {
     else nsenter --mount=/proc/self/fd/8 "$@"; fi
 }
 log() { echo "HOUJI-AGENT: $*" >/dev/kmsg; }
-fixed=; secured=; released=; switched=; km=; held=; live=; early=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-300}
+fixed=; secured=; released=; switched=; km=; held=; live=; early=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-480}; gpu=; booted=
 fix_fstab() { # 临时 /data 不加密：7.3 上还没有安全芯片接口
     in1 /system/bin/cat /vendor/etc/fstab.qcom >/tmp/f 2>/dev/null && [ -s /tmp/f ] || return
     sed -E '/[[:space:]]\/data[[:space:]]/{/mifs/d; s/,(fileencryption|metadata_encryption|keydirectory)=[^,[:space:]]*//g; s/,inlinecrypt//g; s/,(quota|checkpoint=fs)//g}; s/,avb(_keys)?=[^,[:space:]]*//g; s/,avb([,[:space:]])/\1/g' /tmp/f >/tmp/g
@@ -44,7 +44,7 @@ O=/odm/etc/vintf/manifest; V=/vendor/etc/vintf/manifest; P=/vendor/etc/vintf/man
 HIDE="$O/android.hardware.security.keymint3-service.strongbox.nxp.xml $O/android.hardware.security.sharedsecret3-service.strongbox.nxp.xml $O/android.hardware.weaver-service.nxp.xml $O/manifest_nxp_nfc_ese.xml $O/manifest_vendor.xiaomi.hardware.aidl.tidaservice.xml $O/manifest_vendor.xiaomi.hardware.mlipay.xml $O/miface.xml
 $V/vendor.qti.hardware.qseecom@1.0-service.xml $V/vendor.qti.hardware.soter-service.xml $V/android.hardware.secure_element.xml $V/secure_element-service.xml $V/vendor.qti.hardware.trustedui-aidl-service.xml $V/vendor.xiaomi.hardware.mitrustedui.xml"
 # 这些在封锁前可能已经启动，或会反复重启刷满日志
-STOP="vendor.qseecomd vendor.keymint-qti qseecom-service vendor.audioadsprpcd vendor.audioadsprpcd_audiopd vendor.adsprpcd"
+STOP="vendor.qseecomd vendor.keymint-qti qseecom-service vendor.audioadsprpcd vendor.audioadsprpcd_audiopd vendor.adsprpcd vendor.camera-provider vendor.camera.provider-ext vendor.ipacm"
 KMXML=$V/android.hardware.security.keymint-service-qti.xml # 由临时软件密钥服务接替
 hal() { echo "<hal format=\"aidl\"><name>android.hardware.security.$1</name>$3<fqname>$2/default</fqname></hal>"; }
 # servicemanager 约在 4.0 秒读取一次声明并一直缓存，必须赶在它之前改好。
@@ -107,7 +107,34 @@ check_switched() { # init 换到新挂载空间后立即复核；此时密钥相
     [ -z "$bad" ] && { log "secure services still blocked in the new namespace"; return; }
     log "STOPPING, reachable again:$bad"; sleep 1; echo c >/proc/sysrq-trigger
 }
+# 单独试一次 GPU：高通的库只认 renderD129，固件名也与主线驱动不同。
+# 可能让手机死机，所以只在日志已经导出、机主按下音量上键之后才试；用 gpuservice 里的 Vulkan 查询来试。
+gpu_wait() { # 等待音量上键（gpio-keys 的任意一次按键事件）
+    for i in /sys/class/input/event*; do
+        [ "$(cat $i/device/name 2>/dev/null)" = gpio-keys ] || continue
+        ( dd if=/dev/input/${i##*/} of=/dev/null bs=24 count=1 2>/dev/null && : >/tmp/key ) & return
+    done; log "GPU test: no volume key"
+}
+gpu_test() {
+    gpu=1; echo "HOUJI-ATTEMPT: GPU test starts" >/dev/kmsg; R=/proc/1/root; D=$R/dev/houji-fw/qcom; [ -e $R/dev/dri/renderD128 ] || { log "GPU test: no renderD128"; return; }
+    log "GPU test: before: $(in1 /system/bin/getprop init.svc.surfaceflinger) $(in1 /system/bin/getprop init.svc.zygote) boot_completed=$(in1 /system/bin/getprop sys.boot_completed)"
+    mkdir -p $D/sm8650/xiaomi/houji
+    for f in gen70900_sqe.fw gen70900_aqe.fw gmu_gen70900.bin; do cp $R/vendor/firmware/$f $D/; done; cp $R/odm/firmware/gen70900_zap.mbn $D/sm8650/xiaomi/houji/
+    old=$(cat /sys/module/firmware_class/parameters/path); echo -n /dev/houji-fw >/sys/module/firmware_class/parameters/path
+    ln -s renderD128 $R/dev/dri/renderD129; chmod 666 $R/dev/dri/renderD128
+    in1 /system/bin/ls -l /dev/dri /dev/dma_heap >/tmp/gpu.txt 2>&1
+    in1 /system/bin/killall gpuservice; sleep 3
+    in1 /system/bin/timeout 40 /system/bin/cmd gpu vkjson >>/tmp/gpu.txt 2>&1; echo "vkjson exit $?" >>/tmp/gpu.txt
+    cat /sys/kernel/debug/dri/*/gpu >>/tmp/gpu.txt 2>/dev/null
+    echo -n "$old" >/sys/module/firmware_class/parameters/path; rm -f $R/dev/dri/renderD129
+    log "GPU test: done, $(wc -c </tmp/gpu.txt) bytes"
+    dmesg | tail -n 3000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
+    in1 /system/bin/logcat -d -b all -v threadtime 2>/dev/null | tail -n 6000 | redact >/tmp/o/logcat-gpu.txt
+    echo "" >/config/usb_gadget/houjilog/UDC; echo "" >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file
+    mkdisk; echo /tmp/disk.img >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file; ls /sys/class/udc | head -1 >/config/usb_gadget/houjilog/UDC; gpu=done
+}
 redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)[]=: []+)[^] ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
+mkdisk() { rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=60 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt; }
 collect() {
     log "collecting logs"; rm -rf /tmp/o; mkdir -p /tmp/o
     echo w >/proc/sysrq-trigger; echo l >/proc/sysrq-trigger; sleep 1 # 记录卡住的任务
@@ -121,7 +148,7 @@ collect() {
     in1 /system/bin/sh -c 'cat /proc/mounts; ls -l /data /data/tombstones; for t in /data/tombstones/tombstone_??; do head -c 60000 $t; done' 2>&1 | redact | head -c 6000000 >/tmp/o/mounts-tombstones.txt
     redact </proc/bootconfig >/tmp/o/bootconfig.txt
     { cat /sys/module/ufshcd_core/parameters/houji_overlay_used_mb; cat /proc/meminfo; cat /sys/kernel/debug/devices_deferred; } >/tmp/o/state.txt 2>&1
-    rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=60 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt
+    mkdisk
     log "logs ready: $(ls /tmp/o | wc -l) files, $(wc -c </tmp/o/logcat.txt) bytes of logcat"
 }
 share() {
@@ -146,19 +173,24 @@ while :; do
     [ $((n % 40)) -eq 0 ] && echo "HOUJI-ATTEMPT: alive at $((n/2))s" >/dev/kmsg
     [ -n "$fixed" ] && [ -z "$secured" ] && [ $((n % 4)) -eq 0 ] && fix_secure
     [ -n "$secured" ] && [ $((n % 10)) -eq 0 ] && fix_waits
+    if [ -z "$booted" ] && [ $((n % 10)) -eq 0 ] && [ "$(in1 /system/bin/getprop sys.boot_completed 2>/dev/null)" = 1 ]; then booted=1; log "sys.boot_completed after $(cut -d. -f1 /proc/uptime)s"; fi
+    # 启动完成后再运行约 60 秒就导出
+    [ -n "$booted" ] && [ "$booted" != done ] && { booted=$((booted+1)); [ $booted -gt 120 ] && { booted=done; n=$((LIMIT*2)); }; }
+    [ -n "$usb" ] && [ -z "$gpu" ] && [ -z "$held" ] && [ -e /tmp/key ] && gpu_test
     if [ $((n % 10)) -eq 0 ]; then
+        dmesg -n 1; echo "1 1 1 1" >/proc/sys/kernel/printk # 系统会把日志等级调高，刷掉屏幕上的提示
         { printf '\033[2J\033[H'; echo "=========================================="; echo " Xiaomi 14 / Linux $(uname -r) / HyperOS attempt"; echo " real user data: hidden, writes stay in RAM"; echo " time $((n/2))s of ${LIMIT}s    fstab: ${fixed:-waiting}  keys blocked: ${secured:-NO}  early: ${early:-NO}  keymint: $([ -e /proc/1/root/dev/houji-keymint.ready ] && echo ready || echo no)"; [ -n "$held" ] && echo " HyperOS gave up and asked to reboot - held, saving logs"; echo "=========================================="
           for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.keystore2 init.svc.zygote init.svc.surfaceflinger init.svc.bootanim apexd.status odsign.verification.done vendor.all.modules.ready sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
           echo "--- keystore errors"; grep -aE ' [EF] (keystore2|DEBUG|libc)' /tmp/live.log 2>/dev/null | cut -c32- | sort | uniq -c | sort -rn | head -7 | cut -c1-148
           echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | grep -v ipacm | tail -14 | cut -c1-74
-          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive,"; echo " then hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
+          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the GPU test (drive reconnects).";; done*) echo " GPU TEST DONE. Copy the new files gpu.txt, *-gpu.txt.";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
     fi
     [ -n "$fixed" ] && [ $n -lt 40 ] || sleep 0.5
     [ -z "$fixed" ] && usleep 20000
     n=$((n+1))
     if [ $n -ge $((LIMIT*2)) ] && [ -z "$usb" ]; then
         [ -n "$got" ] || { collect; got=1; }
-        if share; then usb=1; else
+        if share; then usb=1; [ -n "$held" ] || gpu_wait; else
             # 没有 USB 就带不出日志：重启进诊断界面，由 pstore 保留内核日志
             tries=$((${tries:-0}+1)); sleep 2
             [ $tries -ge ${HOUJI_TRIES:-15} ] && { log "no USB controller, rebooting to diagnostics"; sync; sleep 1; echo c >/proc/sysrq-trigger; }

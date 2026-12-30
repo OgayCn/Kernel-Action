@@ -21,6 +21,7 @@ cat >system/bin/stub <<'E'
 #!/system/bin/sh
 export PATH=/system/bin
 mount -t proc proc /proc; mount -t devtmpfs devtmpfs /dev; mount -t sysfs sysfs /sys; exec >/dev/console 2>&1
+[ -e /dev/dma_heap/system ] && [ -e /dev/dma_heap/qcom,system ] && [ -e /dev/dma_heap/qcom,display ] && [ -e /dev/dma_heap/qcom,system-uncached ] && echo "AGENT-TEST: graphics heaps present"
 echo "AGENT-TEST: switched root, old ramdisk gone: $(ls / | grep -c houji)"
 mount --make-rshared /; chmod 755 /system/bin/*; sleep 3
 grep -q houji-blocked /odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml && ! grep -q gatekeeper /vendor/etc/vintf/manifest_pineapple.xml && echo "AGENT-TEST: strongbox undeclared when servicemanager reads"

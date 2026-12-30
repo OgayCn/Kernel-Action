@@ -1,0 +1,84 @@
+Subject: [PATCH] dma-buf: heaps: offer the system heap under Qualcomm's names
+
+HyperOS allocates every graphics buffer from "qcom,system" and relatives,
+which only exist in the vendor kernel. Register the system heap under the
+names whose semantics it can satisfy.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/dma-buf/heaps/Kconfig b/drivers/dma-buf/heaps/Kconfig
+index bb729e91545c4000556aeca90a024d8503ccdcb4..dc6a700bc3f85f5f39b0f11d317b03c15af9f768 100644
+--- a/drivers/dma-buf/heaps/Kconfig
++++ b/drivers/dma-buf/heaps/Kconfig
+@@ -5,6 +5,16 @@ config DMABUF_HEAPS_SYSTEM
+ 	  Choose this option to enable the system dmabuf heap. The system heap
+ 	  is backed by pages from the buddy allocator. If in doubt, say Y.
+ 
++config DMABUF_HEAPS_SYSTEM_QCOM_NAMES
++	bool "Also offer the system heap under Qualcomm's names"
++	depends on DMABUF_HEAPS_SYSTEM
++	help
++	  Android vendor code for Qualcomm SoCs opens heaps such as
++	  "qcom,system" that only the vendor kernel provides. Register the
++	  system heap under those names as well. Only heaps with the same
++	  semantics are covered; secure and carveout heaps are not. If
++	  unsure, say N.
++
+ config DMABUF_HEAPS_SYSTEM_CC_SHARED
+ 	bool "DMA-BUF System Heap for decrypted CoCo VMs"
+ 	depends on DMABUF_HEAPS && ARCH_HAS_MEM_ENCRYPT && DMABUF_HEAPS_SYSTEM=y
+diff --git a/drivers/dma-buf/heaps/system_heap.c b/drivers/dma-buf/heaps/system_heap.c
+index 7731bf23caba6177b1c7e70df5d4b3e36c9b0813..c7a35be6ff2c91a2b46fcc1310f690fb1de60237 100644
+--- a/drivers/dma-buf/heaps/system_heap.c
++++ b/drivers/dma-buf/heaps/system_heap.c
+@@ -612,6 +612,36 @@ static struct system_heap_priv system_heap_cc_shared_priv = {
+ 	.cc_shared = true,
+ };
+ 
++static int __init system_heap_add_qcom_names(void)
++{
++	static const struct {
++		const char *name;
++		bool uncached;
++	} names[] = {
++		{ "qcom,system" },
++		{ "qcom,system-movable" },
++		/* Contiguous for old display hardware; ours is behind an SMMU. */
++		{ "qcom,display" },
++		{ "qcom,system-uncached", true },
++	};
++	struct dma_heap_export_info exp_info = {};
++	struct dma_heap *heap;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		exp_info.name = names[i].name;
++		/* Runs before user space, so the DMA mask below is in time. */
++		exp_info.ops = &system_heap_ops;
++		exp_info.priv = names[i].uncached ? &system_uncached_heap_priv :
++						    &system_heap_priv;
++		heap = dma_heap_add(&exp_info);
++		if (IS_ERR(heap))
++			return PTR_ERR(heap);
++		dma_coerce_mask_and_coherent(dma_heap_get_dev(heap), DMA_BIT_MASK(64));
++	}
++	return 0;
++}
++
+ static int __init system_heap_create(void)
+ {
+ 	struct dma_heap_export_info exp_info;
+@@ -638,6 +668,13 @@ static int __init system_heap_create(void)
+ 	if (IS_ERR(sys_heap))
+ 		return PTR_ERR(sys_heap);
+ 
++	if (IS_ENABLED(CONFIG_DMABUF_HEAPS_SYSTEM_QCOM_NAMES)) {
++		int ret = system_heap_add_qcom_names();
++
++		if (ret)
++			return ret;
++	}
++
+ 	if (IS_ENABLED(CONFIG_HIGHMEM) ||
+ 	    !IS_ENABLED(CONFIG_DMABUF_HEAPS_SYSTEM_CC_SHARED) ||
+ 	    !cc_platform_has(CC_ATTR_MEM_ENCRYPT))
