@@ -1,5 +1,5 @@
 #!/bin/sh
-# houji 7.3 诊断 initramfs：检查硬件并导出日志。唯一访问的手机分区是 modem（只读，用于加载 ADSP 固件）。
+# houji 7.3 诊断 initramfs：检查硬件并导出日志。唯一访问的手机分区是 modem（只读，用于加载 ADSP 和 Wi-Fi 固件）。
 export PATH=/bin:/sbin
 /bin/busybox mkdir -p /proc /sys /dev /run /tmp /config /mnt
 /bin/busybox --install -s /bin
@@ -32,12 +32,14 @@ summary() {
         echo "$l"
     done
     echo "=== pci"; for d in /sys/bus/pci/devices/*; do [ -e "$d/vendor" ] && echo "${d##*/} $(cat $d/vendor) $(cat $d/device)"; done
+    echo "=== net"; for i in /sys/class/net/*; do [ -e "$i/phy80211" ] && echo "${i##*/} $(cat $i/phy80211/name) $(cat $i/operstate)"; done
     echo "=== deferred probe"; cat /sys/kernel/debug/devices_deferred 2>/dev/null
 }
 report() {
     summary
     echo "=== cmdline"; cat /proc/cmdline
     echo "=== partitions"; cat /proc/partitions
+    echo "=== wifi firmware files"; ls -l /modem/image/kiwi 2>/dev/null
     echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
     echo "=== iomem"; cat /proc/iomem
     echo "=== regulators"; cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
@@ -56,6 +58,11 @@ make_disk() { # 内存中的 FAT 小盘，只装报告
     umount /mnt
 }
 
+wifi_up() { # 只加载固件并注册网卡，不扫描、不联网
+    [ -e /run/fw/ath12k/WCN7850/hw2.0/board.bin ] || { echo "wifi board data missing"; return; }
+    for f in amss m3 regdb; do [ -f /run/fw/ath12k/WCN7850/hw2.0/$f.bin ] || { echo "wifi $f missing"; return; }; done
+    modprobe ath12k_wifi7 && echo "wifi driver loaded" || echo "wifi driver FAILED"
+}
 partition() { # 分区名 -> 设备节点
     for u in /sys/class/block/*/uevent; do
         grep -qx "PARTNAME=$1" "$u" && { u=${u%/uevent}; echo "/dev/${u##*/}"; return 0; }
@@ -69,15 +76,19 @@ bringup() {
     part=$(partition modem$slot) || { echo "modem$slot not found"; return; }
     mkdir -p /modem; mount -t vfat -o ro "$part" /modem || { echo "cannot mount modem$slot"; return; }
     [ -f /modem/image/adsp.mdt ] || { echo "adsp.mdt missing in modem$slot"; return; }
-    echo /modem/image >/sys/module/firmware_class/parameters/path
+    # 固件全部取自本机 modem 分区；按主线驱动期望的文件名建立链接
+    w=/run/fw/ath12k/WCN7850/hw2.0; mkdir -p $w; ln -sf /modem/image/* /run/fw/
+    k=/modem/image/kiwi; ln -sf $k/amss20.bin $w/amss.bin; ln -sf $k/phy_ucode20.elf $w/m3.bin; ln -sf $k/regdb_xiaomi.bin $w/regdb.bin
+    for b in bd_n3cn.elf bd_n3.elf bd_n3gl.elf; do [ -f $k/$b ] && { ln -sf $k/$b $w/board.bin; echo "wifi board data: $b"; break; }; done
+    echo /run/fw >/sys/module/firmware_class/parameters/path
     modprobe qcom_battmgr || echo "battery module FAILED"
     modprobe qcom_q6v5_pas && echo "adsp firmware from modem$slot" || echo "adsp module FAILED"
 }
 
 if [ "$model" != "Xiaomi 14" ]; then
     # QEMU 自检
-    modprobe pci-pwrctrl-pwrseq; modprobe qcom_battmgr; modprobe qcom_q6v5_pas
-    [ "$(grep -cE '^(pci_pwrctrl_pwrseq|qcom_battmgr|qcom_q6v5_pas) ' /proc/modules)" = 3 ] && echo "HOUJI-INIT: modules ok"
+    modprobe pci-pwrctrl-pwrseq; modprobe qcom_battmgr; modprobe qcom_q6v5_pas; modprobe ath12k_wifi7
+    [ "$(grep -cE '^(pci_pwrctrl_pwrseq|qcom_battmgr|qcom_q6v5_pas|ath12k_wifi7) ' /proc/modules)" = 4 ] && echo "HOUJI-INIT: modules ok"
     summary
     make_disk && mount -t vfat -o loop,ro /tmp/disk.img /mnt && grep -q '=== dmesg' /mnt/report.txt && echo "HOUJI-INIT: report disk ok"
     [ "$(echo 'a serialno=abc b 01:23:45:67:89:ab' | redact)" = 'a serialno=REDACTED b xx:xx:xx:xx:xx:xx' ] && echo "HOUJI-INIT: redact ok"
@@ -113,11 +124,11 @@ usb_start() { # disk | serial
 screen() {
     printf '\033[2J\033[H'
     echo "=================================================="; echo " Xiaomi 14 / Linux $(uname -r)"; echo " HOUJI-INIT: READY    uptime $(cut -d. -f1 /proc/uptime)s"
-    echo "=================================================="; summary | cut -c1-72 | head -58
+    echo "=================================================="; summary | cut -c1-72 | head -62
     echo "=== last errors"; dmesg -r | grep -E '^<[0-3]>' | sed 's/^<.>//' | tail -8 | cut -c1-72
     echo "--------------------------------------------------"; echo " USB mode: ${mode:-preparing}"
     case $mode in
-        disk) echo " PC: open the HOUJI73 drive, send report.txt"; echo " Volume Up: switch to serial (COM) mode";;
+        disk) echo " PC: wait until the drive reconnects once, then copy report.txt"; echo " Volume Up: switch to serial (COM) mode";;
         serial) echo " PC: open the new COM port, press Enter"; echo " Volume Up: refresh report, back to drive mode";;
     esac
     echo " Exit: hold Power + Volume Down -> fastboot"
@@ -133,6 +144,12 @@ mode=; n=0; shpid=; screen; watch_key
 while :; do
     # 等 UFS 分区就绪并先显示一次基础状态，再启动 ADSP
     if [ $n -eq 8 ]; then bringup >/tmp/bringup.log 2>&1; screen; fi
+    # ADSP 稳定后再启动 Wi-Fi，两者出错时容易区分
+    if [ $n -eq 22 ] && [ -d /run/fw ]; then wifi_up >>/tmp/bringup.log 2>&1; screen; fi
+    # 第一次被电脑识别 8 秒后更新一次报告（会重新弹出 U 盘），让报告包含插电状态
+    if [ "$mode" = disk ] && [ -z "$refreshed" ] && [ "$(cat /sys/class/udc/*/state 2>/dev/null)" = configured ]; then
+        seen=$((${seen:-0}+1)); [ $seen -ge 8 ] && { refreshed=1; make_disk && usb_start disk; screen; }
+    fi
     # 等 40 秒让延迟探测的驱动就绪，再生成报告
     if [ -z "$mode" ] && [ $n -ge 40 ] && [ $((n % 5)) -eq 0 ]; then make_disk && usb_start disk && mode=disk; screen; fi
     if [ -e /tmp/key ]; then

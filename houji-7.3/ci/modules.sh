@@ -2,7 +2,7 @@
 # 把诊断环境需要的模块及其依赖追加到 initramfs。用法：modules.sh <modules.tar.zst> <initramfs.cpio.gz>
 set -euo pipefail
 tarball=$(realpath "$1"); rd=$(realpath "$2"); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-want=(qcom_q6v5_pas qcom_battmgr pci-pwrctrl-pwrseq)
+want=(qcom_q6v5_pas qcom_battmgr pci-pwrctrl-pwrseq ath12k_wifi7)
 mkdir "$w/all" "$w/root"; tar --zstd -xf "$tarball" -C "$w/all"; rel=$(ls "$w/all/lib/modules"); src="$w/all/lib/modules/$rel"; dst="$w/root/lib/modules/$rel"
 for m in "${want[@]}"; do
   line=$(grep -E "(^|/)${m//-/[-_]}\.ko:" "$src/modules.dep") || { echo "::error::缺少模块 $m"; exit 1; }
