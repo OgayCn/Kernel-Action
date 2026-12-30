@@ -10,10 +10,10 @@ P=/sys/module/ufshcd_core/parameters
 grep -qs 'HOUJI-ATTEMPT' /sys/fs/pstore/* && { echo "HOUJI-ATTEMPT already made" >/dev/kmsg; diag "previous HyperOS attempt found, logs are in pstore"; }
 [ "$(cat $P/houji_overlay 2>/dev/null)" = Y ] || diag "storage protection is not active"
 [ -x /init ] || diag "stock init missing"
-# init 靠这两项找到存储并走正常启动；由 ABL 追加，缺少时启动必然失败
+# init 靠它找到存储；由 ABL 追加（真机为 "soc/1d84000.ufshc"），缺少时启动必然失败。
+# 真机的 force_normal_boot 是 "0"：init 不切换到 first_stage_ramdisk，但会在其中查找 fstab。
 bc=$(cat /proc/bootconfig 2>/dev/null)
 echo "$bc" | grep -q 'androidboot.boot_devices.*soc/1d84000.ufshc' || diag "bootconfig: boot_devices is $(echo "$bc" | grep boot_devices || echo missing)"
-echo "$bc" | grep -q 'androidboot.force_normal_boot.*1' || diag "bootconfig: force_normal_boot missing"
 part() { for u in /sys/class/block/*/uevent; do grep -qx "PARTNAME=$1" "$u" && { u=${u%/uevent}; echo "${u##*/}"; return; }; done; }
 i=0; while [ -z "$(part userdata)" ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
 for n in userdata metadata; do
