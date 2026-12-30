@@ -24,7 +24,7 @@ if [ "$(cat $P/houji_overlay)" = Y ]; then
     dd if=/tmp/new of=/dev/sda bs=4096 seek=8200 count=16 conv=notrunc,fsync 2>/dev/null; drop
     rd 8200 16 | cmp -n 65536 - /tmp/new && [ "$(rd 8192 8 | tr -d '\000' | wc -c)" = 0 ] && echo "WP-TEST: write inside blank range"
     # 完整文件系统：格式化、写入、卸载、重新挂载
-    mke2fs /dev/sda >/dev/null 2>&1; drop; mount -t ext4 /dev/sda /mnt && cp /tmp/new /mnt/f && umount /mnt; drop
+    mke2fs -b 4096 /dev/sda >/dev/null 2>&1; drop; mount -t ext4 /dev/sda /mnt && cp /tmp/new /mnt/f && umount /mnt; drop
     mount -t ext4 /dev/sda /mnt && cmp /mnt/f /tmp/new && echo "WP-TEST: filesystem survives remount"; umount /mnt
     blkdiscard /dev/sda 2>/dev/null || echo "WP-TEST: discard refused"
     echo "WP-TEST: overlay uses $(cat $P/houji_overlay_used_mb) MiB"
