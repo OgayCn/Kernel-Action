@@ -44,6 +44,8 @@
 		#cooling-cells = <2>;
 
 		qcom,initial-pwrlevel = <7>;
+		/* Bring-up: start the GPU only when user space asks for it */
+		qcom,disable-wake-on-touch;
 
 		zap-shader {
 			memory-region = <&gpu_micro_code_mem>;
@@ -108,6 +110,7 @@
 		qcom,gmu-freq-table = <260000000 RPMH_REGULATOR_LEVEL_LOW_SVS>,
 				      <625000000 RPMH_REGULATOR_LEVEL_SVS>;
 		qcom,gmu-perf-ddr-bw = <3000000>;
-		qcom,ipc-core = <0x00400000 0x140000>;
+		/* Two address and two size cells, as on the upstream bus */
+		qcom,ipc-core = <0x0 0x00400000 0x0 0x140000>;
 	};
 };

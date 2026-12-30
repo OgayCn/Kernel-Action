@@ -174,9 +174,21 @@ jobs:
           bash houji-7.3/ci/agent-test/run.sh in/Image hy/ramdisk-houji.lz4
           bash houji-7.3/ci/test-ak3.sh hy busybox sh
           cp -r kp/AnyKernel3 ak2; cp houji-7.3/anykernel/anykernel.sh hy/{boot,vendor_boot,dtbo}.img hy/ramdisk-houji.lz4 ak2/
+          # 独立 GPU 诊断包：先模拟刷机，再启动手机上会组装出的 ramdisk（固件为替代文件：原校验表应不通过，换上替代文件的校验表应通过）
+          bash houji-7.3/ci/pack-gpu.sh in hy armada/build_files/vendor/mkbootimg/mkbootimg.py gp
+          GPU_RD="$PWD/gpu.rd" bash houji-7.3/ci/test-ak3.sh gp busybox sh
+          mkdir -p seg/houji; cp gpu.rd.sha256 seg/houji/fw.sha256; { cat gpu.rd; (cd seg && find houji | cpio -o -H newc -R 0:0 --quiet); } > gpu-ok.rd
+          bash houji-7.3/ci/qemu.sh in/Image gpu.rd cortex-a76 gpu-diag.log > /dev/null & a=$!
+          bash houji-7.3/ci/qemu.sh in/Image gpu-ok.rd cortex-a76 gpu-ok.log & b=$!; wait $a || { tail -80 gpu-diag.log; exit 1; }; wait $b
+          grep -q 'HOUJI-INIT: gpu firmware ok state ready' gpu-ok.log
+          for want in 'gpu firmware BAD state done' 'gpu driver loads' 'gpu test without a GPU returns 1' 'gpu marks ok'; do grep -q "HOUJI-INIT: $want" gpu-diag.log || { echo "::error::GPU 诊断缺少: $want"; exit 1; }; done
+          for f in gen70900_sqe.fw gmu_gen70900.bin gen70900_zap.mbn; do grep -q "^$f: FAILED" gpu-diag.log || { echo "::error::固件没有解包: $f"; exit 1; }; done
+          cp -r kp/AnyKernel3 ak3; cp houji-7.3/anykernel/anykernel.sh gp/* ak3/
           V="$(cat in/release.txt)-${GITHUB_SHA::8}"; mkdir dist
           (cd ak && zip -qr9 "../dist/houji-$V-AK3-TEST.zip" .)
           (cd ak2 && zip -qr9 "../dist/houji-$V-HYPEROS-ATTEMPT.zip" .)
+          (cd ak3 && zip -qr9 "../dist/houji-$V-GPU-DIAG.zip" .)
+          cp hy/sm8650-xiaomi-houji-kgsl-final.dtb dist/
           cp in/{modules.tar.zst,kernel.config,images.json,sm8650-xiaomi-houji.dtb} houji-7.3/README.md dist/
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/upload-artifact@v6

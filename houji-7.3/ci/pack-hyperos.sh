@@ -25,4 +25,4 @@ c='rdinit=/houji/start console=tty0 consoleblank=0 fbcon=font:TER16x32 loglevel=
 python3 "$mk" --header_version 4 --kernel "$in/Image" --cmdline "$c" --os_version 14.0.0 --os_patch_level "$BOOT_PATCH_LEVEL" --output "$out/boot.img"
 python3 "$mk" --header_version 4 --dtb "$w/dtb" --pagesize 4096 --base 0 --kernel_offset 32768 --ramdisk_offset 16777216 --dtb_offset 32505856 --tags_offset 256 \
   --vendor_cmdline bootconfig --vendor_bootconfig "$w/bootconfig" --vendor_boot "$out/vendor_boot.img"
-cp "$dtbo" "$out/dtbo.img"; ls -l "$out"
+cp "$w/dtb" "$out/sm8650-xiaomi-houji-kgsl-final.dtb"; cp "$dtbo" "$out/dtbo.img"; ls -l "$out"

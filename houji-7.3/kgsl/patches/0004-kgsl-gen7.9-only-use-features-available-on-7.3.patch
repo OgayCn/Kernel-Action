@@ -3,7 +3,7 @@ Subject: [PATCH] kgsl: gen7.9: only use features available on 7.3
 See the comment.
 ---
 diff --git a/adreno-gpulist.h b/adreno-gpulist.h
-index a7f31a1..e0c5ae1 100644
+index a7f31a1..5d6635c 100644
 --- a/adreno-gpulist.h
 +++ b/adreno-gpulist.h
 @@ -2674,10 +2674,13 @@ static const struct adreno_gen7_core adreno_gpu_core_gen7_9_0 = {
@@ -23,20 +23,24 @@ index a7f31a1..e0c5ae1 100644
  			ADRENO_GMU_WARMBOOT | ADRENO_GMU_AB,
  		.gpudev = &adreno_gen7_9_0_hwsched_gpudev.base,
  		.perfcounters = &adreno_gen7_9_0_perfcounters,
-@@ -2713,10 +2716,13 @@ static const struct adreno_gen7_core adreno_gpu_core_gen7_9_1 = {
+@@ -2713,10 +2716,16 @@ static const struct adreno_gen7_core adreno_gpu_core_gen7_9_1 = {
  		DEFINE_ADRENO_REV(ADRENO_REV_GEN7_9_1,
  				  UINT_MAX, UINT_MAX, UINT_MAX, ANY_ID),
  		.compatible = "qcom,adreno-gpu-gen7-9-1",
+-		.features = ADRENO_APRIV | ADRENO_IOCOHERENT | ADRENO_AQE |
+-			ADRENO_CONTENT_PROTECTION | ADRENO_LPAC | ADRENO_IFPC |
+-			ADRENO_L3_VOTE | ADRENO_BCL | ADRENO_DMS |
+-			ADRENO_HW_FENCE | ADRENO_PREEMPTION | ADRENO_ACD |
 +		/*
 +		 * Not offered on 7.3: protected buffers, LPAC, L3 votes and
 +		 * hardware fences need vendor drivers. BCL and ACD only tune
 +		 * power and stay off for bring-up.
++		 *
++		 * Preemption needs a protected save record and upstream only
++		 * runs AQE together with preemption, so both wait as well.
 +		 */
- 		.features = ADRENO_APRIV | ADRENO_IOCOHERENT | ADRENO_AQE |
--			ADRENO_CONTENT_PROTECTION | ADRENO_LPAC | ADRENO_IFPC |
--			ADRENO_L3_VOTE | ADRENO_BCL | ADRENO_DMS |
--			ADRENO_HW_FENCE | ADRENO_PREEMPTION | ADRENO_ACD |
-+			ADRENO_IFPC | ADRENO_DMS | ADRENO_PREEMPTION |
++		.features = ADRENO_APRIV | ADRENO_IOCOHERENT |
++			ADRENO_IFPC | ADRENO_DMS |
  			ADRENO_GMU_WARMBOOT | ADRENO_GMU_AB,
  		.gpudev = &adreno_gen7_9_0_hwsched_gpudev.base,
  		.perfcounters = &adreno_gen7_9_0_perfcounters,

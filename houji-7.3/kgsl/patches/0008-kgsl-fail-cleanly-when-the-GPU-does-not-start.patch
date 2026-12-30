@@ -1,0 +1,554 @@
+Subject: [PATCH] kgsl: fail cleanly when the GPU does not start
+
+- No silent NOMMU fallback after an IOMMU error.
+- Stop on power, clock, TTBR0 and global mapping errors.
+- Keep interrupts off until the driver enables them; they used to be live
+  for a moment before the handler data was set up.
+- Halt a running GMU before clearing its memory and cutting its power.
+---
+diff --git a/adreno_gen7_gmu.c b/adreno_gen7_gmu.c
+index 0b8aaf0..743e471 100644
+--- a/adreno_gen7_gmu.c
++++ b/adreno_gen7_gmu.c
+@@ -1206,8 +1206,8 @@ static void gen7_gmu_pwrctrl_suspend(struct adreno_device *adreno_dev)
+ 	 * Switch gx gdsc control from GMU to CPU force non-zero reference
+ 	 * count in clk driver so next disable call will turn off the GDSC
+ 	 */
+-	kgsl_pwrctrl_enable_gx_gdsc(device);
+-	kgsl_pwrctrl_disable_gx_gdsc(device);
++	if (!kgsl_pwrctrl_enable_gx_gdsc(device))
++		kgsl_pwrctrl_disable_gx_gdsc(device);
+ 
+ 	if (gen7_gmu_gx_is_on(adreno_dev))
+ 		dev_err(GMU_PDEV_DEV(device), "gx is stuck on\n");
+@@ -2149,7 +2149,7 @@ error:
+ int gen7_halt_gbif(struct adreno_device *adreno_dev)
+ {
+ 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+-	int ret;
++	int ret, axi;
+ 
+ 	/* Halt new client requests */
+ 	kgsl_regwrite(device, GEN7_GBIF_HALT, GEN7_GBIF_CLIENT_HALT_MASK);
+@@ -2158,13 +2158,13 @@ int gen7_halt_gbif(struct adreno_device *adreno_dev)
+ 
+ 	/* Halt all AXI requests */
+ 	kgsl_regwrite(device, GEN7_GBIF_HALT, GEN7_GBIF_ARB_HALT_MASK);
+-	ret = adreno_wait_for_halt_ack(device,
++	axi = adreno_wait_for_halt_ack(device,
+ 		GEN7_GBIF_HALT_ACK, GEN7_GBIF_ARB_HALT_MASK);
+ 
+ 	/* De-assert the halts */
+ 	kgsl_regwrite(device, GEN7_GBIF_HALT, 0x0);
+ 
+-	return ret;
++	return ret ? ret : axi;
+ }
+ 
+ static int gen7_gmu_power_off(struct adreno_device *adreno_dev)
+diff --git a/adreno_gen7_hwsched.c b/adreno_gen7_hwsched.c
+index 1be2000..3e3afdf 100644
+--- a/adreno_gen7_hwsched.c
++++ b/adreno_gen7_hwsched.c
+@@ -272,12 +272,14 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ err:
+ 	gen7_gmu_irq_disable(adreno_dev);
+ 
+-	if (device->gmu_fault) {
+-		gen7_hwsched_gmu_suspend(adreno_dev, false);
+-		return ret;
+-	}
+-
+-	adreno_hwsched_reset_hfi_mem(adreno_dev);
++	/*
++	 * The GMU is out of reset here. Always halt it and its bus traffic
++	 * before its memory is cleared and the power is cut, not only when a
++	 * fault was flagged.
++	 */
++	gen7_hwsched_gmu_suspend(adreno_dev, !device->gmu_fault);
++	icc_set_bw(pwr->icc_path, 0, 0);
++	return ret;
+ 
+ clks_gdsc_off:
+ 	gmu_core_disable_clks(device);
+@@ -352,12 +354,9 @@ static int gen7_hwsched_gmu_boot(struct adreno_device *adreno_dev)
+ err:
+ 	gen7_gmu_irq_disable(adreno_dev);
+ 
+-	if (device->gmu_fault) {
+-		gen7_hwsched_gmu_suspend(adreno_dev, false);
+-		return ret;
+-	}
+-
+-	adreno_hwsched_reset_hfi_mem(adreno_dev);
++	/* As above: halt the running GMU first */
++	gen7_hwsched_gmu_suspend(adreno_dev, !device->gmu_fault);
++	return ret;
+ 
+ clks_gdsc_off:
+ 	gmu_core_disable_clks(device);
+@@ -402,10 +401,12 @@ static int gen7_hwsched_notify_slumber(struct adreno_device *adreno_dev)
+ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
+ {
+ 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+-	int ret = 0;
++	int ret = 0, halt;
+ 
+-	if (device->gmu_fault)
++	if (device->gmu_fault) {
++		ret = -EIO;
+ 		goto error;
++	}
+ 
+ 	/* Wait for the lowest idle level we requested */
+ 	ret = gen7_gmu_wait_for_lowest_idle(adreno_dev);
+@@ -425,7 +426,9 @@ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
+ 	gmu_core_rdpm_mx_freq_update(device, 0);
+ 
+ 	/* Now that we are done with GMU and GPU, Clear the GBIF */
+-	ret = gen7_halt_gbif(adreno_dev);
++	halt = gen7_halt_gbif(adreno_dev);
++	if (!ret)
++		ret = halt;
+ 
+ 	gen7_gmu_irq_disable(adreno_dev);
+ 
+@@ -536,8 +539,14 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+ err:
+ 	gen7_gmu_oob_clear(device, oob_gpu);
+ 
+-	if (ret)
++	if (ret && !test_bit(GMU_PRIV_FIRST_BOOT_DONE, &to_gen7_gmu(adreno_dev)->flags)) {
++		/* The regular sequence does not halt the GMU before the first boot is done */
++		gen7_gmu_irq_disable(adreno_dev);
++		gen7_hwsched_hfi_stop(adreno_dev);
++		gen7_hwsched_gmu_suspend(adreno_dev, !device->gmu_fault);
++	} else if (ret) {
+ 		gen7_hwsched_gmu_power_off(adreno_dev);
++	}
+ 
+ 	return ret;
+ }
+diff --git a/kgsl.c b/kgsl.c
+index 42c25a6..c035ceb 100644
+--- a/kgsl.c
++++ b/kgsl.c
+@@ -1525,7 +1525,7 @@ static int kgsl_open(struct inode *inodep, struct file *filep)
+ 		return -ENODEV;
+ 	}
+ 
+-	result = pm_runtime_get_sync(&device->pdev->dev);
++	result = pm_runtime_resume_and_get(&device->pdev->dev);
+ 	if (result < 0) {
+ 		dev_err(device->dev,
+ 			     "Runtime PM: Unable to wake up the device, rc = %d\n",
+@@ -5229,7 +5229,7 @@ int kgsl_request_irq(struct platform_device *pdev, const  char *name,
+ 	if (num < 0)
+ 		return num;
+ 
+-	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH,
++	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
+ 		name, data);
+ 
+ 	if (ret) {
+@@ -5238,7 +5238,7 @@ int kgsl_request_irq(struct platform_device *pdev, const  char *name,
+ 		return ret;
+ 	}
+ 
+-	disable_irq(num);
++	/* Enabled once the hardware is powered and the handler data is ready */
+ 	return num;
+ }
+ 
+@@ -5250,7 +5250,7 @@ int kgsl_request_irq_optional(struct platform_device *pdev, const  char *name,
+ 	if (num < 0)
+ 		return num;
+ 
+-	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH,
++	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
+ 		name, data);
+ 
+ 	if (ret) {
+@@ -5259,7 +5259,7 @@ int kgsl_request_irq_optional(struct platform_device *pdev, const  char *name,
+ 		return ret;
+ 	}
+ 
+-	disable_irq(num);
++	/* Enabled once the hardware is powered and the handler data is ready */
+ 	return num;
+ }
+ 
+diff --git a/kgsl_iommu.c b/kgsl_iommu.c
+index 41ea0d4..16e495b 100644
+--- a/kgsl_iommu.c
++++ b/kgsl_iommu.c
+@@ -867,18 +867,32 @@ static int kgsl_iommu_reserve_global_gpuaddr(struct kgsl_mmu *mmu,
+ 	return 0;
+ }
+ 
+-static void kgsl_iommu_map_global(struct kgsl_mmu *mmu,
++static int kgsl_iommu_map_global(struct kgsl_mmu *mmu,
+ 		struct kgsl_memdesc *memdesc, u32 padding)
+ {
++	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
++	bool reserved = false;
++	int ret;
++
+ 	if (!memdesc->gpuaddr) {
+-		if (kgsl_iommu_reserve_global_gpuaddr(mmu, memdesc, padding))
+-			return;
++		ret = kgsl_iommu_reserve_global_gpuaddr(mmu, memdesc, padding);
++		if (ret)
++			return ret;
++		reserved = true;
+ 	}
+ 
+ 	if (memdesc->flags & KGSL_MEMFLAGS_SECURE)
+-		kgsl_iommu_secure_map(mmu->securepagetable, memdesc);
+-	else
+-		kgsl_iommu_default_map(mmu->defaultpagetable, memdesc);
++		return kgsl_iommu_secure_map(mmu->securepagetable, memdesc);
++
++	ret = kgsl_iommu_default_map(mmu->defaultpagetable, memdesc);
++	if (ret && reserved) {
++		bitmap_clear(device->global_map,
++			(memdesc->gpuaddr - mmu->defaultpagetable->global_base) >> PAGE_SHIFT,
++			(memdesc->size + padding) >> PAGE_SHIFT);
++		memdesc->gpuaddr = 0;
++	}
++
++	return ret;
+ }
+ 
+ /* Print the mem entry for the pagefault debugging */
+@@ -1341,19 +1355,37 @@ static void kgsl_iommu_disable_clk(struct kgsl_mmu *mmu)
+  * kgsl_iommu_enable_clk - Enable iommu clocks
+  * Enable all the IOMMU clocks
+  */
+-static void kgsl_iommu_enable_clk(struct kgsl_mmu *mmu)
++static int kgsl_iommu_enable_clk(struct kgsl_mmu *mmu)
+ {
+ 	struct kgsl_iommu *iommu = &mmu->iommu;
++	int ret;
+ 
+-	if (!IS_ERR_OR_NULL(iommu->cx_regulator))
+-		WARN_ON(regulator_enable(iommu->cx_regulator));
++	if (!IS_ERR_OR_NULL(iommu->cx_regulator)) {
++		ret = regulator_enable(iommu->cx_regulator);
++		if (WARN_ON(ret))
++			return ret;
++	}
+ 
+-	if (pm_runtime_enabled(&iommu->pdev->dev))
+-		WARN_ON(pm_runtime_resume_and_get(&iommu->pdev->dev));
++	if (pm_runtime_enabled(&iommu->pdev->dev)) {
++		ret = pm_runtime_resume_and_get(&iommu->pdev->dev);
++		if (WARN_ON(ret))
++			goto err_regulator;
++	}
+ 
+-	WARN_ON(clk_bulk_prepare_enable(iommu->num_clks, iommu->clks));
++	ret = clk_bulk_prepare_enable(iommu->num_clks, iommu->clks);
++	if (WARN_ON(ret))
++		goto err_pm;
+ 
+ 	atomic_inc(&iommu->clk_enable_count);
++	return 0;
++
++err_pm:
++	if (pm_runtime_enabled(&iommu->pdev->dev))
++		pm_runtime_put_sync(&iommu->pdev->dev);
++err_regulator:
++	if (!IS_ERR_OR_NULL(iommu->cx_regulator))
++		regulator_disable(iommu->cx_regulator);
++	return ret;
+ }
+ 
+ /* kgsl_iommu_get_ttbr0 - Get TTBR0 setting for a pagetable */
+@@ -1366,21 +1398,26 @@ static u64 kgsl_iommu_get_ttbr0(struct kgsl_pagetable *pagetable)
+ }
+ 
+ /* Set TTBR0 for the given context with the specific configuration */
+-static void kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
++static int kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
+ 		struct kgsl_mmu *mmu, const struct io_pgtable_cfg *pgtbl_cfg)
+ {
+ 	struct adreno_smmu_priv *adreno_smmu;
++	int ret;
+ 
+ 	/* Quietly return if the context doesn't have a domain */
+ 	if (!context->domain)
+-		return;
++		return 0;
+ 
+ 	adreno_smmu = dev_get_drvdata(&context->pdev->dev);
+ 
+ 	/* Enable CX and clocks before we call into SMMU to setup registers */
+-	kgsl_iommu_enable_clk(mmu);
+-	adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, pgtbl_cfg);
++	ret = kgsl_iommu_enable_clk(mmu);
++	if (ret)
++		return ret;
++
++	ret = adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, pgtbl_cfg);
+ 	kgsl_iommu_disable_clk(mmu);
++	return ret;
+ }
+ 
+ static int kgsl_iommu_get_context_bank(struct kgsl_pagetable *pt, struct kgsl_context *context)
+@@ -1833,7 +1870,8 @@ static bool _ctx_terminated_on_fault(struct kgsl_mmu *mmu, struct kgsl_iommu_con
+ 		!test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &mmu->pfpolicy))
+ 		return false;
+ 
+-	kgsl_iommu_enable_clk(mmu);
++	if (kgsl_iommu_enable_clk(mmu))
++		return false;
+ 
+ 	fsr = KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_FSR);
+ 
+@@ -1866,8 +1904,11 @@ static bool kgsl_iommu_ctx_terminated_on_fault(struct kgsl_mmu *mmu)
+ static int kgsl_iommu_start(struct kgsl_mmu *mmu)
+ {
+ 	struct kgsl_iommu *iommu = &mmu->iommu;
++	int ret;
+ 
+-	kgsl_iommu_enable_clk(mmu);
++	ret = kgsl_iommu_enable_clk(mmu);
++	if (ret)
++		return ret;
+ 
+ 	/* Set the following registers only when the MMU type is QSMMU */
+ 	if (mmu->subtype != KGSL_IOMMU_SMMU_V500) {
+@@ -1914,7 +1955,9 @@ static void kgsl_iommu_context_clear_fsr(struct kgsl_mmu *mmu, struct kgsl_iommu
+ 	if (ctx->stalled_on_fault || _ctx_terminated_on_fault(mmu, ctx)) {
+ 		struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
+ 
+-		kgsl_iommu_enable_clk(mmu);
++		/* Leave the fault pending if the registers are out of reach */
++		if (kgsl_iommu_enable_clk(mmu))
++			return;
+ 
+ 		dev_err_ratelimited(device->dev, "Clearing pagefault bits in FSR\n");
+ 
+@@ -2034,7 +2077,8 @@ kgsl_iommu_get_current_ttbr0(struct kgsl_mmu *mmu, struct kgsl_context *context)
+ 	if (ctx->cb_num < 0)
+ 		return 0;
+ 
+-	kgsl_iommu_enable_clk(mmu);
++	if (kgsl_iommu_enable_clk(mmu))
++		return 0;
+ 	val = KGSL_IOMMU_GET_CTX_REG_Q(ctx, KGSL_IOMMU_CTX_TTBR0);
+ 	kgsl_iommu_disable_clk(mmu);
+ 	return val;
+@@ -2060,7 +2104,9 @@ static int kgsl_iommu_set_pf_policy_ctxt(struct kgsl_mmu *mmu,
+ 	if (cur == new)
+ 		return 0;
+ 
+-	kgsl_iommu_enable_clk(mmu);
++	cur = kgsl_iommu_enable_clk(mmu);
++	if (cur)
++		return cur;
+ 
+ 	kgsl_iommu_configure_gpu_sctlr(mmu, pf_policy, &iommu->user_context);
+ 	if (iommu->lpac_context.domain)
+@@ -2547,7 +2593,12 @@ static struct iommu_domain *kgsl_iommu_domain_alloc(struct device *dev)
+ 	struct iommu_domain *domain = iommu_paging_domain_alloc(dev);
+ 
+ 	/* Callers only check for NULL. */
+-	return IS_ERR(domain) ? NULL : domain;
++	if (IS_ERR(domain)) {
++		dev_err(dev, "Unable to allocate a domain: %pe\n", domain);
++		return NULL;
++	}
++
++	return domain;
+ }
+ #else
+ static struct iommu_domain *kgsl_iommu_domain_alloc(struct device *dev)
+@@ -2676,13 +2727,17 @@ static int iommu_probe_user_context(struct kgsl_device *device,
+ 	pt = to_iommu_pt(mmu->defaultpagetable);
+ 
+ 	/* Enable TTBR0 on the default and LPAC contexts */
+-	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->info.cfg);
++	ret = kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->info.cfg);
++	if (ret)
++		goto err;
+ 
+ 	ret = kgsl_set_smmu_aperture(device, &iommu->user_context);
+ 	if (ret)
+ 		goto err;
+ 
+-	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, &pt->info.cfg);
++	ret = kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, &pt->info.cfg);
++	if (ret)
++		goto err;
+ 
+ 	ret = kgsl_set_smmu_lpac_aperture(device, &iommu->lpac_context);
+ 	if (ret < 0)
+@@ -2963,9 +3018,12 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
+ 
+ 			kgsl_iommu_secure_map(mmu->securepagetable,
+ 				&md->memdesc);
+-		} else
+-			kgsl_iommu_default_map(mmu->defaultpagetable,
++		} else {
++			ret = kgsl_iommu_default_map(mmu->defaultpagetable,
+ 				&md->memdesc);
++			if (ret)
++				goto err_context;
++		}
+ 	}
+ 
+ 	/* QDSS is supported only when QCOM_KGSL_QDSS_STM is enabled */
+@@ -2998,6 +3056,13 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
+ 
+ 	return 0;
+ 
++err_context:
++	kgsl_mmu_putpagetable(mmu->defaultpagetable);
++	mmu->defaultpagetable = NULL;
++	/* The page table is torn down by a worker */
++	flush_workqueue(kgsl_driver.workqueue);
++	kgsl_iommu_detach_context(&iommu->lpac_context);
++	kgsl_iommu_detach_context(&iommu->user_context);
+ err:
+ 	if (pm_runtime_enabled(&pdev->dev))
+ 		pm_runtime_disable(&pdev->dev);
+diff --git a/kgsl_mmu.c b/kgsl_mmu.c
+index cb4e1ed..ea23643 100644
+--- a/kgsl_mmu.c
++++ b/kgsl_mmu.c
+@@ -510,13 +510,16 @@ int kgsl_mmu_reserve_global_gpuaddr(struct kgsl_device *device,
+ 	return -EINVAL;
+ }
+ 
+-void kgsl_mmu_map_global(struct kgsl_device *device,
++int kgsl_mmu_map_global(struct kgsl_device *device,
+ 		struct kgsl_memdesc *memdesc, u32 padding)
+ {
+ 	struct kgsl_mmu *mmu = &(device->mmu);
+ 
+ 	if (MMU_OP_VALID(mmu, mmu_map_global))
+-		mmu->mmu_ops->mmu_map_global(mmu, memdesc, padding);
++		return mmu->mmu_ops->mmu_map_global(mmu, memdesc, padding);
++
++	/* Mapped later, when the IOMMU is bound */
++	return 0;
+ }
+ 
+ int kgsl_mmu_pagetable_get_context_bank(struct kgsl_pagetable *pagetable,
+@@ -618,7 +621,7 @@ static struct kgsl_pagetable *nommu_getpagetable(struct kgsl_mmu *mmu,
+ 	return pagetable;
+ }
+ 
+-static struct kgsl_mmu_ops kgsl_nommu_ops = {
++static struct kgsl_mmu_ops kgsl_nommu_ops __maybe_unused = {
+ 	.mmu_getpagetable = nommu_getpagetable,
+ };
+ 
+@@ -649,18 +652,16 @@ static int kgsl_mmu_bind(struct device *dev, struct device *master, void *data)
+ 	struct kgsl_mmu *mmu = &device->mmu;
+ 	int ret;
+ 
+-	/*
+-	 * Try to bind the IOMMU and if it doesn't exist for some reason
+-	 * go for the NOMMU option instead
+-	 */
++	/* Never fall back to physical addresses: GPU user space needs the MMU */
+ 	ret = kgsl_iommu_bind(device, to_platform_device(dev));
++	if (ret) {
++		mmu->mmu_ops = NULL;
++		mmu->type = KGSL_MMU_TYPE_NONE;
++		clear_bit(KGSL_MMU_PAGED, &mmu->features);
++		dev_err_probe(dev, ret, "Unable to set up the IOMMU\n");
++	}
+ 
+-	if (!ret || ret == -EPROBE_DEFER)
+-		return ret;
+-
+-	mmu->mmu_ops = &kgsl_nommu_ops;
+-	mmu->type = KGSL_MMU_TYPE_NONE;
+-	return 0;
++	return ret;
+ }
+ 
+ static void kgsl_mmu_unbind(struct device *dev, struct device *master,
+diff --git a/kgsl_mmu.h b/kgsl_mmu.h
+index e40913a..4538cc5 100644
+--- a/kgsl_mmu.h
++++ b/kgsl_mmu.h
+@@ -112,13 +112,13 @@ struct kgsl_mmu_ops {
+ 	uint64_t (*mmu_get_current_ttbr0)(struct kgsl_mmu *mmu, struct kgsl_context *context);
+ 	void (*mmu_pagefault_resume)(struct kgsl_mmu *mmu, bool terminate);
+ 	void (*mmu_clear_fsr)(struct kgsl_mmu *mmu);
+-	void (*mmu_enable_clk)(struct kgsl_mmu *mmu);
++	int (*mmu_enable_clk)(struct kgsl_mmu *mmu);
+ 	void (*mmu_disable_clk)(struct kgsl_mmu *mmu);
+ 	int (*mmu_set_pf_policy)(struct kgsl_mmu *mmu, unsigned long pf_policy);
+ 	int (*mmu_init_pt)(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt);
+ 	struct kgsl_pagetable * (*mmu_getpagetable)(struct kgsl_mmu *mmu,
+ 			unsigned long name);
+-	void (*mmu_map_global)(struct kgsl_mmu *mmu,
++	int (*mmu_map_global)(struct kgsl_mmu *mmu,
+ 		struct kgsl_memdesc *memdesc, u32 padding);
+ 	int (*mmu_reserve_global_gpuaddr)(struct kgsl_mmu *mmu, struct kgsl_memdesc *memdesc,
+ 			u32 padding);
+@@ -323,10 +323,12 @@ static inline struct kgsl_pagetable *kgsl_mmu_getpagetable(struct kgsl_mmu *mmu,
+ 	return NULL;
+ }
+ 
+-static inline void kgsl_mmu_enable_clk(struct kgsl_mmu *mmu)
++static inline int kgsl_mmu_enable_clk(struct kgsl_mmu *mmu)
+ {
+ 	if (MMU_OP_VALID(mmu, mmu_enable_clk))
+-		mmu->mmu_ops->mmu_enable_clk(mmu);
++		return mmu->mmu_ops->mmu_enable_clk(mmu);
++
++	return 0;
+ }
+ 
+ static inline void kgsl_mmu_disable_clk(struct kgsl_mmu *mmu)
+@@ -402,7 +404,7 @@ int kgsl_mmu_reserve_global_gpuaddr(struct kgsl_device *device,
+  *
+  * Map a buffer as globally accessible in all pagetable contexts
+  */
+-void kgsl_mmu_map_global(struct kgsl_device *device,
++int kgsl_mmu_map_global(struct kgsl_device *device,
+ 		struct kgsl_memdesc *memdesc, u32 padding);
+ 
+ /**
+diff --git a/kgsl_sharedmem.c b/kgsl_sharedmem.c
+index 239fda9..480d47e 100644
+--- a/kgsl_sharedmem.c
++++ b/kgsl_sharedmem.c
+@@ -2133,7 +2133,13 @@ struct kgsl_memdesc *kgsl_allocate_global_fixed(struct kgsl_device *device,
+ 	 * while the caller is holding the mutex
+ 	 */
+ 	list_add_tail(&gmd->node, &device->globals);
+-	kgsl_mmu_map_global(device, &gmd->memdesc, 0);
++	ret = kgsl_mmu_map_global(device, &gmd->memdesc, 0);
++	if (ret) {
++		list_del(&gmd->node);
++		kgsl_sharedmem_free(&gmd->memdesc);
++		kfree(gmd);
++		return ERR_PTR(ret);
++	}
+ 
+ 	return &gmd->memdesc;
+ }
+@@ -2178,7 +2184,14 @@ struct kgsl_memdesc *kgsl_alloc_map_gpu_global(struct kgsl_device *device,
+ 	 */
+ 	list_add_tail(&md->node, &device->globals);
+ 
+-	kgsl_mmu_map_global(device, &md->memdesc, padding);
++	ret = kgsl_mmu_map_global(device, &md->memdesc, padding);
++	if (ret) {
++		dev_err(device->dev, "Unable to map %s: %d\n", name, ret);
++		list_del(&md->node);
++		kgsl_sharedmem_free(&md->memdesc);
++		kfree(md);
++		return ERR_PTR(ret);
++	}
+ 	kgsl_trace_gpu_mem_total(device, md->memdesc.size);
+ 
+ 	return &md->memdesc;

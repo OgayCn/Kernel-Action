@@ -1,0 +1,53 @@
+Subject: [PATCH] kgsl: report GMU memory requests
+
+A request for protected memory, which 7.3 cannot provide, used to end in a
+silent -ENODEV. Refuse it with a message and log every request.
+---
+diff --git a/adreno_gen7_hwsched.c b/adreno_gen7_hwsched.c
+index 6108fad..1be2000 100644
+--- a/adreno_gen7_hwsched.c
++++ b/adreno_gen7_hwsched.c
+@@ -116,7 +116,9 @@ void gen7_hwsched_snapshot(struct adreno_device *adreno_dev,
+ 				snapshot, adreno_snapshot_global,
+ 				entry->md);
+ 
+-		if (entry->desc.mem_kind == HFI_MEMKIND_CSW_PRIV_NON_SECURE)
++		/* The record size is only known with preemption */
++		if (entry->desc.mem_kind == HFI_MEMKIND_CSW_PRIV_NON_SECURE &&
++		    adreno_dev->total_ctxt_record_sz)
+ 			adreno_hwsched_snapshot_preemption_records(device, snapshot,
+ 				entry->md);
+ 
+diff --git a/adreno_hwsched.c b/adreno_hwsched.c
+index edb37fd..d070613 100644
+--- a/adreno_hwsched.c
++++ b/adreno_hwsched.c
+@@ -214,6 +214,17 @@ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
+ 	const char *memkind_string = desc->mem_kind < HFI_MEMKIND_MAX ?
+ 			hfi_memkind_strings[desc->mem_kind] : "UNKNOWN";
+ 
++	/*
++	 * Without protected memory a request for it cannot be met. Say so
++	 * instead of failing silently or handing out normal memory.
++	 */
++	if (!kgsl_mmu_is_secured(&device->mmu) &&
++	    ((desc->flags & HFI_MEMFLAG_GFX_SECURE) ||
++	     desc->mem_kind == HFI_MEMKIND_CSW_PRIV_SECURE)) {
++		dev_err(gmu_pdev_dev, "GMU wants protected memory: %s\n", memkind_string);
++		return ERR_PTR(-EOPNOTSUPP);
++	}
++
+ 	if (entry)
+ 		return entry;
+ 
+@@ -341,6 +352,10 @@ int adreno_hwsched_process_mem_alloc(struct adreno_device *adreno_dev,
+ 	struct hfi_mem_alloc_entry *entry;
+ 
+ 	entry = get_mem_alloc_entry(adreno_dev, mad);
++	dev_info(GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev)),
++		"GMU memory request: kind %u flags 0x%x size %u align 0x%x handle %u: %d\n",
++		mad->mem_kind, mad->flags, mad->size, mad->align,
++		mad->gmu_mem_handle, PTR_ERR_OR_ZERO(entry));
+ 	if (IS_ERR(entry))
+ 		return PTR_ERR(entry);
+ 

@@ -14,6 +14,7 @@ echo "HOUJI-INIT: start"; uname -a; echo "model: $model"
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
 
+gpu=; [ -f /houji/gpu.sh ] && { . /houji/gpu.sh; gpu_boot; } # GPU 诊断包
 summary() {
     echo "=== kernel"; uname -r
     echo "=== storage"; echo "disks: $(ls -d /sys/block/sd* 2>/dev/null | wc -l)  partitions: $(ls -d /sys/block/sd*/sd* 2>/dev/null | wc -l)"
@@ -43,6 +44,7 @@ report() {
     echo "=== partitions"; cat /proc/partitions
     echo "=== wifi firmware files"; ls -l /modem/image/kiwi 2>/dev/null
     echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
+    [ -n "$gpu" ] && { echo "=== gpu test"; cat /tmp/gpu.txt; }
     echo "=== iomem"; cat /proc/iomem
     echo "=== regulators"; cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
     echo "=== pstore"; ls -l /sys/fs/pstore 2>/dev/null
@@ -57,6 +59,7 @@ make_disk() { # 内存中的 FAT 小盘，只装报告
         mount -t vfat -o loop /tmp/disk.img /mnt || return 1
     sed 's/$/\r/' /tmp/report.txt >/mnt/report.txt; mkdir -p /mnt/pstore
     for f in /sys/fs/pstore/*; do [ -f "$f" ] && redact <"$f" >"/mnt/pstore/${f##*/}.txt"; done
+    [ -s /tmp/kgsl-snapshot.bin ] && cp /tmp/kgsl-snapshot.bin /mnt/
     umount /mnt
 }
 
@@ -87,6 +90,9 @@ bringup() {
     modprobe qcom_q6v5_pas && echo "adsp firmware from modem$slot" || echo "adsp module FAILED"
 }
 
+volume_up() { # 从标准输入读按键事件，直到音量上键按下（EV_KEY 1，KEY_VOLUMEUP 115，值 1）
+    while r=$(dd bs=24 count=1 2>/dev/null | od -An -tu2 -j16 -N6) && [ -n "$r" ]; do set -- $r; [ "$1 $2 $3" = "1 115 1" ] && return 0; done; return 1
+}
 if [ "$model" != "Xiaomi 14" ]; then
     # QEMU 自检
     modprobe pci-pwrctrl-pwrseq; modprobe qcom_battmgr; modprobe qcom_q6v5_pas; modprobe ath12k_wifi7
@@ -95,6 +101,15 @@ if [ "$model" != "Xiaomi 14" ]; then
     make_disk && mount -t vfat -o loop,ro /tmp/disk.img /mnt && grep -q '=== dmesg' /mnt/report.txt && echo "HOUJI-INIT: report disk ok"
     [ "$(echo 'a serialno=abc b 01:23:45:67:89:ab' | redact)" = 'a serialno=REDACTED b xx:xx:xx:xx:xx:xx' ] && echo "HOUJI-INIT: redact ok"
     [ -c /dev/tty1 ] && echo "HOUJI-INIT: tty1 ok"
+    # 依次是：触摸事件、音量上松开、同步事件、音量下按下，都不算；最后一个才是音量上按下
+    { for e in '\003\0\163\0\001' '\001\0\163\0\0' '\0\0\0\0\0' '\001\0\162\0\001'; do printf "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0$e\0\0\0"; done; } >/tmp/ev
+    if volume_up </tmp/ev; then echo "HOUJI-INIT: key check BROKEN"; else
+        printf '\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\001\0\163\0\001\0\0\0' >>/tmp/ev; volume_up </tmp/ev && echo "HOUJI-INIT: key check ok"; fi
+    if [ -n "$gpu" ]; then
+        echo "HOUJI-INIT: gpu firmware $fw state $gpu"; echo -n /houji/fw >/sys/module/firmware_class/parameters/path
+        insmod /houji/msm_kgsl.ko && echo "HOUJI-INIT: gpu driver loads"; /houji/kgsltest open; echo "HOUJI-INIT: gpu test without a GPU returns $?"
+        cat /tmp/gpu.txt; gpu_state test >/dev/null 2>&1; gpu_help; mark "self test"; grep -q 'self test' /tmp/gpu.txt && echo "HOUJI-INIT: gpu marks ok"
+    fi
     for d in ufshcd-qcom msm_dsi sm8650-tlmm; do [ -d /sys/bus/platform/drivers/$d ] && echo "HOUJI-INIT: driver $d ok"; done
     echo "HOUJI-INIT: READY"; sync; poweroff -f
 fi
@@ -130,23 +145,24 @@ screen() {
     echo "=================================================="; summary | cut -c1-72 | head -62
     echo "=== last errors"; dmesg -r | grep -E '^<[0-3]>' | sed 's/^<.>//' | tail -8 | cut -c1-72
     echo "--------------------------------------------------"; echo " USB mode: ${mode:-preparing}"
+    [ -n "$gpu" ] && { [ -n "$mode" ] && gpu_help; echo " Exit: hold Power + Volume Down -> fastboot"; return; }
     case $mode in
         disk) echo " PC: wait until the drive reconnects once, then copy report.txt"; echo " Volume Up: switch to serial (COM) mode";;
         serial) echo " PC: open the new COM port, press Enter"; echo " Volume Up: refresh report, back to drive mode";;
     esac
     echo " Exit: hold Power + Volume Down -> fastboot"
 }
-watch_key() { # 音量上键：gpio-keys 产生任意一次按键事件
+watch_key() {
     for i in /sys/class/input/event*; do
         [ "$(cat $i/device/name 2>/dev/null)" = gpio-keys ] || continue
-        ( dd if=/dev/input/${i##*/} of=/dev/null bs=24 count=1 2>/dev/null; sleep 1; : >/tmp/key ) &
+        ( volume_up </dev/input/${i##*/} && sleep 1 && : >/tmp/key ) &
         return
     done
 }
 mode=; n=0; shpid=; screen; watch_key
 while :; do
     # 等 UFS 分区就绪并先显示一次基础状态，再启动 ADSP
-    if [ $n -eq 8 ]; then bringup >/tmp/bringup.log 2>&1; screen; fi
+    if [ $n -eq 8 ] && [ -z "$gpu" ]; then bringup >/tmp/bringup.log 2>&1; screen; fi
     # ADSP 稳定后再启动 Wi-Fi，两者出错时容易区分
     if [ $n -eq 22 ] && [ -d /run/fw ]; then wifi_up >>/tmp/bringup.log 2>&1; screen; fi
     # 第一次被电脑识别 8 秒后更新一次报告（会重新弹出 U 盘），让报告包含插电状态
@@ -157,7 +173,8 @@ while :; do
     if [ -z "$mode" ] && [ $n -ge 40 ] && [ $((n % 5)) -eq 0 ]; then make_disk && usb_start disk && mode=disk; screen; fi
     if [ -e /tmp/key ]; then
         rm -f /tmp/key
-        if [ "$mode" = disk ]; then usb_start serial && mode=serial
+        if [ -n "$gpu" ]; then [ -n "$mode" ] && gpu_key # 报告盘就绪之前不接受按键
+        elif [ "$mode" = disk ]; then usb_start serial && mode=serial
         elif [ "$mode" = serial ]; then
             [ -n "$shpid" ] && kill "$shpid" 2>/dev/null; shpid=; make_disk && usb_start disk && mode=disk
         fi

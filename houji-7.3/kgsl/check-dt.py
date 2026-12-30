@@ -49,4 +49,5 @@ assert sorted(d[:2] for d in diff) == [('/soc@0/gmu@3d6a000', 'status'), ('/soc@
 assert all(d[3] == b'disabled\0' for d in diff), diff
 gpu = new[roots[0]]
 assert gpu['compatible'].startswith(b'qcom,adreno-gpu-gen7-9-1\0') and gpu['qcom,chipid'] == bytes.fromhex('43051401')
+assert new[roots[2]]['qcom,ipc-core'] == bytes.fromhex('00000000004000000000000000140000'), 'ipc-core 应为 2+2 单元'
 print(f'新增 {len(added)} 个 GPU 节点，主线 GPU/GMU 已停用，其余 {len(base)} 个节点结构不变')

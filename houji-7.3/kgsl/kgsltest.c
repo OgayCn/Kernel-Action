@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -85,7 +86,7 @@ static uint32_t *alloc_buffer(int fd, uint32_t *id, uint64_t *gpuaddr)
 	return p;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	struct kgsl_devinfo info = { 0 };
 	struct kgsl_device_getproperty prop = { KGSL_PROP_DEVICE_INFO, &info, sizeof(info) };
@@ -94,6 +95,9 @@ int main(void)
 			 KGSL_CONTEXT_PER_CONTEXT_TS | KGSL_CONTEXT_TYPE_GL << KGSL_CONTEXT_TYPE_SHIFT,
 	};
 	uint32_t *cmds, *data, cmd_id, data_id, round, i;
+	/* "open" only starts the GPU and reads its properties; a number is the round count */
+	int only_open = argc > 1 && !strcmp(argv[1], "open");
+	uint32_t rounds = argc > 1 && !only_open ? strtoul(argv[1], NULL, 0) : ROUNDS;
 	uint64_t cmd_addr, data_addr;
 	struct timespec t0, t1;
 	int fd;
@@ -107,6 +111,12 @@ int main(void)
 		return 2;
 	say("KGSL-TEST: chip 0x%08x, gpu id %u, gmem %zu KB, mmu %u", info.chip_id, info.gpu_id,
 	    (size_t)info.gmem_sizebytes / 1024, info.mmu_enabled);
+	if (info.chip_id != 0x43051401 || !info.mmu_enabled) {
+		say("KGSL-TEST: unexpected chip or no MMU");
+		return 2;
+	}
+	if (only_open)
+		return step("close device", close(fd)) ? 2 : 0;
 	if (step("3 create context", ioctl(fd, IOCTL_KGSL_DRAWCTXT_CREATE, &ctx)))
 		return 3;
 	cmds = alloc_buffer(fd, &cmd_id, &cmd_addr);
@@ -115,7 +125,7 @@ int main(void)
 		return 4;
 
 	clock_gettime(CLOCK_MONOTONIC, &t0);
-	for (round = 1; round <= ROUNDS; round++) {
+	for (round = 1; round <= rounds; round++) {
 		struct kgsl_command_object ib = { .gpuaddr = cmd_addr, .flags = KGSL_CMDLIST_IB, .id = cmd_id };
 		struct kgsl_gpu_command sub = {
 			.flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,
@@ -164,7 +174,7 @@ int main(void)
 			step("7 check result", 0);
 	}
 	clock_gettime(CLOCK_MONOTONIC, &t1);
-	say("KGSL-TEST: PASSED, %u rounds in %ld ms", ROUNDS,
+	say("KGSL-TEST: PASSED, %u rounds in %ld ms", rounds,
 	    (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
 	return 0;
 }
