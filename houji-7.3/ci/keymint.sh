@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# 用运行环境自带的 NDK 编译临时软件密钥服务。用法：keymint.sh <输出文件>
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd); b="${ANDROID_NDK_ROOT:?}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+"$b/aarch64-linux-android34-clang++" -std=c++20 -O2 -Wall -Werror -fPIE -pie -static-libstdc++ -s "$here/hyperos/keymint.cpp" -o "$1" -lbinder_ndk
+"$b/llvm-readelf" -hld "$1" | grep -E 'Machine|interpreter|NEEDED'
+"$b/llvm-readelf" -l "$1" | grep -q '/system/bin/linker64'
+# 除公开的系统库外不能依赖任何东西
+if "$b/llvm-readelf" -d "$1" | grep NEEDED | grep -vE '\[(libbinder_ndk|libc|libm|libdl)\.so\]'; then echo '::error::依赖了意外的库'; exit 1; fi

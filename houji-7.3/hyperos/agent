@@ -3,7 +3,7 @@
 exec 2>/dev/kmsg # 任何错误都要留在内核日志里
 # 首先把自己搬到独立的 tmpfs 根目录：init 会清空启动内存盘，并连带卸载其中的挂载点。
 T=/run/houji; mkdir -p $T; mount -t tmpfs tmpfs $T; mkdir -p $T/bin $T/proc $T/sys $T/dev $T/mnt $T/config $T/tmp
-cp /bin/busybox $T/bin/
+cp /bin/busybox $T/bin/; cp /houji/keymint $T/
 if [ -z "$HOUJI_IN" ]; then
     export HOUJI_IN=1; mount -t proc proc $T/proc; mount -t sysfs sysfs $T/sys; mount -t devtmpfs devtmpfs $T/dev; mount -t debugfs debugfs $T/sys/kernel/debug
     sed '1,/^#MAIN$/d' /houji/agent >$T/main; cd $T; mount --move . /; exec chroot . /bin/busybox sh /main
@@ -11,10 +11,16 @@ fi
 exit
 #MAIN
 export PATH=/bin; /bin/busybox --install -s /bin # 链接必须在新根目录内创建
-# 进入 init 的挂载空间后，根目录就是 HyperOS 的 /；系统里没有 chroot 命令，也不需要
-in1() { nsenter --mount=/proc/1/ns/mnt "$@"; }
+# 进入 init 的挂载空间后，根目录就是 HyperOS 的 /；系统里没有 chroot 命令，也不需要。
+# init 在 post-fs-data 会换到新的挂载空间，apexd 完成之前那里没有动态链接器，
+# 所有命令都无法执行，这时改用最初的空间（系统自己的服务也是这样启动的）。
+exec 8</proc/1/ns/mnt; NS0=$(readlink /proc/1/ns/mnt)
+in1() {
+    if [ -e /proc/1/root/apex/com.android.runtime/bin/linker64 ]; then nsenter --mount=/proc/1/ns/mnt "$@"
+    else nsenter --mount=/proc/self/fd/8 "$@"; fi
+}
 log() { echo "HOUJI-AGENT: $*" >/dev/kmsg; }
-fixed=; secured=; released=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-300}
+fixed=; secured=; released=; switched=; km=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-300}
 fix_fstab() { # 临时 /data 不加密：7.3 上还没有安全芯片接口
     in1 /system/bin/cat /vendor/etc/fstab.qcom >/tmp/f 2>/dev/null && [ -s /tmp/f ] || return
     sed -E '/[[:space:]]\/data[[:space:]]/{/mifs/d; s/,(fileencryption|metadata_encryption|keydirectory)=[^,[:space:]]*//g; s/,inlinecrypt//g; s/,(quota|checkpoint=fs)//g}; s/,avb(_keys)?=[^,[:space:]]*//g; s/,avb([,[:space:]])/\1/g' /tmp/f >/tmp/g
@@ -36,16 +42,21 @@ BLOCK="/odm/bin/hw/android.hardware.weaver-service.nxp-qti /odm/bin/hw/android.h
 # 对应的声明也去掉，否则系统会一直等它们；密钥库会改用自带的软件实现
 O=/odm/etc/vintf/manifest; V=/vendor/etc/vintf/manifest; P=/vendor/etc/vintf/manifest_pineapple.xml
 HIDE="$O/android.hardware.security.keymint3-service.strongbox.nxp.xml $O/android.hardware.security.sharedsecret3-service.strongbox.nxp.xml $O/android.hardware.weaver-service.nxp.xml $O/manifest_nxp_nfc_ese.xml $O/manifest_vendor.xiaomi.hardware.aidl.tidaservice.xml $O/manifest_vendor.xiaomi.hardware.mlipay.xml $O/miface.xml
-$V/android.hardware.security.keymint-service-qti.xml $V/vendor.qti.hardware.qseecom@1.0-service.xml $V/vendor.qti.hardware.soter-service.xml $V/android.hardware.secure_element.xml $V/secure_element-service.xml $V/vendor.qti.hardware.trustedui-aidl-service.xml $V/vendor.xiaomi.hardware.mitrustedui.xml"
+$V/vendor.qti.hardware.qseecom@1.0-service.xml $V/vendor.qti.hardware.soter-service.xml $V/android.hardware.secure_element.xml $V/secure_element-service.xml $V/vendor.qti.hardware.trustedui-aidl-service.xml $V/vendor.xiaomi.hardware.mitrustedui.xml"
 # 这些在封锁前可能已经启动，或会反复重启刷满日志
 STOP="vendor.qseecomd vendor.keymint-qti qseecom-service vendor.audioadsprpcd vendor.audioadsprpcd_audiopd vendor.adsprpcd"
+KMXML=$V/android.hardware.security.keymint-service-qti.xml # 由临时软件密钥服务接替
+hal() { echo "<hal format=\"aidl\"><name>android.hardware.security.$1</name>$3<fqname>$2/default</fqname></hal>"; }
 fix_secure() { # 全部核对通过才设置 secured；缺少任何一个文件都算失败
     for f in $BLOCK; do printf '#!/system/bin/sh\n# houji-blocked\nexit 0\n' | over $f 755; done
     for f in $HIDE; do echo '<manifest version="1.0" type="device"><!-- houji-blocked --></manifest>' | over $f 644; done
+    { echo '<manifest version="1.0" type="device"><!-- houji-blocked -->'; hal keymint IKeyMintDevice '<version>3</version>'; hal secureclock ISecureClock; hal sharedsecret ISharedSecret; echo '</manifest>'; } | over $KMXML 644
     in1 /system/bin/cat $P >/tmp/m 2>/dev/null
     awk '/<hal /{b=""; h=1} h{b=b $0 "\n"; if(/<\/hal>/){h=0; if(b !~ /android.hardware.gatekeeper</) printf "%s", b}; next} {print}' /tmp/m >/tmp/m2
     grep -q '</manifest>' /tmp/m2 && over $P 644 </tmp/m2
-    bad=; for f in $BLOCK $HIDE; do in1 /system/bin/cat $f 2>/dev/null | grep -q houji-blocked || bad="$bad $f"; done
+    bad=; for f in $BLOCK $HIDE $KMXML; do in1 /system/bin/cat $f 2>/dev/null | grep -q houji-blocked || bad="$bad $f"
+        # 必须是共享挂载，才会同步到 init 稍后使用的新挂载空间
+        awk -v f=$f '$5==f && / shared:/{ok=1} END{exit !ok}' /proc/1/mountinfo || bad="$bad $f(not shared)"; done
     in1 /system/bin/cat $P >/tmp/m3 2>/dev/null; grep -q '</manifest>' /tmp/m3 && ! grep -q 'android.hardware.gatekeeper<' /tmp/m3 || bad="$bad $P"
     if [ -z "$bad" ]; then secured=1; log "secure services blocked and verified"; else log "NOT continuing, still reachable:$bad"; fi
 }
@@ -59,11 +70,24 @@ fix_waits() {
     for x in $STOP; do setp ctl.stop $x; done; sleep 1
     left=$(cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\000' '\n' | grep -E '^/(vendor|odm)/bin/.*(qseecomd|keymint|weaver|strongbox|gatekeeper|secure_element|nqnfc|qseecom@)')
     [ -z "$left" ] || { log "NOT continuing, still running: $(echo $left)"; return; }
+    if [ -z "$km" ]; then # 纯软件实现，不接触任何安全硬件；先就绪，再让密钥库启动
+        in1 /system/bin/sh -c 'cat >/dev/houji-keymint && chmod 755 /dev/houji-keymint' </keymint
+        in1 /dev/houji-keymint >/dev/kmsg 2>&1 & km=1; i=0
+        while [ ! -e /proc/1/root/dev/houji-keymint.ready ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done
+    fi
+    [ -e /proc/1/root/dev/houji-keymint.ready ] || { log "NOT continuing, software keymint is not ready"; return; }
     setp vendor.all.modules.ready 1 && released=1 && log "set vendor.all.modules.ready"
+}
+check_switched() { # init 换到新挂载空间后立即复核；此时密钥相关服务还没有启动
+    [ "$(readlink /proc/1/ns/mnt)" != "$NS0" ] || return
+    switched=1; bad=; for f in $BLOCK; do grep -q houji-blocked /proc/1/root$f 2>/dev/null || bad="$bad $f"; done
+    [ -z "$bad" ] && { log "secure services still blocked in the new namespace"; return; }
+    log "STOPPING, reachable again:$bad"; sleep 1; echo c >/proc/sysrq-trigger
 }
 redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)[]=: []+)[^] ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
 collect() {
     log "collecting logs"; rm -rf /tmp/o; mkdir -p /tmp/o
+    echo w >/proc/sysrq-trigger; echo l >/proc/sysrq-trigger; sleep 1 # 记录卡住的任务
     dmesg | redact >/tmp/o/dmesg.txt
     in1 /system/bin/logcat -d -b all -v threadtime 2>&1 | redact | tail -c 12000000 >/tmp/o/logcat.txt
     in1 /system/bin/getprop 2>&1 | redact >/tmp/o/getprop.txt; in1 /system/bin/ps -AZ >/tmp/o/ps.txt 2>&1
@@ -87,6 +111,7 @@ share() {
 dmesg -n 1; log "running, limit ${LIMIT}s"
 ( sleep 20; log "display: $(cat /sys/class/drm/card*-DSI-1/status 2>/dev/null || echo none), usb: $(ls /sys/class/udc | tr '\n' ' '), deferred: $(cut -f1 /sys/kernel/debug/devices_deferred | tr '\n' ' ')" ) &
 while :; do
+    [ -n "$switched" ] || check_switched
     [ -z "$fixed" ] && fix_fstab
     [ -n "$fixed" ] && [ -z "$secured" ] && [ $((n % 4)) -eq 0 ] && fix_secure
     [ -n "$secured" ] && [ $((n % 10)) -eq 0 ] && fix_waits
