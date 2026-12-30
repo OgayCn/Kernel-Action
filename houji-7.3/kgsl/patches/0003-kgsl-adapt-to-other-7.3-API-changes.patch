@@ -1,0 +1,56 @@
+Subject: [PATCH] kgsl: adapt to other 7.3 API changes
+
+mm_get_unmapped_area(), DMA coherency flag, cooling device id and const
+binary attributes.
+---
+diff --git a/kgsl.c b/kgsl.c
+index 3d087f5..42c25a6 100644
+--- a/kgsl.c
++++ b/kgsl.c
+@@ -108,7 +108,10 @@ static unsigned long kgsl_mm_get_unmapped_area(struct mm_struct *mm, struct file
+ 		     unsigned long addr, unsigned long len,
+ 		     unsigned long pgoff, unsigned long flags)
+ {
+-	return mm_get_unmapped_area(mm, file, addr, len, pgoff, flags);
++	/* The core only works on the current mm now. */
++	if (WARN_ON_ONCE(mm != current->mm))
++		return -EINVAL;
++	return mm_get_unmapped_area(file, addr, len, pgoff, flags);
+ }
+ #endif
+ 
+@@ -5206,7 +5209,7 @@ static int _register_device(struct kgsl_device *device)
+ 	 */
+ 	if (kgsl_mmu_has_feature(device, KGSL_MMU_IO_COHERENT) &&
+ 		IS_ENABLED(CONFIG_QCOM_KGSL_IOCOHERENCY_DEFAULT))
+-		device->dev->dma_coherent = true;
++		dev_set_dma_coherent(device->dev);
+ 
+ 	dma_set_max_seg_size(device->dev, (u32)DMA_BIT_MASK(32));
+ 
+diff --git a/kgsl_pwrctrl.c b/kgsl_pwrctrl.c
+index 7c650d0..dd13d3d 100644
+--- a/kgsl_pwrctrl.c
++++ b/kgsl_pwrctrl.c
+@@ -2222,7 +2222,7 @@ static int register_thermal_cooling_device(struct kgsl_device *device, struct de
+ 	if (ret)
+ 		goto err;
+ 
+-	pwr->cooling_dev = thermal_of_cooling_device_register(np, name, device,
++	pwr->cooling_dev = thermal_of_cooling_device_register(np, 0, name, device,
+ 			&kgsl_cooling_ops);
+ 	if (IS_ERR(pwr->cooling_dev)) {
+ 		dev_pm_qos_remove_request(&pwr->pmqos_max_freq);
+diff --git a/kgsl_snapshot.c b/kgsl_snapshot.c
+index f931b35..8727839 100644
+--- a/kgsl_snapshot.c
++++ b/kgsl_snapshot.c
+@@ -836,7 +836,7 @@ out:
+ 
+ /* Dump the sysfs binary data to the user */
+ static ssize_t snapshot_show(struct file *filep, struct kobject *kobj,
+-	struct bin_attribute *attr, char *buf, loff_t off,
++	const struct bin_attribute *attr, char *buf, loff_t off,
+ 	size_t count)
+ {
+ 	struct kgsl_device *device = kobj_to_device(kobj);

@@ -6,6 +6,7 @@
 #include <linux/scatterlist.h>
 
 #define QCOM_ARM_64_LPAE_S1 ARM_64_LPAE_S1
+#define qcom_free_io_pgtable_ops(ops) free_io_pgtable_ops(ops)
 
 struct qcom_io_pgtable_info {
 	struct io_pgtable_cfg cfg;
