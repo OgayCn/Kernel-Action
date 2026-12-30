@@ -24,13 +24,22 @@
  * A signalled fence may lose its ops at any time, so names have to be read
  * under RCU through the core helpers.
  */
+static inline const char *kgsl_compat_timeline_name(struct dma_fence *f)
+{
+	const char __rcu *name = dma_fence_timeline_name(f);
+
+	return rcu_dereference(name);
+}
+
 static inline int kgsl_compat_fence_name(struct dma_fence *f, char *buf, int size)
 {
+	const char __rcu *driver;
 	int len;
 
 	rcu_read_lock();
-	len = scnprintf(buf, size, "%s %s", rcu_dereference(dma_fence_driver_name(f)),
-			rcu_dereference(dma_fence_timeline_name(f)));
+	driver = dma_fence_driver_name(f);
+	len = scnprintf(buf, size, "%s %s", rcu_dereference(driver),
+			kgsl_compat_timeline_name(f));
 	rcu_read_unlock();
 	return len;
 }

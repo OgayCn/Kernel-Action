@@ -5,7 +5,7 @@ read names through the core helpers. 64-bit sequence numbers are now a
 property set at init, and dma_fence_array lost its signal_on_any mode.
 ---
 diff --git a/adreno_gen7_hwsched_hfi.c b/adreno_gen7_hwsched_hfi.c
-index 29384db..ffa1fd8 100644
+index 29384db..44f99a1 100644
 --- a/adreno_gen7_hwsched_hfi.c
 +++ b/adreno_gen7_hwsched_hfi.c
 @@ -697,9 +697,6 @@ static void set_fence_signal_bit(struct adreno_device *adreno_dev,
@@ -27,13 +27,13 @@ index 29384db..ffa1fd8 100644
 -			obj->seq_no, obj->flags, fence->ops->get_timeline_name ?
 -			fence->ops->get_timeline_name(fence) : "unknown");
 +			obj->seq_no, obj->flags,
-+			rcu_dereference(dma_fence_timeline_name(fence)));
++			kgsl_compat_timeline_name(fence));
 +		rcu_read_unlock();
  
  		obj++;
  	}
 diff --git a/adreno_gen8_hwsched_hfi.c b/adreno_gen8_hwsched_hfi.c
-index 8e4e8dc..396aa72 100644
+index 8e4e8dc..2fe8187 100644
 --- a/adreno_gen8_hwsched_hfi.c
 +++ b/adreno_gen8_hwsched_hfi.c
 @@ -620,9 +620,6 @@ static void set_fence_signal_bit(struct adreno_device *adreno_dev,
@@ -55,7 +55,7 @@ index 8e4e8dc..396aa72 100644
 -			obj->seq_no, obj->flags, fence->ops->get_timeline_name ?
 -			fence->ops->get_timeline_name(fence) : "unknown");
 +			obj->seq_no, obj->flags,
-+			rcu_dereference(dma_fence_timeline_name(fence)));
++			kgsl_compat_timeline_name(fence));
 +		rcu_read_unlock();
  
  		obj->header = FIELD_PREP(GENMASK(15, 0), sizeof(*obj) >> 2);
@@ -75,7 +75,7 @@ index 5cac152..edb37fd 100644
  			"dma fence[%d] signaled:%d kgsl:%d ctx:%llu seqno:%llu value:%s\n",
  			i, signaled, kgsl, fence->context, fence->seqno, value);
 diff --git a/kgsl_drawobj.c b/kgsl_drawobj.c
-index eaac2fc..3269da0 100644
+index eaac2fc..c492875 100644
 --- a/kgsl_drawobj.c
 +++ b/kgsl_drawobj.c
 @@ -205,7 +205,8 @@ static void syncobj_timer(struct timer_list *t)
@@ -95,14 +95,14 @@ index eaac2fc..3269da0 100644
 +		rcu_read_lock();
  		snprintf(fence_name, sizeof(fence_name), "%s:%llu",
 -			fences[i]->ops->get_timeline_name(fences[i]),
-+			rcu_dereference(dma_fence_timeline_name(fences[i])),
++			kgsl_compat_timeline_name(fences[i]),
  			fences[i]->seqno);
 +		rcu_read_unlock();
  		if (expire) {
  			trace_syncpoint_fence_expire(syncobj, fence_name);
  			log_kgsl_syncpoint_fence_expire_event(
 diff --git a/kgsl_sync.c b/kgsl_sync.c
-index c7b63c6..02ab447 100644
+index c7b63c6..3e2bff6 100644
 --- a/kgsl_sync.c
 +++ b/kgsl_sync.c
 @@ -42,12 +42,12 @@ static inline void add_hw_fence(struct kgsl_sync_fence *kfence)
@@ -120,10 +120,53 @@ index c7b63c6..02ab447 100644
  }
  
  #ifdef CONFIG_QCOM_KGSL_SYNX
-@@ -641,14 +641,6 @@ put_timeline:
- 	kgsl_sync_timeline_put(ktimeline);
+@@ -598,57 +598,6 @@ out:
+ 	return ret;
  }
  
+-static void kgsl_sync_timeline_value_str(struct dma_fence *fence,
+-					char *str, int size)
+-{
+-	struct kgsl_sync_fence *kfence = (struct kgsl_sync_fence *)fence;
+-	struct kgsl_sync_timeline *ktimeline = kfence->parent;
+-	struct kgsl_context *context = NULL;
+-	unsigned long flags;
+-	int ret = 0;
+-
+-	unsigned int timestamp_retired;
+-	unsigned int timestamp_queued;
+-
+-	if (!kref_get_unless_zero(&ktimeline->kref))
+-		return;
+-	if (!ktimeline->device)
+-		goto put_timeline;
+-
+-	spin_lock_irqsave(&ktimeline->lock, flags);
+-	ret = _kgsl_context_get(ktimeline->context);
+-	context = ret ? ktimeline->context : NULL;
+-	spin_unlock_irqrestore(&ktimeline->lock, flags);
+-
+-	/* Get the last signaled timestamp if the context is not valid */
+-	timestamp_queued = ktimeline->last_timestamp;
+-	timestamp_retired = timestamp_queued;
+-	if (context) {
+-		kgsl_readtimestamp(ktimeline->device, context,
+-			KGSL_TIMESTAMP_RETIRED, &timestamp_retired);
+-
+-		kgsl_readtimestamp(ktimeline->device, context,
+-			KGSL_TIMESTAMP_QUEUED, &timestamp_queued);
+-
+-		kgsl_context_put(context);
+-	}
+-
+-	snprintf(str, size, "%u queued:%u retired:%u",
+-		ktimeline->last_timestamp,
+-		timestamp_queued, timestamp_retired);
+-
+-put_timeline:
+-	kgsl_sync_timeline_put(ktimeline);
+-}
+-
 -static void kgsl_sync_fence_value_str(struct dma_fence *fence,
 -					char *str, int size)
 -{
@@ -135,15 +178,16 @@ index c7b63c6..02ab447 100644
  static const char *kgsl_sync_fence_driver_name(struct dma_fence *fence)
  {
  	return "kgsl-timeline";
-@@ -761,7 +753,6 @@ static const struct dma_fence_ops kgsl_sync_fence_ops = {
+@@ -761,8 +710,6 @@ static const struct dma_fence_ops kgsl_sync_fence_ops = {
  	.wait = dma_fence_default_wait,
  	.release = kgsl_sync_fence_release,
  
 -	.fence_value_str = kgsl_sync_fence_value_str,
- 	.timeline_value_str = kgsl_sync_timeline_value_str,
+-	.timeline_value_str = kgsl_sync_timeline_value_str,
  };
  
-@@ -855,14 +846,7 @@ static void kgsl_count_hw_fences(struct kgsl_drawobj_sync_event *event, struct d
+ static void kgsl_sync_fence_callback(struct dma_fence *fence,
+@@ -855,14 +802,7 @@ static void kgsl_count_hw_fences(struct kgsl_drawobj_sync_event *event, struct d
  
  void kgsl_get_fence_name(struct dma_fence *f, char *name, u32 max_size)
  {
@@ -159,7 +203,7 @@ index c7b63c6..02ab447 100644
  }
  void kgsl_get_fence_info(struct kgsl_drawobj_sync_event *event)
  {
-@@ -1292,16 +1276,6 @@ static const char *kgsl_syncsource_driver_name(struct dma_fence *fence)
+@@ -1292,16 +1232,6 @@ static const char *kgsl_syncsource_driver_name(struct dma_fence *fence)
  	return "kgsl-syncsource-timeline";
  }
  
@@ -176,7 +220,7 @@ index c7b63c6..02ab447 100644
  static const struct dma_fence_ops kgsl_syncsource_fence_ops = {
  	.get_driver_name = kgsl_syncsource_driver_name,
  	.get_timeline_name = kgsl_syncsource_get_timeline_name,
-@@ -1309,6 +1283,5 @@ static const struct dma_fence_ops kgsl_syncsource_fence_ops = {
+@@ -1309,6 +1239,5 @@ static const struct dma_fence_ops kgsl_syncsource_fence_ops = {
  	.wait = dma_fence_default_wait,
  	.release = kgsl_syncsource_fence_release,
  
