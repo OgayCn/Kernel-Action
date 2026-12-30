@@ -27,7 +27,9 @@ mount --make-rshared /; chmod 755 /system/bin/*; sleep 3
 grep -q houji-blocked /odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml && ! grep -q gatekeeper /vendor/etc/vintf/manifest_pineapple.xml && echo "AGENT-TEST: strongbox undeclared when servicemanager reads"
 sleep 3
 grep -q modules.ready /dev/setprops 2>/dev/null && echo "AGENT-TEST: RELEASED TOO EARLY" || echo "AGENT-TEST: held back while weaver was unblocked"
-cat /late-file >/odm/bin/hw/android.hardware.weaver-service.nxp-qti; sleep 9
+cat /late-file >/odm/bin/hw/android.hardware.weaver-service.nxp-qti
+# 和真正的 init 一样，等到放行信号为止（最多 60 秒），不依赖构建机快慢
+i=0; while [ $i -lt 60 ] && ! grep -q "vendor.all.modules.ready=1" /dev/setprops 2>/dev/null; do sleep 1; i=$((i+1)); done
 left=; for f in $(cat /blocklist /hidelist); do grep -q houji-blocked $f || left="$left $f"; done
 [ -z "$left" ] && echo "AGENT-TEST: every secure service blocked" || echo "AGENT-TEST: NOT BLOCKED:$left"
 grep -q fileencryption /vendor/etc/fstab.qcom && echo "AGENT-TEST: fstab still encrypted" || echo "AGENT-TEST: fstab adjusted in init namespace"
