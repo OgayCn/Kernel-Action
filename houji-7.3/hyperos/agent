@@ -44,7 +44,7 @@ O=/odm/etc/vintf/manifest; V=/vendor/etc/vintf/manifest; P=/vendor/etc/vintf/man
 HIDE="$O/android.hardware.security.keymint3-service.strongbox.nxp.xml $O/android.hardware.security.sharedsecret3-service.strongbox.nxp.xml $O/android.hardware.weaver-service.nxp.xml $O/manifest_nxp_nfc_ese.xml $O/manifest_vendor.xiaomi.hardware.aidl.tidaservice.xml $O/manifest_vendor.xiaomi.hardware.mlipay.xml $O/miface.xml
 $V/vendor.qti.hardware.qseecom@1.0-service.xml $V/vendor.qti.hardware.soter-service.xml $V/android.hardware.secure_element.xml $V/secure_element-service.xml $V/vendor.qti.hardware.trustedui-aidl-service.xml $V/vendor.xiaomi.hardware.mitrustedui.xml"
 # 这些在封锁前可能已经启动，或会反复重启刷满日志
-STOP="vendor.qseecomd vendor.keymint-qti qseecom-service vendor.audioadsprpcd vendor.audioadsprpcd_audiopd vendor.adsprpcd vendor.camera-provider vendor.camera.provider-ext vendor.ipacm"
+STOP="vendor.qseecomd vendor.keymint-qti qseecom-service vendor.audioadsprpcd vendor.audioadsprpcd_audiopd vendor.adsprpcd vendor.camera-provider vendor.camera.provider-ext vendor.ipacm citsensorservice"
 KMXML=$V/android.hardware.security.keymint-service-qti.xml # 由临时软件密钥服务接替
 hal() { echo "<hal format=\"aidl\"><name>android.hardware.security.$1</name>$3<fqname>$2/default</fqname></hal>"; }
 # servicemanager 约在 4.0 秒读取一次声明并一直缓存，必须赶在它之前改好。
@@ -79,6 +79,12 @@ fix_secure() { # 全部核对通过才设置 secured；缺少任何一个文件�
     in1 /system/bin/cat $P >/tmp/m3 2>/dev/null; grep -q '</manifest>' /tmp/m3 && ! grep -q 'android.hardware.gatekeeper<' /tmp/m3 || bad="$bad $P"
     if [ -z "$bad" ]; then secured=1; log "secure services blocked and verified"; else log "NOT continuing, still reachable:$bad"; fi
 }
+# 7.3 上还没有声卡：高通的声音驱动会等声卡约 99 秒，超过系统看门狗的 66 秒，应用框架因此反复重启。
+# 暂时换成手机自带的静音驱动（接受请求但不发声）；语音唤醒没有对应的替代品，换成空文件让它直接失败。
+fix_audio() {
+    H=/vendor/lib64/hw; : >/proc/1/root/dev/houji-empty
+    nsenter --mount=/proc/1/ns/mnt /dev/busybox sh -c "/dev/busybox mount --bind $H/audio.primary.default.so $H/audio.primary.pineapple.so && /dev/busybox mount --bind /dev/houji-empty $H/sound_trigger.primary.pineapple.so" && log "silent audio driver in place" || log "audio driver not replaced"
+}
 # 原厂 6.1 模块在 7.3 上无法加载，加载脚本不会发出这个信号，init 就停在 post-fs。
 # hal 类服务要等它之后才启动，所以封锁没有核对通过时绝不能发。
 fix_waits() {
@@ -93,6 +99,7 @@ fix_waits() {
     if [ -z "$live" ]; then # 从现在起持续录制系统日志，日志服务之后被杀也不会丢
         live=1; in1 /system/bin/logcat -b all -v threadtime 2>/dev/null | head -c 60000000 >/tmp/live.log &
     fi
+    [ -n "$km" ] || fix_audio
     if [ -z "$km" ]; then # 纯软件实现，不接触任何安全硬件；先就绪，再让密钥库启动
         in1 /system/bin/sh -c 'cat >/dev/houji-keymint && chmod 755 /dev/houji-keymint' </keymint
         in1 /dev/houji-keymint >/dev/kmsg 2>&1 & km=1; i=0
@@ -116,7 +123,7 @@ gpu_wait() { # 等待音量上键（gpio-keys 的任意一次按键事件）
     done; log "GPU test: no volume key"
 }
 gpu_test() {
-    gpu=1; echo "HOUJI-ATTEMPT: GPU test starts" >/dev/kmsg; R=/proc/1/root; D=$R/dev/houji-fw/qcom; [ -e $R/dev/dri/renderD128 ] || { log "GPU test: no renderD128"; return; }
+    gpu=1; echo "HOUJI-ATTEMPT: GPU test starts" >/dev/kmsg; printf "\n\n GPU test running, about 3 minutes. The drive will reconnect.\n" >/dev/tty1; R=/proc/1/root; D=$R/dev/houji-fw/qcom; [ -e $R/dev/dri/renderD128 ] || { log "GPU test: no renderD128"; return; }
     log "GPU test: before: $(in1 /system/bin/getprop init.svc.surfaceflinger) $(in1 /system/bin/getprop init.svc.zygote) boot_completed=$(in1 /system/bin/getprop sys.boot_completed)"
     mkdir -p $D/sm8650/xiaomi/houji
     for f in gen70900_sqe.fw gen70900_aqe.fw gmu_gen70900.bin; do cp $R/vendor/firmware/$f $D/; done; cp $R/odm/firmware/gen70900_zap.mbn $D/sm8650/xiaomi/houji/
@@ -125,16 +132,24 @@ gpu_test() {
     in1 /system/bin/ls -l /dev/dri /dev/dma_heap >/tmp/gpu.txt 2>&1
     in1 /system/bin/killall gpuservice; sleep 3
     in1 /system/bin/timeout 40 /system/bin/cmd gpu vkjson >>/tmp/gpu.txt 2>&1; echo "vkjson exit $?" >>/tmp/gpu.txt
-    cat /sys/kernel/debug/dri/*/gpu >>/tmp/gpu.txt 2>/dev/null
-    echo -n "$old" >/sys/module/firmware_class/parameters/path; rm -f $R/dev/dri/renderD129
+    # 再让图形服务用上真正的 GPU：它重启后应用框架会跟着重启，等画面出来后截图
+    log "GPU test: restarting surfaceflinger on the GPU"; in1 /system/bin/setprop ctl.restart surfaceflinger
+    for t in 20 40 60; do
+        sleep $t; echo "=== screenshot $t" >>/tmp/gpu.txt
+        in1 /system/bin/timeout 20 /system/bin/screencap -p /dev/houji-shot.png >>/tmp/gpu.txt 2>&1; echo "screencap exit $?" >>/tmp/gpu.txt
+        cp $R/dev/houji-shot.png /tmp/o/screen-$t.png 2>/dev/null; rm -f $R/dev/houji-shot.png
+    done
+    in1 /system/bin/timeout 20 /system/bin/dumpsys SurfaceFlinger 2>&1 | head -c 300000 >>/tmp/gpu.txt
+    { echo "=== kernel gpu state"; head -c 200000 /sys/kernel/debug/dri/*/gpu; } >>/tmp/gpu.txt 2>/dev/null
+    echo -n "$old" >/sys/module/firmware_class/parameters/path
     log "GPU test: done, $(wc -c </tmp/gpu.txt) bytes"
     dmesg | tail -n 3000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
-    in1 /system/bin/logcat -d -b all -v threadtime 2>/dev/null | tail -n 6000 | redact >/tmp/o/logcat-gpu.txt
+    in1 /system/bin/logcat -d -b all -v threadtime 2>/dev/null | tail -c 12000000 | redact >/tmp/o/logcat-gpu.txt
     echo "" >/config/usb_gadget/houjilog/UDC; echo "" >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file
     mkdisk; echo /tmp/disk.img >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file; ls /sys/class/udc | head -1 >/config/usb_gadget/houjilog/UDC; gpu=done
 }
 redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)[]=: []+)[^] ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
-mkdisk() { rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=60 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt; }
+mkdisk() { rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=90 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt; }
 collect() {
     log "collecting logs"; rm -rf /tmp/o; mkdir -p /tmp/o
     echo w >/proc/sysrq-trigger; echo l >/proc/sysrq-trigger; sleep 1 # 记录卡住的任务
@@ -183,7 +198,7 @@ while :; do
           for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.keystore2 init.svc.zygote init.svc.surfaceflinger init.svc.bootanim apexd.status odsign.verification.done vendor.all.modules.ready sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
           echo "--- keystore errors"; grep -aE ' [EF] (keystore2|DEBUG|libc)' /tmp/live.log 2>/dev/null | cut -c32- | sort | uniq -c | sort -rn | head -7 | cut -c1-148
           echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | grep -v ipacm | tail -14 | cut -c1-74
-          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the GPU test (drive reconnects).";; done*) echo " GPU TEST DONE. Copy the new files gpu.txt, *-gpu.txt.";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
+          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the GPU test (drive reconnects).";; done*) echo " GPU TEST DONE. Copy everything again (screen-*.png too).";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
     fi
     [ -n "$fixed" ] && [ $n -lt 40 ] || sleep 0.5
     [ -z "$fixed" ] && usleep 20000
