@@ -23,4 +23,5 @@ grep -q ' /vendor/etc/fstab.qcom ' /proc/mounts && echo "AGENT-TEST: bind mount 
 sleep 34; echo "AGENT-TEST: done"; poweroff -f
 E
 chmod 755 system/bin/*
+: >/init # busybox switch_root 的安全检查要求它存在
 exec switch_root /new /system/bin/stub
