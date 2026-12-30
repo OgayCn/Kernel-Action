@@ -5,19 +5,37 @@ upgrade or wipe partitions on its own. Reject everything except an allow
 list of non-modifying commands at the single SCSI entry point of the UFS
 host, refuse raw UPIU passthrough, and mark the disks read-only.
 
+Optionally keep written blocks in RAM, so that a complete system can run on
+apparently writable disks that revert on reboot, and present chosen ranges
+as blank to hide the user's data from it.
+
 Origin: new for android18-7.3-lts
 ---
 diff --git a/drivers/scsi/sd.c b/drivers/scsi/sd.c
-index 66664d08c15a0556f0db3552b21a9eccccfdab0e..98407500bd907f41160f6d52c19ece43ed60d59a 100644
+index 66664d08c15a0556f0db3552b21a9eccccfdab0e..556bb6bb332608f0b155a7f830c33c8d1c743679 100644
 --- a/drivers/scsi/sd.c
 +++ b/drivers/scsi/sd.c
-@@ -3055,6 +3055,14 @@ sd_read_write_protect_flag(struct scsi_disk *sdkp, unsigned char *buffer)
+@@ -72,6 +72,12 @@
+ #include <scsi/scsi_common.h>
+ 
+ #include "sd.h"
++
++#ifdef CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT
++bool ufs_houji_disks_read_only(void);
++#else
++static inline bool ufs_houji_disks_read_only(void) { return false; }
++#endif
+ #include "scsi_priv.h"
+ #include "scsi_logging.h"
+ 
+@@ -3055,6 +3061,15 @@ sd_read_write_protect_flag(struct scsi_disk *sdkp, unsigned char *buffer)
  	struct scsi_mode_data data;
  	int old_wp = sdkp->write_prot;
  
 +	/* The UFS host rejects writes; let file systems see that up front. */
 +	if (IS_ENABLED(CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT) &&
-+	    !strcmp(sdp->host->hostt->proc_name ?: "", "ufshcd")) {
++	    !strcmp(sdp->host->hostt->proc_name ?: "", "ufshcd") &&
++	    ufs_houji_disks_read_only()) {
 +		sdkp->write_prot = 1;
 +		set_disk_ro(sdkp->disk, 1);
 +		return;
@@ -27,24 +45,353 @@ index 66664d08c15a0556f0db3552b21a9eccccfdab0e..98407500bd907f41160f6d52c19ece43
  	if (sdp->skip_ms_page_3f) {
  		sd_first_printk(KERN_NOTICE, sdkp, "Assuming Write Enabled\n");
 diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
-index 817208ee64ecffd8997f727d079e45b803e9f095..0035fa8765b85c7ef08c17e99569dfb6e1d59e2c 100644
+index 817208ee64ecffd8997f727d079e45b803e9f095..439915367c256fb5b5bfa22caff7c93ffbbd52e3 100644
 --- a/drivers/ufs/core/Kconfig
 +++ b/drivers/ufs/core/Kconfig
-@@ -50,3 +50,14 @@ config SCSI_UFS_HWMON
+@@ -50,3 +50,16 @@ config SCSI_UFS_HWMON
  	  a hardware monitoring device will be created for the UFS device.
  
  	  If unsure, say N.
 +
 +config SCSI_UFS_HOUJI_WRITE_PROTECT
 +	bool "Refuse every write to UFS storage"
-+	depends on SCSI_UFSHCD
++	depends on SCSI_UFSHCD=y && BLK_DEV_SD=y
 +	help
 +	  Bring-up safety net: only commands known not to modify the medium
 +	  reach the UFS device. Writes, discards, RPMB writes and user space
 +	  passthrough requests are rejected, and disks are marked read-only.
 +	  There is deliberately no way to turn this off at run time.
 +
-+	  The system cannot store anything with this enabled. If unsure, say N.
++	  ufshcd_core.houji_overlay=1 keeps writes in RAM instead, so a full
++	  system can run without touching the medium. Everything written is
++	  lost on reboot. If unsure, say N.
+diff --git a/drivers/ufs/core/Makefile b/drivers/ufs/core/Makefile
+index 67ab9ffbdf5d169cc815f752138d3eee309ac3ed..16b8f4a3b832718d23bd32be023f8e50cfd0eacd 100644
+--- a/drivers/ufs/core/Makefile
++++ b/drivers/ufs/core/Makefile
+@@ -10,3 +10,4 @@ ufshcd-core-$(CONFIG_SCSI_UFS_BSG)	+= ufs_bsg.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_CRYPTO)	+= ufshcd-crypto.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_FAULT_INJECTION) += ufs-fault-injection.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_HWMON)	+= ufs-hwmon.o
++ufshcd-core-$(CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT)	+= ufs-houji-overlay.o
+diff --git a/drivers/ufs/core/ufs-houji-overlay.c b/drivers/ufs/core/ufs-houji-overlay.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d10ae0759463f53ed350b31f851e8ad94373ec6
+--- /dev/null
++++ b/drivers/ufs/core/ufs-houji-overlay.c
+@@ -0,0 +1,288 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Volatile storage overlay for kernel bring-up on a phone holding real data.
++ *
++ * No command that modifies the medium ever reaches the UFS device. Without
++ * the overlay such commands fail and disks are read-only. With
++ * ufshcd_core.houji_overlay=1, written blocks are kept in RAM and returned by
++ * later reads, so the system sees ordinary writable disks that revert on
++ * reboot. Ranges added through houji_blank read as zeroes, which hides their
++ * real contents.
++ */
++#include <linux/highmem.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/scatterlist.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <linux/xarray.h>
++#include <scsi/scsi.h>
++#include <scsi/scsi_cmnd.h>
++#include <scsi/scsi_device.h>
++#include <scsi/scsi_eh.h>
++#include "ufs-houji-overlay.h"
++
++#define OV_BLOCK	4096
++#define OV_ZERO		xa_mk_value(0)
++#define OV_KEY(lun, lba)	(((unsigned long)(lun) << 48) | (lba))
++
++struct ov_range {
++	u64 lun, start, end;
++};
++
++static DEFINE_XARRAY(ov_blocks);
++static struct ov_range ov_blank[8];
++static unsigned int ov_blank_count;
++static DEFINE_MUTEX(ov_blank_lock);
++static atomic_long_t ov_pages;
++
++static bool overlay;
++module_param_named(houji_overlay, overlay, bool, 0444);
++MODULE_PARM_DESC(houji_overlay, "Keep writes in RAM instead of rejecting them");
++
++static unsigned long limit_mb = 6144;
++module_param_named(houji_overlay_limit_mb, limit_mb, ulong, 0444);
++MODULE_PARM_DESC(houji_overlay_limit_mb, "RAM limit for written blocks");
++
++static unsigned int rejected;
++module_param_named(houji_blocked_writes, rejected, uint, 0444);
++MODULE_PARM_DESC(houji_blocked_writes, "Modifying commands that were refused");
++
++static int ov_used_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%ld\n", atomic_long_read(&ov_pages) * OV_BLOCK >> 20);
++}
++static const struct kernel_param_ops ov_used_ops = { .get = ov_used_get };
++module_param_cb(houji_overlay_used_mb, &ov_used_ops, NULL, 0444);
++
++/* "lun:start:count" in 4 KiB blocks. Ranges can be added but not removed. */
++static int ov_blank_set(const char *val, const struct kernel_param *kp)
++{
++	u64 lun, start, count;
++	int ret = 0;
++
++	if (sscanf(val, "%llu:%llu:%llu", &lun, &start, &count) != 3 || !count ||
++	    lun > 7 || start + count < start)
++		return -EINVAL;
++
++	mutex_lock(&ov_blank_lock);
++	if (!overlay) {
++		ret = -EPERM;
++	} else if (ov_blank_count == ARRAY_SIZE(ov_blank)) {
++		ret = -ENOSPC;
++	} else {
++		ov_blank[ov_blank_count] = (struct ov_range){ lun, start, start + count };
++		/* Pairs with the acquire in ov_is_blank(). */
++		smp_store_release(&ov_blank_count, ov_blank_count + 1);
++	}
++	mutex_unlock(&ov_blank_lock);
++	return ret;
++}
++
++static int ov_blank_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned int i, n = smp_load_acquire(&ov_blank_count);
++	int len = 0;
++
++	for (i = 0; i < n; i++)
++		len += sysfs_emit_at(buf, len, "%llu:%llu:%llu\n", ov_blank[i].lun,
++				     ov_blank[i].start, ov_blank[i].end - ov_blank[i].start);
++	return len;
++}
++static const struct kernel_param_ops ov_blank_ops = { .set = ov_blank_set, .get = ov_blank_get };
++module_param_cb(houji_blank, &ov_blank_ops, NULL, 0600);
++
++static bool ov_is_blank(u64 lun, u64 lba)
++{
++	unsigned int i, n = smp_load_acquire(&ov_blank_count);
++
++	for (i = 0; i < n; i++)
++		if (ov_blank[i].lun == lun && lba >= ov_blank[i].start && lba < ov_blank[i].end)
++			return true;
++	return false;
++}
++
++bool ufs_houji_disks_read_only(void)
++{
++	return !overlay;
++}
++EXPORT_SYMBOL_GPL(ufs_houji_disks_read_only);
++
++static bool ov_parse(struct scsi_cmnd *cmd, u64 *lba, u32 *count)
++{
++	const u8 *cdb = cmd->cmnd;
++
++	switch (cdb[0]) {
++	case READ_10:
++	case WRITE_10:
++		*lba = get_unaligned_be32(cdb + 2);
++		*count = get_unaligned_be16(cdb + 7);
++		break;
++	case READ_16:
++	case WRITE_16:
++		*lba = get_unaligned_be64(cdb + 2);
++		*count = get_unaligned_be32(cdb + 10);
++		break;
++	default:
++		return false;
++	}
++	return cmd->device->lun <= 7 && cmd->device->sector_size == OV_BLOCK &&
++	       *count && !(*lba >> 40) && scsi_bufflen(cmd) == (u64)*count * OV_BLOCK;
++}
++
++static bool ov_store(struct scsi_cmnd *cmd, u64 lba, u32 count)
++{
++	u64 lun = cmd->device->lun;
++	void *bounce, *page, *old;
++	bool ok = false;
++	u32 i;
++
++	bounce = (void *)__get_free_page(GFP_NOIO);
++	if (!bounce)
++		return false;
++
++	for (i = 0; i < count; i++) {
++		unsigned long key = OV_KEY(lun, lba + i);
++
++		if (sg_pcopy_to_buffer(scsi_sglist(cmd), scsi_sg_count(cmd), bounce,
++				       OV_BLOCK, (off_t)i * OV_BLOCK) != OV_BLOCK)
++			goto out;
++
++		/* Pages are never freed, so completions can read them locklessly. */
++		page = xa_load(&ov_blocks, key);
++		if (page && !xa_is_value(page)) {
++			memcpy(page, bounce, OV_BLOCK);
++			continue;
++		}
++		if (!memchr_inv(bounce, 0, OV_BLOCK)) {
++			page = OV_ZERO;
++		} else {
++			if (atomic_long_read(&ov_pages) >= (limit_mb << 20) / OV_BLOCK) {
++				pr_err_ratelimited("ufs overlay: RAM limit reached\n");
++				goto out;
++			}
++			page = (void *)__get_free_page(GFP_NOIO);
++			if (!page)
++				goto out;
++			memcpy(page, bounce, OV_BLOCK);
++			atomic_long_inc(&ov_pages);
++		}
++		old = xa_store(&ov_blocks, key, page, GFP_NOIO);
++		if (xa_is_err(old)) {
++			if (!xa_is_value(page)) {
++				free_page((unsigned long)page);
++				atomic_long_dec(&ov_pages);
++			}
++			goto out;
++		}
++	}
++	ok = true;
++out:
++	free_page((unsigned long)bounce);
++	return ok;
++}
++
++/* Replace overlaid and blank blocks in a read buffer. Returns how many. */
++static u32 ov_fill(struct scsi_cmnd *cmd, u64 lba, u32 count, bool copy)
++{
++	u64 lun = cmd->device->lun;
++	u32 i, hits = 0;
++
++	for (i = 0; i < count; i++) {
++		void *page = xa_load(&ov_blocks, OV_KEY(lun, lba + i));
++
++		if (!page && !ov_is_blank(lun, lba + i))
++			continue;
++		hits++;
++		if (!copy)
++			continue;
++		if (page && !xa_is_value(page))
++			sg_pcopy_from_buffer(scsi_sglist(cmd), scsi_sg_count(cmd), page,
++					     OV_BLOCK, (off_t)i * OV_BLOCK);
++		else
++			sg_zero_buffer(scsi_sglist(cmd), scsi_sg_count(cmd),
++				       OV_BLOCK, (off_t)i * OV_BLOCK);
++	}
++	return hits;
++}
++
++/*
++ * Returns true when the command was answered here and must not be sent to the
++ * device. Allow list: anything unknown is treated as modifying the medium.
++ */
++bool ufs_houji_queue(struct scsi_cmnd *cmd)
++{
++	u32 count;
++	u64 lba;
++
++	switch (cmd->cmnd[0]) {
++	case READ_10:
++	case READ_16:
++		if (!overlay || !ov_parse(cmd, &lba, &count) ||
++		    ov_fill(cmd, lba, count, false) != count)
++			return false;
++		ov_fill(cmd, lba, count, true);
++		cmd->result = 0;
++		return true;
++	case READ_6:
++	case READ_12:
++		/* Never used by sd on these disks; would bypass the overlay. */
++		if (overlay)
++			break;
++		return false;
++	case TEST_UNIT_READY:
++	case REQUEST_SENSE:
++	case INQUIRY:
++	case REPORT_LUNS:
++	case MODE_SENSE:
++	case MODE_SENSE_10:
++	case LOG_SENSE:
++	case MAINTENANCE_IN:
++	case READ_CAPACITY:
++	case SERVICE_ACTION_IN_16:
++	case VERIFY:
++	case START_STOP:
++	case SYNCHRONIZE_CACHE:
++	case SYNCHRONIZE_CACHE_16:
++	case SECURITY_PROTOCOL_IN:
++		return false;
++	case WRITE_10:
++	case WRITE_16:
++		if (overlay && ov_parse(cmd, &lba, &count) && ov_store(cmd, lba, count)) {
++			cmd->result = 0;
++			return true;
++		}
++		break;
++	case UNMAP:
++	case WRITE_SAME:
++	case WRITE_SAME_16:
++		if (overlay) {
++			/* Makes sd stop offering discard. */
++			scsi_build_sense(cmd, 0, ILLEGAL_REQUEST, 0x20, 0x00);
++			return true;
++		}
++		break;
++	}
++
++	rejected++;
++	pr_notice_ratelimited("ufs: write protection rejected opcode %#x on LUN %llu\n",
++			      cmd->cmnd[0], cmd->device->lun);
++	scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0x00);
++	return true;
++}
++
++/* Called for finished device commands, before scsi_done(). */
++void ufs_houji_complete(struct scsi_cmnd *cmd)
++{
++	u32 count;
++	u64 lba;
++
++	if (!overlay || cmd->result ||
++	    (cmd->cmnd[0] != READ_10 && cmd->cmnd[0] != READ_16))
++		return;
++	if (ov_parse(cmd, &lba, &count))
++		ov_fill(cmd, lba, count, true);
++	else
++		/* Never hand out data that may bypass the overlay. */
++		set_host_byte(cmd, DID_ERROR);
++}
+diff --git a/drivers/ufs/core/ufs-houji-overlay.h b/drivers/ufs/core/ufs-houji-overlay.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d6aac738202c83ec6473d4e49a900536f5ce171
+--- /dev/null
++++ b/drivers/ufs/core/ufs-houji-overlay.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _UFS_HOUJI_OVERLAY_H
++#define _UFS_HOUJI_OVERLAY_H
++
++#include <linux/types.h>
++
++struct scsi_cmnd;
++
++#ifdef CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT
++bool ufs_houji_queue(struct scsi_cmnd *cmd);
++void ufs_houji_complete(struct scsi_cmnd *cmd);
++bool ufs_houji_disks_read_only(void);
++#else
++static inline bool ufs_houji_queue(struct scsi_cmnd *cmd) { return false; }
++static inline void ufs_houji_complete(struct scsi_cmnd *cmd) { }
++#endif
++
++#endif
 diff --git a/drivers/ufs/core/ufs_bsg.c b/drivers/ufs/core/ufs_bsg.c
 index baf6ae917d36e417eebae70fbe419d76474be526..84855d35054655dd196a931db05af39539560055 100644
 --- a/drivers/ufs/core/ufs_bsg.c
@@ -63,65 +410,22 @@ index baf6ae917d36e417eebae70fbe419d76474be526..84855d35054655dd196a931db05af395
  		ret = -EINVAL;
  		goto out_complete;
 diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
-index b5c88c6e897936f30385802d8eb287259c2521cc..9cd668f7de14af37446e32f0af1996bce5cdbda5 100644
+index b5c88c6e897936f30385802d8eb287259c2521cc..62e43618f3cf34b84203197db047503d03156742 100644
 --- a/drivers/ufs/core/ufshcd.c
 +++ b/drivers/ufs/core/ufshcd.c
-@@ -3127,6 +3127,50 @@ static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
- 	return 0;
- }
- 
-+#ifdef CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT
-+static unsigned int ufshcd_wp_blocked;
-+module_param_named(houji_blocked_writes, ufshcd_wp_blocked, uint, 0444);
-+MODULE_PARM_DESC(houji_blocked_writes, "Commands rejected by write protection");
-+
-+/* Allow list: anything unknown is treated as a write. */
-+static bool ufshcd_wp_reject(struct scsi_cmnd *cmd)
-+{
-+	switch (cmd->cmnd[0]) {
-+	case TEST_UNIT_READY:
-+	case REQUEST_SENSE:
-+	case INQUIRY:
-+	case REPORT_LUNS:
-+	case MODE_SENSE:
-+	case MODE_SENSE_10:
-+	case LOG_SENSE:
-+	case MAINTENANCE_IN:
-+	case READ_CAPACITY:
-+	case SERVICE_ACTION_IN_16:
-+	case READ_6:
-+	case READ_10:
-+	case READ_12:
-+	case READ_16:
-+	case VERIFY:
-+	case START_STOP:
-+	case SYNCHRONIZE_CACHE:
-+	case SYNCHRONIZE_CACHE_16:
-+	case SECURITY_PROTOCOL_IN:
-+		return false;
-+	}
-+
-+	ufshcd_wp_blocked++;
-+	pr_notice_ratelimited("ufshcd: write protection rejected opcode %#x on LUN %llu\n",
-+			      cmd->cmnd[0], cmd->device->lun);
-+	scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0x00);
-+	return true;
-+}
-+#else
-+static inline bool ufshcd_wp_reject(struct scsi_cmnd *cmd)
-+{
-+	return false;
-+}
-+#endif
-+
- /**
-  * ufshcd_queuecommand - main entry point for SCSI requests
-  * @host: SCSI host pointer
-@@ -3142,6 +3186,11 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+@@ -33,6 +33,7 @@
+ #include <scsi/scsi_tcq.h>
+ #include <ufs/ufs.h>
+ #include "ufshcd-priv.h"
++#include "ufs-houji-overlay.h"
+ #include <ufs/ufs_quirks.h>
+ #include <ufs/unipro.h>
+ #include "ufs-sysfs.h"
+@@ -3142,6 +3143,11 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
  	int err = 0;
  	struct ufs_hw_queue *hwq = NULL;
  
-+	if (ufshcd_wp_reject(cmd)) {
++	if (ufs_houji_queue(cmd)) {
 +		scsi_done(cmd);
 +		return 0;
 +	}
@@ -129,3 +433,21 @@ index b5c88c6e897936f30385802d8eb287259c2521cc..9cd668f7de14af37446e32f0af1996bc
  	switch (hba->ufshcd_state) {
  	case UFSHCD_STATE_OPERATIONAL:
  		break;
+@@ -6052,6 +6058,7 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
+ 		ufshcd_add_command_trace(hba, cmd, UFS_CMD_COMP);
+ 		cmd->result = ufshcd_transfer_rsp_status(hba, cmd, cqe);
+ 		ufshcd_release_scsi_cmd(hba, cmd);
++		ufs_houji_complete(cmd);
+ 	} else {
+ 		if (cqe) {
+ 			ocs = cqe->overall_status & MASK_OCS;
+@@ -11361,7 +11368,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	host->max_channel = UFSHCD_MAX_CHANNEL;
+ 	host->unique_id = host->host_no;
+ 	host->max_cmd_len = UFS_CDB_SIZE;
+-	host->queuecommand_may_block = !!(hba->caps & UFSHCD_CAP_CLK_GATING);
++	host->queuecommand_may_block = !!(hba->caps & UFSHCD_CAP_CLK_GATING) ||
++		IS_ENABLED(CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT);
+ 
+ 	/* Use default RPM delay if host not set */
+ 	if (host->rpm_autosuspend_delay == 0)

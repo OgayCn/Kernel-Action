@@ -133,7 +133,7 @@ jobs:
       - run: bash houji-7.3/ci/wp-test/run.sh in/Image in/initramfs.cpio.gz
       - uses: actions/upload-artifact@v6
         if: always()
-        with: { name: wp-test, path: wp-test.log, retention-days: 14 }
+        with: { name: wp-test, path: 'wp-test-*.log', retention-days: 14 }
   package:
     name: AK3 测试包
     needs: [dtb, qemu, writeprotect]
