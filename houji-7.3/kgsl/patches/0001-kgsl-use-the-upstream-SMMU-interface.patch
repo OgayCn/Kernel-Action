@@ -1,0 +1,45 @@
+Subject: [PATCH] kgsl: use the upstream SMMU interface
+
+The upstream adreno_smmu_priv has no page table template, and
+iommu_paging_domain_alloc() returns an error pointer, not NULL.
+---
+diff --git a/kgsl_gmu_core.c b/kgsl_gmu_core.c
+index ed83e22..5fc913e 100644
+--- a/kgsl_gmu_core.c
++++ b/kgsl_gmu_core.c
+@@ -695,7 +695,10 @@ static int gmu_core_iommu_fault_handler(struct iommu_domain *domain,
+ #if (KERNEL_VERSION(6, 13, 0) <= LINUX_VERSION_CODE)
+ static struct iommu_domain *gmu_core_iommu_domain_alloc(struct device *dev)
+ {
+-	return iommu_paging_domain_alloc(dev);
++	struct iommu_domain *domain = iommu_paging_domain_alloc(dev);
++
++	/* Callers only check for NULL. */
++	return IS_ERR(domain) ? NULL : domain;
+ }
+ #else
+ static struct iommu_domain *gmu_core_iommu_domain_alloc(struct device *dev)
+diff --git a/kgsl_iommu.c b/kgsl_iommu.c
+index 3c62e68..a314b24 100644
+--- a/kgsl_iommu.c
++++ b/kgsl_iommu.c
+@@ -1508,7 +1508,6 @@ static int kgsl_iopgtbl_alloc(struct kgsl_iommu_context *ctx, struct kgsl_iommu_
+ 	if (!cfg)
+ 		return -ENODEV;
+ 
+-	pt->info = adreno_smmu->pgtbl_info;
+ 	pt->info.cfg = *cfg;
+ 	pt->info.cfg.quirks &= ~IO_PGTABLE_QUIRK_ARM_TTBR1;
+ 	pt->info.cfg.tlb = &kgsl_iopgtbl_tlb_ops;
+@@ -2543,7 +2542,10 @@ static bool kgsl_iommu_addr_in_range(struct kgsl_pagetable *pagetable,
+ #if (KERNEL_VERSION(6, 13, 0) <= LINUX_VERSION_CODE)
+ static struct iommu_domain *kgsl_iommu_domain_alloc(struct device *dev)
+ {
+-	return iommu_paging_domain_alloc(dev);
++	struct iommu_domain *domain = iommu_paging_domain_alloc(dev);
++
++	/* Callers only check for NULL. */
++	return IS_ERR(domain) ? NULL : domain;
+ }
+ #else
+ static struct iommu_domain *kgsl_iommu_domain_alloc(struct device *dev)

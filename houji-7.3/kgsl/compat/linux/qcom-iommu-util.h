@@ -9,6 +9,14 @@
 #include <linux/iommu.h>
 #include "arm-smmu.h"
 
+/* Causes the vendor SMMU driver adds to the upstream READ/WRITE flags. */
+#define IOMMU_FAULT_TRANSLATION			(1 << 2)
+#define IOMMU_FAULT_PERMISSION			(1 << 3)
+#define IOMMU_FAULT_EXTERNAL			(1 << 4)
+#define IOMMU_FAULT_TRANSACTION_STALLED		(1 << 5)
+
+#define IO_PGTABLE_QUIRK_QCOM_USE_LLC_NWA	0
+
 #define QCOM_IOMMU_FAULT_MODEL_NON_FATAL	BIT(0)
 #define QCOM_IOMMU_FAULT_MODEL_NO_STALL		BIT(2)
 
