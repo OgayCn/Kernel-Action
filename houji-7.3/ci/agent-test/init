@@ -1,0 +1,26 @@
+#!/bin/sh
+# 仅限 CI：假的 HyperOS。模拟 init 切换根目录并清空启动内存盘，检验 agent 仍能工作。
+export PATH=/bin HOUJI_LIMIT=15
+/bin/busybox mkdir -p /proc /sys /dev /new; /bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; exec </dev/console >/dev/console 2>&1
+grep -q 'linux,dummy-virt' /sys/firmware/devicetree/base/compatible || { echo "AGENT-TEST: not QEMU"; poweroff -f; }
+unshare -m /houji/agent >/dev/null 2>&1 </dev/null &
+sleep 1; umount -l /sys; umount -l /dev; umount -l /proc
+mount -t tmpfs tmpfs /new; cd /new; mkdir -p system/bin vendor/etc dev proc sys data
+for a in sh cat chmod mount sleep grep ls poweroff ps; do cp /bin/busybox system/bin/$a; done; ln -s system/bin bin
+printf '#!/system/bin/sh\necho "[ro.serialno]: [SECRET123]"\necho "[init.svc.zygote]: [running]"\n' >system/bin/getprop
+printf '#!/system/bin/sh\necho "12-30 fake log line from HyperOS serialno=SECRET123"\n' >system/bin/logcat
+for a in service lshal dumpsys; do printf '#!/system/bin/sh\necho fake\n' >system/bin/$a; done
+echo '/dev/block/bootdevice/by-name/userdata /data f2fs noatime,inlinecrypt latemount,wait,check,formattable,fileencryption=aes-256-xts:aes-256-cts:v2,keydirectory=/metadata/vold/metadata_encryption,quota,reservedsize=128M' >vendor/etc/fstab.qcom
+cat >system/bin/stub <<'E'
+#!/system/bin/sh
+export PATH=/system/bin
+mount -t proc proc /proc; mount -t devtmpfs devtmpfs /dev; mount -t sysfs sysfs /sys; exec >/dev/console 2>&1
+echo "AGENT-TEST: switched root, old ramdisk gone: $(ls / | grep -c houji)"
+chmod 755 /system/bin/*; sleep 6
+grep -q fileencryption /vendor/etc/fstab.qcom && echo "AGENT-TEST: fstab still encrypted" || echo "AGENT-TEST: fstab adjusted in init namespace"
+grep -q ' /vendor/etc/fstab.qcom ' /proc/mounts && echo "AGENT-TEST: bind mount visible"
+sleep 34; echo "AGENT-TEST: done"; poweroff -f
+E
+chmod 755 system/bin/*
+exec switch_root /new /system/bin/stub

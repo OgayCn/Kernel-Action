@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# 用法：run.sh <Image> <ramdisk-houji.lz4>
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd); img=$(realpath "$1"); rd=$(realpath "$2"); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+mkdir "$w/r"; install -m755 "$here/init" "$w/r/ci-init"; (cd "$w/r" && echo ci-init | cpio -o -H newc -R 0:0 --quiet) > "$w/c"; lz4 -l -q -f "$w/c" "$w/c.lz4"; cat "$rd" "$w/c.lz4" > "$w/rd"
+timeout 150 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a76 -smp 4 -m 3G -nographic -no-reboot -kernel "$img" -initrd "$w/rd" \
+  -append 'console=ttyAMA0 rdinit=/ci-init panic=-1 loglevel=7 printk.devkmsg=on ignore_loglevel' > agent-test.log 2>&1 </dev/null || true
+grep -E 'AGENT-TEST|HOUJI-AGENT' agent-test.log || { tail -40 agent-test.log; exit 1; }
+for want in 'AGENT-TEST: switched root, old ramdisk gone: 0' 'HOUJI-AGENT: fstab adjusted' 'AGENT-TEST: fstab adjusted in init namespace' 'AGENT-TEST: bind mount visible' 'HOUJI-AGENT: logs ready: [1-9][0-9]* files, [1-9][0-9]* bytes' 'AGENT-TEST: done'; do
+  grep -qE "$want" agent-test.log || { echo "::error::采集程序缺少: $want"; exit 1; }; done
+if grep -q 'SECRET123' agent-test.log; then echo '::error::日志未脱敏'; exit 1; fi
+echo '采集程序在切换根目录后工作正常'

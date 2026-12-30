@@ -4,12 +4,16 @@ export PATH=/bin
 /bin/busybox mkdir -p /proc /sys /dev /tmp; /bin/busybox --install -s /bin
 mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 say() { echo "HOUJI-START: $*" >/dev/kmsg; echo "$*" >/dev/tty1 2>/dev/null; }
-diag() { say "diagnostic mode: $*"; echo "$*" >/tmp/why; umount /sys/fs/pstore /sys /proc 2>/dev/null; umount /dev 2>/dev/null; exec /houji/diag; }
+diag() { say "diagnostic mode: $*"; echo "$*" >/why; umount -l /sys/fs/pstore /sys /proc /dev 2>/dev/null; exec /houji/diag; }
 P=/sys/module/ufshcd_core/parameters
 [ "$(tr -d '\000' </sys/firmware/devicetree/base/model)" = "Xiaomi 14" ] || diag "not a Xiaomi 14"
 grep -qs 'HOUJI-ATTEMPT' /sys/fs/pstore/* && { echo "HOUJI-ATTEMPT already made" >/dev/kmsg; diag "previous HyperOS attempt found, logs are in pstore"; }
 [ "$(cat $P/houji_overlay 2>/dev/null)" = Y ] || diag "storage protection is not active"
 [ -x /init ] || diag "stock init missing"
+# init 靠这两项找到存储并走正常启动；由 ABL 追加，缺少时启动必然失败
+bc=$(cat /proc/bootconfig 2>/dev/null)
+echo "$bc" | grep -q 'androidboot.boot_devices.*soc/1d84000.ufshc' || diag "bootconfig: boot_devices is $(echo "$bc" | grep boot_devices || echo missing)"
+echo "$bc" | grep -q 'androidboot.force_normal_boot.*1' || diag "bootconfig: force_normal_boot missing"
 part() { for u in /sys/class/block/*/uevent; do grep -qx "PARTNAME=$1" "$u" && { u=${u%/uevent}; echo "${u##*/}"; return; }; done; }
 i=0; while [ -z "$(part userdata)" ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
 for n in userdata metadata; do
@@ -32,5 +36,6 @@ say "HOUJI-ATTEMPT: storage protected, starting HyperOS"
 mkdir -p /houji/lib; mv /lib/modules /houji/lib/ 2>/dev/null; rmdir /lib 2>/dev/null
 unshare -m /houji/agent >/dev/null 2>&1 </dev/null &
 sleep 1
-umount /sys/fs/pstore; umount /sys; umount /dev; umount /proc
+exec </dev/null >/dev/null 2>&1
+umount -l /sys/fs/pstore; umount -l /sys; umount -l /dev; umount -l /proc
 exec /init

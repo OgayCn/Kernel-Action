@@ -1,18 +1,19 @@
 #!/bin/sh
 # 与 HyperOS 并行运行：修正挂载表、显示进度、收集日志。
+# 首先把自己搬到独立的 tmpfs 根目录：init 会清空启动内存盘，并连带卸载其中的挂载点。
 T=/run/houji; mkdir -p $T; mount -t tmpfs tmpfs $T; mkdir -p $T/bin $T/proc $T/sys $T/dev $T/mnt $T/config $T/tmp
 cp /bin/busybox $T/bin/; cp /houji/agent $T/agent; $T/bin/busybox --install -s $T/bin
 if [ -z "$HOUJI_IN" ]; then
     export HOUJI_IN=1; mount -t proc proc $T/proc; mount -t sysfs sysfs $T/sys; mount -t devtmpfs devtmpfs $T/dev; mount -t debugfs debugfs $T/sys/kernel/debug
-    sed '1,/^#MAIN$/d' /houji/agent >$T/main; exec chroot $T /bin/sh /main
+    sed '1,/^#MAIN$/d' /houji/agent >$T/main; cd $T; mount --move . /; exec chroot . /bin/sh /main
 fi
 exit
 #MAIN
 export PATH=/bin
-A="nsenter -t 1 -m chroot /proc/1/root"
-in1() { nsenter --mount=/proc/1/ns/mnt chroot /proc/1/root "$@"; }
+# 进入 init 的挂载空间后，根目录就是 HyperOS 的 /；系统里没有 chroot 命令，也不需要
+in1() { nsenter --mount=/proc/1/ns/mnt "$@"; }
 log() { echo "HOUJI-AGENT: $*" >/dev/kmsg; }
-fixed=; n=0; usb=
+fixed=; n=0; usb=; got=; LIMIT=${HOUJI_LIMIT:-240}
 fix_fstab() { # 临时 /data 不加密：7.3 上还没有安全芯片接口
     in1 /system/bin/cat /vendor/etc/fstab.qcom >/tmp/f 2>/dev/null && [ -s /tmp/f ] || return
     sed -E '/[[:space:]]\/data[[:space:]]/{/mifs/d; s/,(fileencryption|metadata_encryption|keydirectory)=[^,[:space:]]*//g; s/,inlinecrypt//g; s/,(quota|checkpoint=fs)//g}; s/,avb(_keys)?=[^,[:space:]]*//g; s/,avb([,[:space:]])/\1/g' /tmp/f >/tmp/g
@@ -24,10 +25,12 @@ collect() {
     dmesg | redact >/tmp/o/dmesg.txt
     in1 /system/bin/logcat -d -b all -v threadtime 2>&1 | redact | tail -c 12000000 >/tmp/o/logcat.txt
     in1 /system/bin/getprop 2>&1 | redact >/tmp/o/getprop.txt; in1 /system/bin/ps -AZ >/tmp/o/ps.txt 2>&1
-    in1 /system/bin/lshal >/tmp/o/lshal.txt 2>&1 & in1 /system/bin/service list >/tmp/o/services.txt 2>&1 & sleep 8
+    in1 /system/bin/dumpsys -l >/tmp/o/dumpsys-l.txt 2>&1 & in1 /system/bin/lshal >/tmp/o/lshal.txt 2>&1 & in1 /system/bin/service list >/tmp/o/services.txt 2>&1 & sleep 8
     in1 /system/bin/sh -c 'cat /proc/mounts; ls -l /data/tombstones; cat /data/tombstones/tombstone_0?' 2>&1 | redact | head -c 4000000 >/tmp/o/mounts-tombstones.txt
+    redact </proc/bootconfig >/tmp/o/bootconfig.txt
     { cat /sys/module/ufshcd_core/parameters/houji_overlay_used_mb; cat /proc/meminfo; cat /sys/kernel/debug/devices_deferred; } >/tmp/o/state.txt 2>&1
     rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=40 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt
+    log "logs ready: $(ls /tmp/o | wc -l) files, $(wc -c </tmp/o/logcat.txt) bytes of logcat"
 }
 share() {
     udc=$(ls /sys/class/udc | head -1); [ -n "$udc" ] || return 1
@@ -43,7 +46,7 @@ dmesg -n 1
 while :; do
     [ -z "$fixed" ] && fix_fstab
     if [ $((n % 10)) -eq 0 ]; then
-        { printf '\033[2J\033[H'; echo "=========================================="; echo " Xiaomi 14 / Linux $(uname -r) / HyperOS attempt"; echo " real user data: hidden, writes stay in RAM"; echo " time $((n/2))s of 240s    fstab: ${fixed:-waiting}"; echo "=========================================="
+        { printf '\033[2J\033[H'; echo "=========================================="; echo " Xiaomi 14 / Linux $(uname -r) / HyperOS attempt"; echo " real user data: hidden, writes stay in RAM"; echo " time $((n/2))s of ${LIMIT}s    fstab: ${fixed:-waiting}"; echo "=========================================="
           for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.zygote init.svc.surfaceflinger vendor.all.modules.ready vold.decrypt sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
           echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | tail -22 | cut -c1-74
           [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive,"; echo " then hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
@@ -51,5 +54,8 @@ while :; do
     [ -n "$fixed" ] && [ $n -lt 40 ] || sleep 0.5
     [ -z "$fixed" ] && usleep 20000
     n=$((n+1))
-    if [ $n -ge 480 ] && [ -z "$usb" ]; then collect; share && usb=1; fi
+    if [ $n -ge $((LIMIT*2)) ] && [ -z "$usb" ]; then
+        [ -n "$got" ] || { collect; got=1; }
+        share && usb=1 || sleep 2
+    fi
 done

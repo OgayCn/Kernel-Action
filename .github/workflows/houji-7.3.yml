@@ -169,6 +169,7 @@ jobs:
           timeout 200 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a76 -smp 4 -m 3G -nographic -no-reboot -kernel in/Image -initrd hy/ramdisk-houji.lz4 \
             -append 'console=ttyAMA0 rdinit=/houji/start panic=-1 ufshcd_core.houji_overlay=1 houji_permissive=1' > hy.log 2>&1 </dev/null || true
           grep -E 'HOUJI-(START|INIT)' hy.log; grep -q 'diagnostic mode: not a Xiaomi 14' hy.log; grep -q 'HOUJI-INIT: READY' hy.log
+          bash houji-7.3/ci/agent-test/run.sh in/Image hy/ramdisk-houji.lz4
           bash houji-7.3/ci/test-ak3.sh hy busybox sh
           cp -r kp/AnyKernel3 ak2; cp houji-7.3/anykernel/anykernel.sh hy/{boot,vendor_boot,dtbo}.img hy/ramdisk-houji.lz4 ak2/
           V="$(cat in/release.txt)-${GITHUB_SHA::8}"; mkdir dist

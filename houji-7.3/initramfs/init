@@ -39,6 +39,7 @@ summary() {
 report() {
     summary
     echo "=== cmdline"; cat /proc/cmdline
+    echo "=== bootconfig"; cat /proc/bootconfig 2>/dev/null
     echo "=== partitions"; cat /proc/partitions
     echo "=== wifi firmware files"; ls -l /modem/image/kiwi 2>/dev/null
     echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
@@ -48,7 +49,7 @@ report() {
     echo "=== dmesg"; dmesg
 }
 # 去掉序列号、屏幕编号和 MAC 地址，方便直接贴到公开 issue
-redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)=)[^ ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
+redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)[^ =]* ?= ?)[^ ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
 make_disk() { # 内存中的 FAT 小盘，只装报告
     report | redact >/tmp/report.txt
     rm -f /tmp/disk.img # 旧文件可能仍被 USB 占用，换新 inode
@@ -125,6 +126,7 @@ usb_start() { # disk | serial
 screen() {
     printf '\033[2J\033[H'
     echo "=================================================="; echo " Xiaomi 14 / Linux $(uname -r)"; echo " HOUJI-INIT: READY    uptime $(cut -d. -f1 /proc/uptime)s"
+    [ -s /why ] && echo " HyperOS not started: $(cut -c1-300 /why)"
     echo "=================================================="; summary | cut -c1-72 | head -62
     echo "=== last errors"; dmesg -r | grep -E '^<[0-3]>' | sed 's/^<.>//' | tail -8 | cut -c1-72
     echo "--------------------------------------------------"; echo " USB mode: ${mode:-preparing}"
