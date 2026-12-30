@@ -1,5 +1,5 @@
 #!/bin/sh
-# houji 7.3 诊断 initramfs：只读检查硬件并导出日志，不挂载也不写入任何手机分区。
+# houji 7.3 诊断 initramfs：检查硬件并导出日志。唯一访问的手机分区是 modem（只读，用于加载 ADSP 固件）。
 export PATH=/bin:/sbin
 /bin/busybox mkdir -p /proc /sys /dev /run /tmp /config /mnt
 /bin/busybox --install -s /bin
@@ -23,6 +23,15 @@ summary() {
     echo "=== input"; for i in /sys/class/input/event*; do [ -e "$i/device/name" ] && echo "${i##*/} $(cat $i/device/name)"; done
     echo "=== cpu online"; cat /sys/devices/system/cpu/online
     echo "=== max temp (mC)"; cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1
+    echo "=== adsp"; cat /tmp/bringup.log 2>/dev/null
+    for r in /sys/class/remoteproc/remoteproc*; do [ -e "$r/state" ] && echo "$(cat $r/name) $(cat $r/state)"; done
+    echo "=== power"
+    for p in /sys/class/power_supply/*; do
+        [ -e "$p/type" ] || continue; l="${p##*/}:"
+        for a in status health capacity voltage_now current_now temp online usb_type; do [ -r "$p/$a" ] && l="$l $a=$(cat $p/$a 2>/dev/null)"; done
+        echo "$l"
+    done
+    echo "=== pci"; for d in /sys/bus/pci/devices/*; do [ -e "$d/vendor" ] && echo "${d##*/} $(cat $d/vendor) $(cat $d/device)"; done
     echo "=== deferred probe"; cat /sys/kernel/debug/devices_deferred 2>/dev/null
 }
 report() {
@@ -42,12 +51,33 @@ make_disk() { # 内存中的 FAT 小盘，只装报告
     rm -f /tmp/disk.img # 旧文件可能仍被 USB 占用，换新 inode
     dd if=/dev/zero of=/tmp/disk.img bs=1M count=16 2>/dev/null && mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null &&
         mount -t vfat -o loop /tmp/disk.img /mnt || return 1
-    sed 's/$/\r/' /tmp/report.txt >/mnt/report.txt; cp -r /sys/fs/pstore /mnt/pstore 2>/dev/null
+    sed 's/$/\r/' /tmp/report.txt >/mnt/report.txt; mkdir -p /mnt/pstore
+    for f in /sys/fs/pstore/*; do [ -f "$f" ] && redact <"$f" >"/mnt/pstore/${f##*/}.txt"; done
     umount /mnt
+}
+
+partition() { # 分区名 -> 设备节点
+    for u in /sys/class/block/*/uevent; do
+        grep -qx "PARTNAME=$1" "$u" && { u=${u%/uevent}; echo "/dev/${u##*/}"; return 0; }
+    done; return 1
+}
+bringup() {
+    modprobe pci-pwrctrl-pwrseq && echo "pcie power module loaded" || echo "pcie power module FAILED"
+    # 上次内核崩溃过就跳过 ADSP，避免反复重启，并把崩溃日志带出来
+    if ls /sys/fs/pstore/dmesg-* >/dev/null 2>&1; then echo "SAFE MODE: previous crash found, ADSP skipped"; return; fi
+    slot=$(sed -n 's/.*androidboot.slot_suffix *= *"*\(_[ab]\).*/\1/p' /proc/bootconfig 2>/dev/null | head -1); [ -n "$slot" ] || slot=_a
+    part=$(partition modem$slot) || { echo "modem$slot not found"; return; }
+    mkdir -p /modem; mount -t vfat -o ro "$part" /modem || { echo "cannot mount modem$slot"; return; }
+    [ -f /modem/image/adsp.mdt ] || { echo "adsp.mdt missing in modem$slot"; return; }
+    echo /modem/image >/sys/module/firmware_class/parameters/path
+    modprobe qcom_battmgr || echo "battery module FAILED"
+    modprobe qcom_q6v5_pas && echo "adsp firmware from modem$slot" || echo "adsp module FAILED"
 }
 
 if [ "$model" != "Xiaomi 14" ]; then
     # QEMU 自检
+    modprobe pci-pwrctrl-pwrseq; modprobe qcom_battmgr; modprobe qcom_q6v5_pas
+    [ "$(grep -cE '^(pci_pwrctrl_pwrseq|qcom_battmgr|qcom_q6v5_pas) ' /proc/modules)" = 3 ] && echo "HOUJI-INIT: modules ok"
     summary
     make_disk && mount -t vfat -o loop,ro /tmp/disk.img /mnt && grep -q '=== dmesg' /mnt/report.txt && echo "HOUJI-INIT: report disk ok"
     [ "$(echo 'a serialno=abc b 01:23:45:67:89:ab' | redact)" = 'a serialno=REDACTED b xx:xx:xx:xx:xx:xx' ] && echo "HOUJI-INIT: redact ok"
@@ -83,7 +113,7 @@ usb_start() { # disk | serial
 screen() {
     printf '\033[2J\033[H'
     echo "=================================================="; echo " Xiaomi 14 / Linux $(uname -r)"; echo " HOUJI-INIT: READY    uptime $(cut -d. -f1 /proc/uptime)s"
-    echo "=================================================="; summary | cut -c1-72 | head -48
+    echo "=================================================="; summary | cut -c1-72 | head -58
     echo "=== last errors"; dmesg -r | grep -E '^<[0-3]>' | sed 's/^<.>//' | tail -8 | cut -c1-72
     echo "--------------------------------------------------"; echo " USB mode: ${mode:-preparing}"
     case $mode in
@@ -101,6 +131,8 @@ watch_key() { # 音量上键：gpio-keys 产生任意一次按键事件
 }
 mode=; n=0; shpid=; screen; watch_key
 while :; do
+    # 等 UFS 分区就绪并先显示一次基础状态，再启动 ADSP
+    if [ $n -eq 8 ]; then bringup >/tmp/bringup.log 2>&1; screen; fi
     # 等 40 秒让延迟探测的驱动就绪，再生成报告
     if [ -z "$mode" ] && [ $n -ge 40 ] && [ $((n % 5)) -eq 0 ]; then make_disk && usb_start disk && mode=disk; screen; fi
     if [ -e /tmp/key ]; then
