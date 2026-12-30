@@ -123,31 +123,58 @@ gpu_wait() { # 等待音量上键（gpio-keys 的任意一次按键事件）
 }
 # 高通的 GPU 驱动在主线内核上不完整，先用手机自带的 CPU 渲染（ANGLE + SwiftShader），不使用 GPU。
 # 显示服务还不能驱动屏幕，所以反复截图，再由 mirror 搬到屏幕上，会很慢。
-gpu_test() {
-    gpu=1; echo "HOUJI-ATTEMPT: picture test starts" >/dev/kmsg; R=/proc/1/root; H=/vendor/lib64/hw
-    printf '\033[2J\033[H\n\n PICTURE TEST\n\n HyperOS is restarting with CPU rendering.\n This is slow: wait up to 5 minutes for a picture.\n It then stays for a few minutes and changes slowly.\n The touch screen does not work yet.\n' >/dev/tty1
-    in1 /dev/busybox mount --bind $H/vulkan.pastel.so $H/vulkan.adreno.so && log "picture test: CPU Vulkan in place" || log "picture test: CPU Vulkan NOT in place"
-    in1 /system/bin/setprop persist.graphics.egl angle; in1 /system/bin/svc power stayon true
-    in1 /system/bin/setprop ctl.restart surfaceflinger; : >/tmp/gpu.txt; shots=0; frames=0; t0=$(cut -d. -f1 /proc/uptime)
-    while t=$(($(cut -d. -f1 /proc/uptime)-t0)); [ $t -lt 540 ]; do
-        if in1 /system/bin/timeout 25 /system/bin/screencap >/tmp/shot.raw 2>/tmp/shot.err && /mirror /dev/fb0 </tmp/shot.raw 2>>/tmp/shot.err; then
-            frames=$((frames+1)); [ $frames = 1 ] && log "picture test: first frame after ${t}s"
-            if [ $((t/75)) -ge $shots ] && [ $shots -lt 7 ]; then
-                in1 /system/bin/timeout 40 /system/bin/screencap -p >/tmp/o/screen-$t.png 2>/dev/null; shots=$((t/75+1))
-            fi
-        else echo "${t}s: $(tail -n 1 /tmp/shot.err)" >>/tmp/gpu.txt; sleep 3; fi
-        [ $((frames % 15)) -eq 14 ] && in1 /system/bin/timeout 10 /system/bin/input keyevent 224
+tell() { /textmode; printf '\033[2J\033[H\n\n PICTURE TEST\n\n %s\n\n The touch screen does not work yet.\n' "$*" >/dev/tty1; }
+since() { echo $(($(cut -d. -f1 /proc/uptime)-t0)); }
+rec() { in1 /system/bin/logcat -b main,system,crash -v threadtime -T 1 2>&1 | head -c $2 >/tmp/pic-$1.raw & }
+frame() { # 截一张并搬到屏幕；失败时写明是哪一步、什么原因
+    in1 /system/bin/timeout 25 /system/bin/screencap >/tmp/shot.raw 2>/tmp/shot.err; r=$?
+    [ $r = 0 ] && { /mirror /dev/fb0 </tmp/shot.raw 2>>/tmp/shot.err; r=$?; [ $r = 0 ] && return 0; r="mirror $r"; }
+    echo "$(since)s $1: failed ($r) $(wc -c </tmp/shot.raw) bytes: $(tail -n 1 /tmp/shot.err)" >>/tmp/gpu.txt; return 1
+}
+png() { in1 /system/bin/timeout 40 /system/bin/screencap -p >/tmp/o/screen-$1.png 2>/dev/null; }
+# 名称 渲染后端 EGL 模糊算法（空为小米默认）。应用框架此时是停止的，只有图形服务和开机动画
+try() {
+    tell "Trying method $1 (about 1 minute each, 4 in total)"; rec $1 6000000; ok=0
+    setp debug.renderengine.backend $2; setp persist.graphics.egl $3; setp debug.renderengine.blur_algorithm "$4"; setp service.bootanim.exit 0
+    before=$(ls /proc/1/root/data/tombstones 2>/dev/null | grep -cv pb); setp ctl.restart surfaceflinger; sleep 10; setp ctl.start bootanim; t1=$(since)
+    while [ $(($(since)-t1)) -lt 55 ]; do
+        if frame "$1"; then ok=$((ok+1)); [ $ok = 1 ] && log "picture test: method $1 works after $(since)s"; [ $ok = 2 ] && png "method-$1"; [ $ok -ge 6 ] && break
+        else sleep 2; fi
     done
-    log "picture test: $frames frames"
-    { echo "frames $frames"; in1 /system/bin/getprop | grep -E 'boot_completed|graphics.egl|init.svc.(surfaceflinger|zygote)'; in1 /system/bin/timeout 30 /system/bin/dumpsys SurfaceFlinger 2>&1 | head -c 300000; } >>/tmp/gpu.txt
-    rm -f /tmp/shot.raw; /textmode; printf '\033[2J\033[H\n\n Saving the pictures and logs...\n' >/dev/tty1
-    dmesg | tail -n 3000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
-    in1 /system/bin/logcat -d -b all -v threadtime 2>/dev/null | tail -c 12000000 | redact >/tmp/o/logcat-gpu.txt
+    { echo "== method $1: backend=$2 egl=$3 blur=${4:-default} frames=$ok tombstones=$before->$(ls /proc/1/root/data/tombstones 2>/dev/null | grep -cv pb) sf=$(in1 /system/bin/getprop init.svc.surfaceflinger)"
+      in1 /system/bin/timeout 15 /system/bin/dumpsys SurfaceFlinger 2>&1 | grep -aE 'GLES:|EGL|RenderEngine|Vulkan|renderer|ANGLE' | head -n 20
+      n1=$(ls -t /proc/1/root/data/tombstones 2>/dev/null | grep -v pb | head -n 1); [ -n "$n1" ] && head -c 40000 /proc/1/root/data/tombstones/$n1; } >>/tmp/gpu.txt 2>&1
+    log "picture test: method $1: $ok frames"; setp ctl.stop bootanim; [ $ok -ge 3 ]
+}
+gpu_test() {
+    gpu=1; echo "HOUJI-ATTEMPT: picture test starts" >/dev/kmsg; H=/vendor/lib64/hw; : >/tmp/gpu.txt; t0=$(cut -d. -f1 /proc/uptime); good=
+    # 第 0 步：图形服务现在是稳定的（GPU 空跑，画面应为全黑），先确认截图和搬运本身可用
+    tell "Checking the screen copy, a black screen is expected"; frame baseline && { log "picture test: screen copy works"; echo "baseline ok $(od -An -tu4 -N16 /tmp/shot.raw)" >>/tmp/gpu.txt; }
+    setp persist.sys.disable_rescue true; setp persist.sys.rescuepartyplus.disable true; setp ctl.stop zygote
+    in1 /dev/busybox mount --bind $H/vulkan.pastel.so $H/vulkan.adreno.so && log "picture test: CPU Vulkan in place" || log "picture test: CPU Vulkan NOT in place"
+    try gl skiaglthreaded angle "" && good=gl
+    [ -n "$good" ] || { try gl-kawase skiaglthreaded angle kawase && good=gl-kawase; }
+    [ -n "$good" ] || { try vk skiavkthreaded angle kawase && good=vk; }
+    [ -n "$good" ] || { try graphite graphitevkthreaded angle kawase && good=graphite; }
+    if [ -n "$good" ]; then
+        tell "Method $good works. Starting HyperOS, please wait a few minutes"; rec system 12000000; setp ctl.start zygote; in1 /system/bin/svc power stayon true 2>/dev/null
+        t1=$(since); frames=0; shots=0
+        while t=$(($(since)-t1)); [ $t -lt 480 ]; do
+            frame system && { frames=$((frames+1)); [ $((t/60)) -ge $shots ] && { png "system-${t}s"; shots=$((t/60+1)); }; } || sleep 3
+            [ $((frames % 15)) -eq 14 ] && in1 /system/bin/timeout 10 /system/bin/input keyevent 224
+            dmesg | tail -n 400 | grep -q 'init asked to reboot' && { log "picture test: HyperOS asked to reboot"; break; }
+        done
+        log "picture test: $frames system frames"
+    fi
+    tell "Saving the pictures and logs..."
+    { echo "== end: good=${good:-none} at $(since)s"; in1 /system/bin/getprop | grep -E 'boot_completed|graphics.egl|renderengine|init.svc.(surfaceflinger|zygote|bootanim)'; } >>/tmp/gpu.txt
+    rm -f /tmp/shot.raw; for f in /tmp/pic-*.raw; do redact <$f >/tmp/o/$(basename $f .raw).txt; rm -f $f; done
+    dmesg | tail -n 6000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
     echo "" >/config/usb_gadget/houjilog/UDC; echo "" >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file
     mkdisk; echo /tmp/disk.img >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file; ls /sys/class/udc | head -1 >/config/usb_gadget/houjilog/UDC; gpu=done
 }
 redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)[]=: []+)[^] ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
-mkdisk() { rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=90 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt; }
+mkdisk() { rm -f /tmp/disk.img; dd if=/dev/zero of=/tmp/disk.img bs=1M count=160 2>/dev/null; mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null; mount -t vfat -o loop /tmp/disk.img /mnt && cp /tmp/o/* /mnt/; umount /mnt; }
 collect() {
     log "collecting logs"; rm -rf /tmp/o; mkdir -p /tmp/o
     echo w >/proc/sysrq-trigger; echo l >/proc/sysrq-trigger; sleep 1 # 记录卡住的任务
@@ -196,7 +223,7 @@ while :; do
           for p in ro.build.version.incremental init.svc.apexd init.svc.vold init.svc.keystore2 init.svc.zygote init.svc.surfaceflinger init.svc.bootanim apexd.status odsign.verification.done vendor.all.modules.ready sys.boot_completed; do echo "$p = $(in1 /system/bin/getprop $p 2>/dev/null)"; done
           echo "--- keystore errors"; grep -aE ' [EF] (keystore2|DEBUG|libc)' /tmp/live.log 2>/dev/null | cut -c32- | sort | uniq -c | sort -rn | head -7 | cut -c1-148
           echo "--- last init messages"; dmesg | grep -E ' init: |HOUJI' | grep -v ipacm | tail -14 | cut -c1-74
-          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the PICTURE TEST (about 10 minutes).";; done*) echo " PICTURE TEST DONE. Copy everything again (screen-*.png too).";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
+          [ -n "$usb" ] && { echo; echo " DONE. Connect USB, copy everything from the HOUJI73 drive."; case "$gpu$held" in "") echo " THEN press Volume Up ONCE for the PICTURE TEST (5 to 14 minutes).";; done*) echo " PICTURE TEST DONE. Copy everything again.";; esac; echo " Finish: hold Power + Volume Down -> fastboot and restore."; }; } >/dev/tty1
     fi
     [ -n "$fixed" ] && [ $n -lt 40 ] || sleep 0.5
     [ -z "$fixed" ] && usleep 20000
