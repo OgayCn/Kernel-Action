@@ -91,6 +91,8 @@ def validate(kernel):
         raise ValueError("wrong kernel")
     if b"houji_permissive=" in data or b"houji_hold_reboot=" in data:
         raise ValueError("legacy development overrides are not accepted")
+    if b"HOUJI-NATIVE: starter-unavailable" not in data or b"/houji/start" not in data:
+        raise ValueError("missing SM8650 trial init guard")
 
 
 if __name__ == "__main__":

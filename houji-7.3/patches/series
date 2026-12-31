@@ -88,3 +88,4 @@
 0090-input-houji-arm-recovery-before-enabling-touch-IRQ.patch
 0091-input-houji-add-read-only-irq-counters.patch
 0092-input-houji-log-optional-application-geometry.patch
+0093-init-keep-sm8650-ram-trial-from-falling-through.patch
