@@ -27,6 +27,8 @@ jobs:
           cp arch/arm64/boot/dts/qcom/sm8650-xiaomi-houji{,-kgsl}.dtb "$GITHUB_WORKSPACE/"
           python3 "$GITHUB_WORKSPACE/houji-7.3/kgsl/check-dt.py" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji.dtb" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji-kgsl.dtb"
           python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-reserved.py" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji.dtb" "$GITHUB_WORKSPACE/houji-7.3/ci/reserved-OS4.0.2.0.XNCCN.txt"
+      - name: 用原厂两版 SM8650 设备树核对 GPIO 保留范围和改名路径
+        run: bash houji-7.3/ci/prepare-armada.sh "$RUNNER_TEMP/armada" sm8650-xiaomi-houji{,-kgsl}.dtb
       - uses: actions/upload-artifact@v6
         with: { name: houji-dtb, path: 'sm8650-xiaomi-houji*.dtb', retention-days: 14 }
   initramfs:
@@ -157,7 +159,7 @@ jobs:
         env: { PATCH_ACCESS_TOKEN: '${{ secrets.PATCH_ACCESS_TOKEN }}' }
         run: |
           set -euo pipefail; source houji-7.3/PINS.env
-          git init -q armada; git -C armada fetch -q --depth=1 https://github.com/yoni13/armada-houji "$ARMADA_COMMIT"; git -C armada checkout -q FETCH_HEAD
+          bash houji-7.3/ci/prepare-armada.sh armada in/sm8650-xiaomi-houji{,-sde}.dtb
           bash houji-7.3/ci/modules.sh in/modules.tar.zst in/initramfs.cpio.gz
           if zcat in/initramfs.cpio.gz | grep -aq wptest; then echo '::error::成品中混入了写入测试程序'; exit 1; fi
           grep -qx 'CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT=y' in/kernel.config
