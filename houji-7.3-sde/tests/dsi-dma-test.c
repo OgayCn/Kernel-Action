@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <stddef.h>
+#include <sys/types.h>
 
 typedef uint64_t u64;
 typedef uint32_t u32;
@@ -154,7 +156,7 @@ enum { MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT = 2, MIPI_DSI_RX_GENERIC_SHORT_R
        MIPI_DSI_GENERIC_READ_REQUEST_0_PARAM = 4, MIPI_DSI_GENERIC_READ_REQUEST_1_PARAM = 0x14,
        MIPI_DSI_GENERIC_READ_REQUEST_2_PARAM = 0x24, MIPI_DSI_DCS_READ = 0x06,
        MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE = 0x37, DSI_OP_CMD_MODE = 1,
-       DSI_OP_VIDEO_MODE, DSI_CTRL_VERSION_2_4 = 24 };
+       DSI_OP_VIDEO_MODE };
 static bool mipi_dsi_packet_format_is_short(u8 t)
 {
     return t == 5 || t == 0x15 || t == MIPI_DSI_DCS_READ ||
@@ -187,6 +189,8 @@ struct dsi_ctrl {
     u32 cmd_len, cmd_buffer_iova, cmd_trigger_line, cmd_trigger_frame;
     int version;
     bool secure_mode, houji_first_tx, cmd_mode, enable_cmd_dma_stats;
+    bool houji_pre_sample;
+    u32 houji_pre_status, houji_pre_int, houji_pre_fifo;
     bool post_tx_queued, ctrl_lock, masked, engine;
     u32 pending_cmd_flags;
     ktime_t cmd_success_ts;
@@ -194,7 +198,12 @@ struct dsi_ctrl {
     struct { void *priv; int (*dsi_clk_cb)(void *, struct dsi_clk_ctrl_info); } clk_cb;
 };
 struct dsi_display_ctrl { struct dsi_ctrl *ctrl; };
-struct dsi_panel { int panel_mode; bool esd_recovery_pending; };
+struct dsi_panel {
+    int panel_mode;
+    bool esd_recovery_pending;
+    struct mipi_dsi_host *host;
+    struct dsi_display_mode *cur_mode;
+};
 struct mipi_dsi_host { struct dsi_display *display; };
 struct dsi_display {
     struct dsi_display_ctrl ctrl[2];
@@ -301,9 +310,11 @@ static void emit(const void *src, u32 size)
     nsent += size;
     ++kicks;
 }
+static bool n3_replay;
 static void kick(struct dsi_ctrl_hw *hw, struct dsi_ctrl_cmd_dma_info *cmd, u32 flags)
 {
     CHECK(!cpu_owned && published && ordered);
+    CHECK(cmd->use_lpm == n3_replay);
     CHECK(cmd->offset == segments[0].addr && flags == DSI_CTRL_CMD_LAST_COMMAND);
     CHECK(cmd->length && cmd->length <= sizeof(dev_mem));
     CHECK(!memcmp(cpu_mem, dev_mem, cmd->length));
@@ -353,7 +364,7 @@ static void setup(unsigned int npages)
             .clear_rdbk_register = clear_read, .get_cmd_read_data = read_data,
         },
         .drm_dev = &drm, .clk_cb.dsi_clk_cb = set_clock,
-        .host_config.panel_mode = DSI_OP_CMD_MODE, .version = 28,
+        .host_config.panel_mode = DSI_OP_CMD_MODE, .version = DSI_CTRL_VERSION_2_8,
         .vaddr = cpu_mem, .cmd_buffer_iova = segments[0].addr, .tx_cmd_buf = &bo.base,
     };
 }
@@ -595,7 +606,104 @@ static void abort_tests(void)
     disp.ctrl[1].ctrl = NULL;
     puts("PASS mixed-mode rejection, failed packet/read, ESD cancellation, 4K limit and vote balance");
 }
-static unsigned int traces, packets, transactions;
+static unsigned int traces, packets, transactions, startups;
+
+/* Replay the first two LP batches without clearing the host between them. */
+enum dsi_cmd_set_type { DSI_CMD_SET_MI_ROUND_CORNER_ON, DSI_CMD_SET_ON, DSI_CMD_SET_VID_SWITCH_OUT };
+enum dsi_cmd_set_state { DSI_CMD_SET_STATE_LP };
+struct dsi_cmd_set {
+    struct dsi_cmd_desc *cmds;
+    u32 count;
+    enum dsi_cmd_set_state state;
+};
+struct mode_info { struct dsi_cmd_set cmd_sets[2]; };
+struct dsi_display_mode { struct mode_info *priv_info; };
+
+static u32 regs[DSI_VBIF_CTRL / 4 + 1];
+static bool mmio_ordered;
+static void write_reg(struct dsi_ctrl_hw *hw, u32 reg, u32 value)
+{
+    CHECK(hw == &ctrl.hw && ctrl.ctrl_lock && ctrl.engine && !cpu_owned && published && ordered);
+    CHECK(reg <= DSI_VBIF_CTRL && !(reg % 4));
+    if (reg != DSI_CMD_MODE_DMA_SW_TRIGGER) {
+        CHECK(!mmio_ordered);
+        regs[reg / 4] = value;
+        return;
+    }
+    CHECK(mmio_ordered && value == 1 && kicks < 2 && irq == kicks + 1);
+    CHECK(ctrl.houji_first_tx == !!kicks && ctrl.houji_pre_sample);
+    CHECK(ctrl.houji_pre_status == 0x20000 && ctrl.houji_pre_int == 0x2000002);
+    CHECK(ctrl.houji_pre_fifo == 0x11111010);
+    CHECK(regs[DSI_COMMAND_MODE_DMA_CTRL / 4] == (BIT(28) | BIT(26)));
+    CHECK(regs[DSI_DMA_FIFO_CTRL / 4] == (BIT(20) | BIT(16) | BIT(2)));
+    CHECK(regs[DSI_VBIF_CTRL / 4] == (BIT(5) | 7));
+    CHECK(regs[DSI_DMA_CMD_OFFSET / 4] == segments[0].addr);
+    u32 len = regs[DSI_DMA_CMD_LENGTH / 4];
+    CHECK(len == (kicks ? 432 : 12) && !memcmp(cpu_mem, dev_mem, len));
+    emit(dev_mem, len);
+    /* Different status on the second kick must not replace the first sample. */
+    regs[DSI_STATUS / 4] = 0;
+    mmio_ordered = published = ordered = false;
+}
+#define container_of(ptr, type, field) ((type *)((char *)(ptr) - offsetof(type, field)))
+#define DSI_R32(hw, reg) regs[(reg) / 4]
+#define DSI_W32(hw, reg, val) write_reg(hw, reg, val)
+#define wmb() do { CHECK(!mmio_ordered); mmio_ordered = true; } while (0)
+#include "startup.inc"
+#undef wmb
+
+static void startup(const u8 *corner, size_t corner_size, const u8 *on, size_t on_size,
+                    const u8 *expected_on)
+{
+    static const u8 expected_corner[] = {
+        3, 0, 0x39, 0x40, 0xf0, 0xaa, 0x18, 0xff, 0xb0, 0x80, 0x15, 0x80
+    };
+    struct dsi_cmd_desc corner_cmds[2] = {0}, on_cmds[36] = {0};
+    struct mode_info info = { .cmd_sets = {
+        [DSI_CMD_SET_MI_ROUND_CORNER_ON] = {corner_cmds, 2, DSI_CMD_SET_STATE_LP},
+        [DSI_CMD_SET_ON] = {on_cmds, 36, DSI_CMD_SET_STATE_LP},
+    }};
+    struct dsi_display_mode mode = { .priv_info = &info };
+    clear_tx();
+    CHECK(!dsi_panel_create_cmd_packets((const char *)corner, corner_size, 2, corner_cmds));
+    CHECK(!dsi_panel_create_cmd_packets((const char *)on, on_size, 36, on_cmds));
+    panel.host = &host;
+    panel.cur_mode = &mode;
+    ctrl.houji_first_tx = ctrl.houji_pre_sample = false;
+    ctrl.houji_pre_status = ctrl.houji_pre_int = ctrl.houji_pre_fifo = 0;
+    ctrl.hw.ops.kickoff_command = dsi_ctrl_hw_cmn_kickoff_command;
+    memset(regs, 0, sizeof(regs));
+    regs[DSI_COMMAND_MODE_DMA_CTRL / 4] = BIT(31) | BIT(30) | BIT(29) | BIT(24);
+    regs[DSI_DMA_FIFO_CTRL / 4] = BIT(2);
+    regs[DSI_VBIF_CTRL / 4] = BIT(5);
+    regs[DSI_STATUS / 4] = 0x20000;
+    regs[DSI_INT_CTRL / 4] = 0x2000002;
+    regs[DSI_FIFO_STATUS / 4] = 0x11111010;
+    CHECK(!dsi_panel_tx_cmd_set(&panel, DSI_CMD_SET_MI_ROUND_CORNER_ON));
+    verify(1, 0, expected_corner, sizeof(expected_corner));
+    CHECK(ctrl.houji_first_tx && waits == 1 && pm_gets == 1 && pm_puts == 1);
+    CHECK(corner_cmds[1].msg.type == 0x15 && corner_cmds[1].msg.flags == 2);
+    CHECK(corner_cmds[1].ctrl_flags == 0x60);
+    CHECK(!dsi_panel_tx_cmd_set(&panel, DSI_CMD_SET_ON));
+    CHECK(nsent == 444 && !memcmp(sent + 12, expected_on, 432));
+    CHECK(kicks == 2 && !fifo && irq == 2 && waits == 2 && reset == 2);
+    CHECK(cpu_syncs == 2 && dev_syncs == 2 && barriers == 2 && pm_gets == 2 && pm_puts == 2);
+    for (unsigned int j = 0; j < 2; ++j) {
+        struct dsi_cmd_set *set = &info.cmd_sets[j];
+        for (unsigned int i = 0; i < set->count; ++i) {
+            struct dsi_cmd_desc *cmd = &set->cmds[i];
+            bool last = i == set->count - 1;
+            CHECK(cmd->msg.flags == (MIPI_DSI_MSG_USE_LPM | (last ? 0 : MIPI_DSI_MSG_BATCH_COMMAND)));
+            CHECK(cmd->ctrl_flags == (DSI_CTRL_CMD_FETCH_MEMORY | (last ? DSI_CTRL_CMD_LAST_COMMAND : 0)));
+            kfree(cmd->msg.tx_buf);
+        }
+    }
+    panel.cur_mode = NULL;
+    ctrl.hw.ops.kickoff_command = kick;
+    clear_tx();
+    ++startups;
+}
+
 static void replay(const u8 *input, size_t bytes, unsigned int count, const u32 *ends,
                    const u8 *expected, size_t length)
 {
@@ -605,6 +713,8 @@ static void replay(const u8 *input, size_t bytes, unsigned int count, const u32 
     clear_tx();
     CHECK(!dsi_panel_create_cmd_packets((const char *)input, bytes, count, cmds));
     for (unsigned int i = 0; i < count; i++) {
+        /* All N3 command sets here have dsi_lp_mode, checked in the generator. */
+        cmds[i].msg.flags |= MIPI_DSI_MSG_USE_LPM;
         CHECK(!dsi_host_transfer_sub(&host, &cmds[i]));
         CHECK(cmds[i].last_command == !!ends[i]);
         if (ends[i]) {
@@ -628,8 +738,11 @@ int main(void)
     setup(1); acquire();
     synthetic_tests();
     abort_tests();
+    n3_replay = true;
 #include "vectors.inc"
     release();
+    CHECK(traces == 12 && startups == 11);
+    puts("PASS 11 N3 LP startups, 12-byte round corner then 432-byte ON, B25 MMIO and first sample");
     printf("PASS N3 round corner + 11 on sequences, %u packets in %u DMA submissions\n",
            packets, transactions);
     return 0;

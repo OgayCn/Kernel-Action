@@ -33,6 +33,7 @@ def fragment(path, pattern):
 
 
 def definitions():
+    yield fragment(dsi / "dsi_ctrl_hw.h", r"^enum dsi_ctrl_version \{[\s\S]*?^\};")
     for path, names in [
         (mipi, ["mipi_dsi_msg", "mipi_dsi_packet"]),
         (dsi / "dsi_defs.h", ["dsi_cmd_desc"]),
@@ -43,6 +44,10 @@ def definitions():
     for path, prefix in [
         (dsi / "dsi_ctrl.h", "DSI_CTRL_CMD_|DSI_CTRL_MAX_CMD_FIFO_|DSI_EMBEDDED_MODE_"),
         (dsi / "dsi_ctrl_hw.h", "DSI_CTRL_HW_CMD_WAIT_FOR_TRIGGER"),
+        (dsi / "dsi_ctrl_hw_cmn.c", "DSI_VBIF_CTRL_PRIORITY"),
+        (dsi / "dsi_ctrl_reg.h", r"DSI_(?:COMMAND_MODE_DMA_CTRL|DMA_FIFO_CTRL|DMA_CMD_OFFSET|"
+                                 r"DMA_CMD_LENGTH|VBIF_CTRL|CMD_MODE_DMA_SW_TRIGGER|"
+                                 r"STATUS|INT_CTRL|FIFO_STATUS)\b"),
         (dsi / "dsi_panel.h", "MIPI_DSI_MSG_"),
         (mipi, "MIPI_DSI_MSG_USE_LPM"),
         (msm / "msm_gem.h", "MSM_BO_EXTBUF"),
@@ -81,9 +86,13 @@ def n3_vectors(path, prop, count):
     sets = re.findall(rf"{re.escape(prop)}\s*=\s*\[(.*?)\];", source, re.S)
     if len(sets) != count:
         raise ValueError(f"{path}: {prop}: expected {count} instances, found {len(sets)}")
+    states = re.findall(rf'{re.escape(prop)}-state\s*=\s*"([^"]+)"\s*;', source)
+    if states != ["dsi_lp_mode"] * count:
+        raise ValueError(f"{path}: {prop}: expected {count} LP command sets, found {states}")
     for raw in sets:
         data = bytes.fromhex(raw)
         ends, expected = [], bytearray()
+        first = None
         pos = 0
         while pos < len(data):
             header = data[pos:pos + 7]
@@ -102,28 +111,41 @@ def n3_vectors(path, prop, count):
                 expected.extend(payload + b"\xff" * (-length % 4))
             ends.append(len(expected) if end else 0)
             pos += length + 7
+            if end and first is None:
+                first = (pos, len(ends), len(expected))
         if not ends or not ends[-1]:
             raise ValueError("unterminated N3 batch")
-        yield data, ends, expected
+        yield data, ends, expected, first
 
 
 def vectors():
     sets = list(n3_vectors(dts / f"{n3}-common.dtsi", "mi,mdss-dsi-round-corner-on-command", 1))
     sets += list(n3_vectors(dts / f"{n3}.dtsi", "qcom,mdss-dsi-on-command", 11))
-    for i, (data, ends, expected) in enumerate(sets):
+    for i, (data, ends, expected, first) in enumerate(sets):
+        size, records, dma_len = first
+        if (records, dma_len) != ((36, 432) if i else (2, 12)):
+            raise ValueError(f"N3 set {i}: unexpected first submission: {first}")
+        if not i and size != len(data):
+            raise ValueError("N3 round corner must be a single submission")
         for label, buf in (("input", data), ("expect", expected)):
             yield f"static const u8 {label}{i}[] = {{" + ",".join(map(str, buf)) + "};\n"
         yield f"static const u32 ends{i}[] = {{" + ",".join(map(str, ends)) + "};\n"
         yield f"replay(input{i}, sizeof(input{i}), {len(ends)}, ends{i}, expect{i}, sizeof(expect{i}));\n"
+        if i:
+            yield f"startup(input0, sizeof(input0), input{i}, {size}, expect{i});\n"
 
 
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
     for name, parts in [("types", definitions()), ("driver", functions()), ("vectors", vectors())]:
         (out / f"{name}.inc").write_text("".join(parts), encoding="utf-8")
+    # The panel sender has two signatures selected by MI_DISPLAY_MODIFY.
+    panel = fragment(dsi / "dsi_panel.c", r"^#ifdef MI_DISPLAY_MODIFY\nint dsi_panel_tx_cmd_set\([\s\S]*?^\}")
+    hw = fragment(dsi / "dsi_ctrl_hw_cmn.c", r"^void dsi_ctrl_hw_cmn_kickoff_command\([\s\S]*?^\}")
+    (out / "startup.inc").write_text(panel + hw, encoding="utf-8")
     binary = out / ("test.exe" if os.name == "nt" else "test")
     hostcc = shlex.split(os.getenv("HOSTCC", "cc"))
     subprocess.run([*hostcc, "-std=gnu11", "-O1", "-UNDEBUG", "-funsigned-char", "-Wall", "-Werror",
                     "-Wno-sign-compare", "-Wno-unused-but-set-variable", "-I", tmp,
                     str(Path(__file__).with_name("dsi-dma-test.c")), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
