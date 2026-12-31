@@ -60,9 +60,8 @@ with tempfile.TemporaryDirectory() as tmp:
     execute = subprocess.run
     with patch.object(subprocess, "run", make), redirect_stdout(StringIO()) as stream:
         assert not ci["main"](board, target)
-        assert ci["audit"](board, target, out) == dict(
-            lost=2, modularized=1, added=2, value=1, **{"built-in": 1})
-        assert len(stream.getvalue().split("::warning::")) == 4
+        reject(ci["audit"], board, target, out)
+        assert stream.getvalue().count("::error::expanded GKI ") == 3
         assert (out / "gki.config").read_text(encoding="utf-8") == base
         assert (out / "gki-diff.tsv").read_text(encoding="utf-8").splitlines()[1:] == [
             "lost\tCONFIG_A\ty\tn\timplicit", "lost\tCONFIG_B\tm\tn\timplicit",
@@ -71,6 +70,15 @@ with tempfile.TemporaryDirectory() as tmp:
             "value\tCONFIG_V\t15\t16\timplicit"]
         assert target.read_text(encoding="utf-8") == phone
         assert (src / "Kconfig").read_bytes() == b"patched\n"
+        fonts = {"CONFIG_FONT_AUTOSELECT": "y", "CONFIG_FONT_8x16": "y"}
+        for vga in ("y", "n", "m"):
+            for ter in ("y", "n", "m"):
+                actual = {"CONFIG_FONT_8x16": vga, "CONFIG_FONT_TER16x32": ter}
+                bad = ci["check_expanded"](fonts, actual)
+                assert ("CONFIG_FONT_AUTOSELECT" in bad) == (vga != "y" or ter != "y")
+                assert ("CONFIG_FONT_8x16" in bad) == (vga != "y")
+        target.write_text(base.replace("CONFIG_C=m", "CONFIG_C=y"), encoding="utf-8")
+        assert ci["audit"](board, target, out)["built-in"] == 1
         target.write_text(phone.replace("VERSION=1", "VERSION=3"), encoding="utf-8")
         reject(ci["audit"], board, target, out)
         reject(ci["export_reference"], src, "0" * 40, out)

@@ -69,6 +69,23 @@ def differences(base, actual):
         yield kind, key, old, new
 
 
+def check_expanded(base, actual):
+    bad = []
+    for kind, key, old, new in differences(base, actual):
+        if kind not in ("lost", "modularized"):
+            continue
+        # lib/fonts/Kconfig selects 8x16 only if no other font was selected.
+        # The N3 text console adds TER16x32, keeping the original 8x16 data.
+        if (key == "CONFIG_FONT_AUTOSELECT" and old == "y" and new == "n"
+                and base.get("CONFIG_FONT_8x16") == actual.get("CONFIG_FONT_8x16") == "y"
+                and actual.get("CONFIG_FONT_TER16x32") == "y"):
+            print("GKI FONT_AUTOSELECT replaced by explicit 8x16 and TER16x32")
+            continue
+        print(f"::error::expanded GKI {kind} {key} {old} -> {new}")
+        bad.append(key)
+    return bad
+
+
 def export_reference(source, pin, clean):
     # source.sh applies patches to the working tree only. A separate checkout
     # of the verified index leaves both the board build and its .config intact.
@@ -110,12 +127,13 @@ def audit(board, config, out):
         totals[kind] += 1
         origin = "fragment" if key in fragment else "implicit"
         rows.append("\t".join((kind, key, old, new, origin)))
-        if kind in ("lost", "modularized", "value"):
-            prefix = "::warning::" if kind != "value" else ""
-            print(f"{prefix}GKI {kind} {key} {old} -> {new} ({origin})")
+        if kind == "value":
+            print(f"GKI {kind} {key} {old} -> {new} ({origin})")
     (out / "gki-diff.tsv").write_text("\n".join(rows) + "\n", encoding="utf-8")
     enabled = sum(v in ("y", "m") for v in baseline.values())
     print(f"Expanded GKI {pin}: {len(baseline)} entries ({enabled} enabled), {totals}")
+    if check_expanded(baseline, actual):
+        raise ValueError("expanded GKI regression")
     return totals
 
 

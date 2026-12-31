@@ -6,7 +6,7 @@
 
 编译时对照 Google 的 `gki_defconfig` 与 [机型配置](houji.config)。日志会列出显式差异，包括把 `CFG80211`、`MAC80211` 和 `RFKILL` 从模块改为内建。配置检查无法验证真机功能。6.1 的厂商模块需要逐项核对接口，并针对当前内核重新编译。
 
-CI 还用同一套工具链在未打补丁的 Google 源码上运行 `make gki_defconfig`。`houji-kernel` 产物中的 `ci-only/gki.config` 是展开的基线，`ci-only/gki-diff.tsv` 列出它与 `kernel.config` 的差异及其是否来自机型配置。先检查 `lost`（功能关闭或缺失）、`modularized`（内建改为模块）及 `value`（参数变化）。前两类会在日志中告警。显式 GKI 配置或机型配置不符合预期时会停止构建。
+CI 还用同一套工具链在未打补丁的 Google 源码上运行 `make gki_defconfig`。`houji-kernel` 产物中的 `ci-only/gki.config` 是展开的基线，`ci-only/gki-diff.tsv` 列出它与 `kernel.config` 的差异及其是否来自机型配置。新增 `lost`（功能关闭或缺失）或 `modularized`（内建改为模块）会停止构建。`value` 列出参数变化。唯一例外是 [FONT_AUTOSELECT](https://android.googlesource.com/kernel/common/+/eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7/lib/fonts/Kconfig) 这个默认字体选择条件，它在指定 TER16x32 后自动关闭。CI 要求原有 8×16 字体和新增 16×32 字体同时内建。
 
 同一构建包含多种测试包。只使用 [#9](https://github.com/OgayCn/Kernel-Action/issues/9) 中明确指定的 ZIP，先核对文件名和 SHA-256。几种包的按键功能不同。
 
