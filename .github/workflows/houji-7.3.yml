@@ -95,7 +95,7 @@ jobs:
           CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3/kgsl/build.sh" . "$O/kgsl"; mv "$O/kgsl"/msm_kgsl.{ko,h} "$O/"; llvm-strip --strip-debug "$O/msm_kgsl.ko"; rm -rf "$O/kgsl"; modinfo "$O/msm_kgsl.ko" | grep -E "vermagic|depends|import_ns"
           ccache -s | head -12
           make -s INSTALL_MOD_PATH="$RUNNER_TEMP/m" INSTALL_MOD_STRIP=1 modules_install
-          cp arch/arm64/boot/Image "$O/"; cp .config "$O/kernel.config"; cp System.map "$O/"
+          cp arch/arm64/boot/Image "$O/"; cp .config "$O/kernel.config"; cp System.map Module.symvers "$O/"
           make -s kernelrelease | tee "$O/release.txt"; tar -C "$RUNNER_TEMP/m" --zstd -cf "$O/modules.tar.zst" lib; ls -lh "$O"
       - uses: actions/cache/save@v5
         if: always()
