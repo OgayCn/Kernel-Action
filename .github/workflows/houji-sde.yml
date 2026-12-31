@@ -1,0 +1,39 @@
+name: 小米 14 / 7.3 显示驱动（SDE）试编译
+# 只统计小米公开的高通显示驱动离 7.3 有多远，不产出可用的模块或可刷的包
+on:
+  push:
+    branches: [port/houji-android18-7.3-sde]
+    paths: ['houji-7.3-sde/**', '.github/workflows/houji-sde.yml']
+permissions:
+  contents: read
+concurrency:
+  group: houji-sde-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  sde:
+    name: 试编译 SDE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq bison flex libssl-dev libelf-dev
+      - name: 获取内核源码与编译器
+        run: |
+          set -euo pipefail; source houji-7.3/PINS.env; T="$RUNNER_TEMP"
+          bash houji-7.3/ci/source.sh "$T/k" & a=$!
+          d="$T/clang"; git init -q "$d"; git -C "$d" remote add o https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          git -C "$d" config remote.o.promisor true; git -C "$d" config remote.o.partialclonefilter blob:none
+          git -C "$d" sparse-checkout set "clang-$CLANG_VERSION"; git -C "$d" fetch -q --depth=1 --filter=blob:none o "$CLANG_COMMIT"; git -C "$d" checkout -q FETCH_HEAD
+          wait $a; echo "$d/clang-$CLANG_VERSION/bin" >> "$GITHUB_PATH"
+      - name: 准备内核树
+        run: |
+          set -euo pipefail; cd "$RUNNER_TEMP/k"; export ARCH=arm64 LLVM=1
+          make -s gki_defconfig
+          scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/houji-7.3/houji.config" >/dev/null
+          # 这里只编译模块，不需要 Rust 和 BTF
+          scripts/config -d RUST -d DEBUG_INFO_BTF -d MODVERSIONS; make -s olddefconfig; make -s -j"$(nproc)" modules_prepare
+      - name: 试编译 SDE
+        run: bash houji-7.3-sde/probe.sh "$RUNNER_TEMP/k" out
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with: { name: sde-probe, path: out, retention-days: 7, if-no-files-found: ignore }
