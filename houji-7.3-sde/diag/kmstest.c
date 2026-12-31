@@ -427,6 +427,10 @@ static void receipts(const struct drm_event_vblank *events, const double *receiv
 	    gap[0], gap[(FLIPS - 2) / 2], gap[((FLIPS - 1) * 95 - 1) / 100], gap[FLIPS - 2]);
 }
 
+#ifdef HOUJI_KMS_ATOMIC
+#include "kms-atomic.h"
+#endif
+
 static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struct buf b[2],
 		      const uint32_t *rows, int reverse, struct drm_event_vblank *last,
 		      uint32_t *last_counter)
@@ -472,10 +476,16 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 		if (draw > draw_max)
 			draw_max = draw;
 		limit = now() + 2;
+#ifdef HOUJI_KMS_ATOMIC
+		int commit_rc = atomic_update(fd, &f, limit);
+		if (commit_rc)
+			return commit_rc;
+#else
 		if (ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &f)) {
 			say("flip %d FAILED: %s", n, strerror(errno));
 			return 1;
 		}
+#endif
 		while (!flipped) {
 			int left = (limit - now()) * 1000;
 
@@ -505,6 +515,13 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 			say("flip %d FAILED: took longer than 2 s", n);
 			return 124;
 		}
+#ifdef HOUJI_KMS_ATOMIC
+		/* drm_vblank.c passes one timestamp to the event and its fence. */
+		if (screen.signaled_ns / 1000 != (uint64_t)events[n].tv_sec * 1000000 + events[n].tv_usec) {
+			say("ATOMIC flip %d fence/event time mismatch FAILED", n + 1);
+			return 1;
+		}
+#endif
 		done++;
 		if (n < 3 || n % 60 == 59)
 			say("flip %d done after %.2f s", n + 1, now() - t0);
@@ -533,6 +550,10 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 		say("DRM sequence or timestamp did not advance between passes FAILED");
 		return 1;
 	}
+#ifdef HOUJI_KMS_ATOMIC
+	say("ATOMIC verified commits=%u sync_files=%u matching_events=%d",
+	    screen.commits, screen.sync_ok, (reverse + 1) * done);
+#endif
 	*last = events[FLIPS - 1];
 	*last_counter = v1.reply.sequence;
 	return 0;
@@ -671,6 +692,10 @@ int main(int argc, char **argv)
 		b = imports.pair;
 	}
 
+#ifdef HOUJI_KMS_ATOMIC
+	struct drm_set_client_cap cap = { .capability = DRM_CLIENT_CAP_ATOMIC, .value = 1 };
+	run(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap, "enable atomic KMS");
+#endif
 	res.connector_id_ptr = (uintptr_t)cons;
 	res.crtc_id_ptr = (uintptr_t)crtcs;
 	res.encoder_id_ptr = (uintptr_t)encs;
@@ -778,7 +803,13 @@ int main(int argc, char **argv)
 	set.count_connectors = 1;
 	set.mode = mode;
 	set.mode_valid = 1;
-#ifdef HOUJI_TEST_VKMS
+#ifdef HOUJI_KMS_ATOMIC
+	if (atomic_mode(fd, i, con.connector_id, &set))
+		return 1;
+#ifndef HOUJI_TEST_VKMS
+	sleep(3);
+#endif
+#elif defined(HOUJI_TEST_VKMS)
 	run(fd, DRM_IOCTL_MODE_SETCRTC, &set, "set the virtual display mode");
 #else
 	run(fd, DRM_IOCTL_MODE_SETCRTC, &set, "turn the panel on");

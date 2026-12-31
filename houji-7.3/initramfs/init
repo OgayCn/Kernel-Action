@@ -97,7 +97,10 @@ if [ "$model" != "Xiaomi 14" ]; then
         /qemu-dma-heap && echo "HOUJI-INIT: DMA buffers ok"
         insmod /vkms.ko enable_cursor=0 enable_writeback=0 &&
             HOUJI_QEMU_STDOUT_ONLY=1 /qemu-kms --dmabuf &&
-            echo "HOUJI-INIT: VKMS PRIME ok"
+            echo "HOUJI-INIT: VKMS PRIME ok" &&
+            echo "HOUJI-INIT: VKMS ATOMIC start" &&
+            HOUJI_QEMU_STDOUT_ONLY=1 /qemu-atomic --dmabuf &&
+            echo "HOUJI-INIT: VKMS ATOMIC ok"
     fi
     if modprobe pci-pwrctrl-pwrseq && modprobe qcom_battmgr &&
         modprobe qcom_q6v5_pas && modprobe ath12k_wifi7 &&

@@ -72,7 +72,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "KMS-TEST: PRIME " not in p.stdout and "COEXIST" not in p.stdout
         assert ("DMABUF PASSED" in p.stdout) == (code == 0)
         if code == 0:
-            check = runpy.run_path(str(tests.parents[1] / "houji-7.3/ci/check-vkms.py"))["check"]
+            checks = runpy.run_path(str(tests.parents[1] / "houji-7.3/ci/check-vkms.py"))
+            check = checks["check"]
             serial = p.stdout + "HOUJI-INIT: VKMS PRIME ok\n"
             assert check(serial)["intervals"] == 239
             for bad in (p.stdout, serial * 2, serial + "KMS-TEST: cleanup FAILED\n",
@@ -86,4 +87,26 @@ with tempfile.TemporaryDirectory() as tmp:
                 except ValueError:
                     continue
                 raise AssertionError("accepted invalid VKMS serial output")
+            # The real atomic ioctls run twice under QEMU. Here only exercise
+            # the serial validator, including a legacy success masking a failure.
+            atomic = re.sub(r"KMS-TEST: \d+ set the virtual display mode",
+                            "KMS-TEST: ATOMIC TEST_ONLY ok primary XR24 full frame\n"
+                            "KMS-TEST: ATOMIC modeset complete, nonblocking flips with OUT_FENCE_PTR", serial)
+            atomic = atomic.replace("KMS-TEST: VKMS CPU", "KMS-TEST: ATOMIC verified commits=240 "
+                                    "sync_files=240 matching_events=240\nKMS-TEST: VKMS CPU")
+            begin = "HOUJI-INIT: VKMS ATOMIC start\n"
+            combined = serial + begin + atomic.replace("VKMS PRIME ok", "VKMS ATOMIC ok")
+            assert all(s["intervals"] == 239 for s in checks["check_pair"](combined))
+            for bad in (serial, serial + begin + serial, combined * 2,
+                        combined.replace("matching_events=240", "matching_events=2400"),
+                        combined.replace("sync_files=240", "sync_files=239"),
+                        combined.replace("TEST_ONLY ok", "TEST_ONLY FAILED"),
+                        combined.replace("VKMS ATOMIC ok", "missing"),
+                        combined.replace("VKMS PRIME ok", "missing"),
+                        combined.replace(begin, begin + "KMS-TEST: ATOMIC fence TIMEOUT\n")):
+                try:
+                    checks["check_pair"](bad)
+                except ValueError:
+                    continue
+                raise AssertionError("accepted invalid combined VKMS log")
     print("PASS: VKMS only in CI, 1200x2670 at 60 Hz, cleanup before success")

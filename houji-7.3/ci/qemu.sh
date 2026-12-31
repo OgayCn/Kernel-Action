@@ -12,9 +12,11 @@ if [[ ${rd##*/} == initramfs.cpio.gz ]]; then
   "$ndk/aarch64-linux-android34-clang" -O2 -Wall -Werror -static -s "$here/qemu-dma-heap.c" -o "$w/qemu-dma-heap" || exit 1
   "$ndk/aarch64-linux-android34-clang" -O2 -Wall -Werror -static -s -DHOUJI_TEST_VKMS \
     "$here/../../houji-7.3-sde/diag/kmstest.c" -o "$w/qemu-kms" || exit 1
+  "$ndk/aarch64-linux-android34-clang" -O2 -Wall -Werror -static -s -DHOUJI_TEST_VKMS -DHOUJI_KMS_ATOMIC \
+    "$here/../../houji-7.3-sde/diag/kmstest.c" -o "$w/qemu-atomic" || exit 1
   cp "$(dirname "$img")/ci-only/vkms.ko" "$w/vkms.ko" || exit 1
   cp "$rd" "$w/guest.gz" || exit 1
-  (cd "$w" && printf '%s\n' qemu-dma-heap vkms.ko qemu-kms | cpio -o -H newc -R 0:0 --quiet | gzip -9n) >> "$w/guest.gz" || exit 1
+  (cd "$w" && printf '%s\n' qemu-dma-heap vkms.ko qemu-kms qemu-atomic | cpio -o -H newc -R 0:0 --quiet | gzip -9n) >> "$w/guest.gz" || exit 1
   rd="$w/guest.gz"; heap_test=1
 fi
 rc=0
