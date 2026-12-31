@@ -87,11 +87,15 @@ display_prepare() {
 display_rd_ok() {
     # Only the current invocation. A rate-limited timeout is also visible in
     # subsequent cumulative samples. Never infer success from missing dmesg.
-    awk '
+    awk -v target="$1" '
         /HOUJI-SDE: starting kmstest RD_PTR v1$/ { start++ }
         start && /HOUJI-RD: timeout|HOUJI-FLIP: vblank get failed|HOUJI-RD: .* timeouts=[1-9]/ { bad++ }
-        start && /HOUJI-RD: enc=[0-9]+ n=240 base=[0-9]+ wr=[0-9]+ end=[0-9]+ us=[0-9]+ waits=[0-9]+ max_us=[0-9]+ timeouts=0$/ { done++ }
-        END { exit (start != 1 || done != 1 || bad) }
+        start && /HOUJI-RD: enc=[0-9]+ n=(240|480) base=[0-9]+ wr=[0-9]+ end=[0-9]+ us=[0-9]+ waits=[0-9]+ max_us=[0-9]+ timeouts=0$/ {
+            if (index($0, " n=240 ")) first++
+            else if (first==1) second++
+            else bad++
+        }
+        END { exit (start != 1 || first != 1 || bad || second+0 != (target=="480")) }
     '
 }
 display_wait_kms() {
@@ -100,7 +104,7 @@ display_wait_kms() {
         if grep -Eq '^KMS-TEST: (PASSED:|HOLD after cadence FAILED$)' /tmp/kms.txt; then
             # The holder never exits normally. Check once more before success.
             if grep -q 'FAILED' /tmp/kms.txt || ! kill -0 "$k" 2>/dev/null; then return 1; fi
-            if ! dmesg | display_rd_ok; then
+            if ! dmesg | display_rd_ok 240; then
                 mark "RD_PTR evidence missing or timeout FAILED"; return 1
             fi
             return 0

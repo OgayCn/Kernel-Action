@@ -345,15 +345,22 @@ RD_SAMPLE = re.compile(r"HOUJI-RD: enc=(\d{1,10}) n=(\d{1,10}) base=(\d{1,10}) w
                        r"timeouts=(\d{1,10})$", re.M)
 
 
-def read_pointer(dmesg, checks, counts):
+def read_pointer(dmesg, checks, counts, combined):
     """Only count this invocation. The WR field is sampled after the wait returns."""
     start = "HOUJI-SDE: " + RD_MARK + "\n"
     section = dmesg.partition(start)[2]
     samples = [tuple(map(int, match.groups())) for match in RD_SAMPLE.finditer(section)]
     if "HOUJI-RD: timeout" in section or any(row[-1] for row in samples):
         counts["read_pointer_timeout"] = 1
+    expected = [1, 2, 3, 4, *range(60, 481 if combined else 241, 60)]
+    if combined:
+        for phase, stop, wanted in (("FORWARD", "READY", expected[:8]),
+                                    ("REVERSE", "PASSED", expected[8:])):
+            part = section.partition(COEXIST + phase)[2].partition(COEXIST + stop)[0]
+            if [int(m[2]) for m in RD_SAMPLE.finditer(part)] != wanted:
+                checks.append("read_pointer_" + phase.lower() + "_incomplete")
     if (dmesg.count(start) != 1 or section.count("HOUJI-RD: enc=") != len(samples)
-            or [row[1] for row in samples] != [1, 2, 3, 4, 60, 120, 180, 240]
+            or [row[1] for row in samples] != expected
             or len({row[0] for row in samples}) != 1):
         checks.append("missing_read_pointer_samples")
         return None
@@ -393,7 +400,7 @@ def signals(log):
     combined = COEXIST in log or "coexist KMS start" in log or OPEN in log or COMBINED in log
     extra = {}
     if RD_MARK in log:
-        extra["read_pointer"] = read_pointer(dmesg, checks, counts)
+        extra["read_pointer"] = read_pointer(dmesg, checks, counts, combined)
     elif re.search(r"HOUJI-RD: (?:timeout|enc=.* timeouts=[1-9])", dmesg):
         counts["read_pointer_timeout"] = 1
     if combined:

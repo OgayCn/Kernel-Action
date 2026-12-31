@@ -121,10 +121,12 @@ coexist_series() {
 
 coexist_rounds() {
     local kms_pid
+    mark "starting kmstest RD_PTR v1"
     mark "coexist KMS start PRIME"
     "$H/kmstest" --coexist-prime >>"$G" 2>&1 & kms_pid=$!
     coexist_wait READY || return 1
     coexist_series 13 || { mark "coexist PRIME sequence FAILED"; return 1; }
+    dmesg | display_rd_ok 240 || { mark "coexist forward RD_PTR FAILED"; return 1; }
     mark "coexist forward complete"
     coexist_gpu || return 1
     if grep -Fxq 'KMS-TEST: COEXIST REVERSE' "$G" || ! kill -USR1 "$kms_pid" 2>/dev/null; then
@@ -132,6 +134,7 @@ coexist_rounds() {
     fi
     coexist_wait PASSED || return 1
     coexist_series 17 || { mark "coexist sequence FAILED"; return 1; }
+    dmesg | display_rd_ok 480 || { mark "coexist reverse RD_PTR FAILED"; return 1; }
     mark "coexist reverse complete"
 }
 display_test() {

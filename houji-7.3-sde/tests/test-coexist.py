@@ -25,6 +25,11 @@ cases = {
     "prime_dupe": "coexist PRIME sequence FAILED",
     "prime_pitch": "coexist PRIME sequence FAILED",
     "prime_order": "coexist PRIME sequence FAILED",
+    "rd_timeout": "coexist forward RD_PTR FAILED",
+    "rd_missing": "coexist forward RD_PTR FAILED",
+    "rd_early": "coexist forward RD_PTR FAILED",
+    "rd_second": "coexist reverse RD_PTR FAILED",
+    "rd_fault": "coexist reverse RD_PTR FAILED",
     "kms_lost": "KMS lost before open",
     "insmod_error": "coexist insmod returned 2",
     "insmod_hang": "coexist insmod HANGS",
@@ -54,6 +59,16 @@ mark() { echo "HOUJI-SDE: $*" >>"$G"; }
 hang() { hung=1; mark "$1 HANGS"; }
 display_prepare() { mark prepare; }
 dmesg() {
+    echo "HOUJI-RD: timeout older"
+    echo "HOUJI-SDE: starting kmstest RD_PTR v1"
+    [ "$name" != rd_timeout ] || echo "HOUJI-RD: timeout"
+    if [ "$name" != rd_missing ]; then
+        echo "HOUJI-RD: enc=1 n=240 base=0 wr=0 end=1 us=5 waits=4 max_us=44 timeouts=0"
+    fi
+    if [ "$stage" = second ] || [ "$name" = rd_early ]; then
+        [ "$name" != rd_fault ] || echo "HOUJI-RD: enc=1 n=420 base=1 wr=1 end=1 us=3001 waits=8 max_us=3001 timeouts=1"
+        [ "$name" = rd_second ] || echo "HOUJI-RD: enc=1 n=480 base=3 wr=3 end=4 us=5 waits=9 max_us=44 timeouts=0"
+    fi
     echo "KGSL-STEP: GPU power off returned -1"
     [ "$name" = no_start ] || echo "HOUJI-SDE: coexist KGSL open START"
     [ "$name" != two_starts ] || echo "HOUJI-SDE: coexist KGSL open START"
@@ -189,7 +204,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert cases[case] in output and (rc == "0") == (case == "success"), (case, rc, output)
         if case != "success":
             assert "coexist reverse complete" not in output, (case, output)
-        if case.startswith("prime_") or case in {"review", "bad_fw", "existing_kgsl", "wrong_board", "kms_exit", "kms_wait", "kms_dupe"}:
+        if case.startswith("prime_") or case in {"review", "bad_fw", "existing_kgsl", "wrong_board",
+                                                 "kms_exit", "kms_wait", "kms_dupe",
+                                                 "rd_timeout", "rd_missing", "rd_early"}:
             assert "loading msm_kgsl" not in output
     assert seen == list(cases)
     print(f"PASS {len(seen)} combined KMS and KGSL shell replays")

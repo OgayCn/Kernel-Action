@@ -131,6 +131,19 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
         self.assertEqual(result["stage"], "coexist_events_only")
         self.assertEqual(result["coexist"]["prime"],
                          dict(sequence_verified=True, gpu_rendering="unverified"))
+        rd = ["HOUJI-RD: enc=23 n=%d base=%d wr=%d end=%d us=0 waits=0 max_us=0 timeouts=0\n"
+              % (i, i - 1, i, i) for i in (1, 2, 3, 4, *range(60, 481, 60))]
+        measured_rd = report.replace("HOUJI-SDE: coexist KMS start",
+                                     "HOUJI-SDE: starting kmstest RD_PTR v1\nHOUJI-SDE: coexist KMS start")
+        measured_rd = measured_rd.replace("COEXIST FORWARD\n", "COEXIST FORWARD\n" + "".join(rd[:8]))
+        measured_rd = measured_rd.replace("COEXIST REVERSE\n", "COEXIST REVERSE\n" + "".join(rd[8:]))
+        good = signals(combined(measured_rd))
+        self.assertEqual(good["stage"], "coexist_events_only", good)
+        self.assertEqual(good["read_pointer"]["events"], 480)
+        for bad in (measured_rd.replace(rd[-1], ""), measured_rd.replace(rd[7], ""),
+                    measured_rd.replace(rd[8], "").replace(rd[7], rd[7] + rd[8]),
+                    measured_rd.replace(rd[7], rd[7] + "HOUJI-RD: timeout\n")):
+            self.assertNotEqual(signals(combined(bad))["stage"], "coexist_events_only")
         for item in prefix.splitlines(keepends=True) + [end, "HOUJI-SDE: coexist KMS start PRIME\n", "4800,4800"]:
             for replacement in ("", item * 2):
                 bad = report.replace(item, replacement, 1)
