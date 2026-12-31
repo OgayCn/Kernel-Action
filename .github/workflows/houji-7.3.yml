@@ -167,6 +167,8 @@ jobs:
         run: |
           python3 -B houji-7.3-sde/native/test-storage.py --kernel in/Image \
             --ramdisk in/initramfs.cpio.gz
+      - name: 回放 PID 1 交接并核对系统启动片段
+        run: bash houji-7.3-sde/native/ci.sh in full
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: wp-test, path: 'wp-test-*.log', retention-days: 14 }

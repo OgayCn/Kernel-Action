@@ -75,3 +75,19 @@ python3 -B houji-7.3-sde/native/test-storage.py --kernel in/Image --ramdisk in/i
 python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
   --cpu max --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
 ```
+
+## 从临时 PID 1 交还给原厂 init
+
+`start.c` 只负责一次尝试。它临时挂载设备、proc、sysfs 和只读 pstore。在子进程完成板型与引导条件检查后，要求本次开机单独按下并松开音量上键。已经按住的键要先松开，丢失或截断的事件不能确认。过去的内核崩溃、上次尝试的标记、无人确认、数据保护或图形注册失败均停止。未清空任何旧记录。保守停止也可能由更早的故障记录引起。
+
+仅当准备成功、子进程全部退出、临时挂载都能正常卸载时才执行原有的 `/init`。准备程序不会在 Android 里驻留。启动失败时的状态盘仅含固定枚举，表明某个阶段在记录中出现过。旧记录可能丢失、来自更早的启动或只记录了一次失败的服务请求。真机 USB 枚举、进入 Android 之后的模块装载与实际出图仍需验证。
+
+- `test-start.py` 在无盘 ARM64 客体里运行实际 PID 1，模拟设备、启动参数、按键和图形驱动，并用测试程序接收交接。不能据此认定 HyperOS 已启动。
+- `test-report.py` 测试临时 FAT 文件系统、只读挂载回读及内核的 USB mass storage 配置。它不绑定真实控制器。
+- `fragment.py` 只组合开源的普通启动部分。原有 init、挂载表、启动参数、专有文件和测试夹具不属于此片段。单独使用不能引导系统。全量任务还会拒绝带历史调试开关的内核。
+
+快速任务复用固定构建编号的内核与 BusyBox。它不会发布任何产物。输入过期时，需更新快速任务中的两处版本引用并重新核对归档。
+
+```sh
+bash houji-7.3-sde/native/ci.sh in replay
+```

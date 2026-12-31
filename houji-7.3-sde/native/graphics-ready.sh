@@ -4,7 +4,7 @@
 # firmware to Android. Without options the late lab test checks supply first.
 # Do not open a graphics device or start/restart services here.
 set -u
-export PATH=/bin:/system/bin
+export PATH=/houji/bin:/bin:/system/bin
 umask 077
 sys=/sys
 dev=/dev

@@ -65,12 +65,12 @@ def busybox(rd):
     raise ValueError("CI ramdisk does not contain arm64 bin/busybox")
 
 
-def archive(entries):
+def archive(entries, *, executables=("init", "bin/busybox")):
     out = bytearray()
     for ino, (path, value) in enumerate([*entries.items(), ("TRAILER!!!", b"")], 1):
         name = path.encode() + b"\0"
         major = minor = 0
-        mode = stat.S_IFREG | (0o755 if path in ("init", "bin/busybox") else 0o644)
+        mode = stat.S_IFREG | (0o755 if path in executables else 0o644)
         if value is None:
             mode, value = stat.S_IFDIR | 0o755, b""
         elif isinstance(value, tuple):

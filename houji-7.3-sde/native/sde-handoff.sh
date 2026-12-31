@@ -3,7 +3,7 @@
 # One early handoff on houji N3, before opening any DRM clients.
 # Run as a separate BusyBox sh process with stderr directed to the boot log.
 set -u
-export PATH=/bin
+export PATH=/houji/bin:/bin
 sys=/sys
 dev=/dev
 module=/houji/msm_drm.ko

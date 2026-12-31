@@ -3,7 +3,7 @@
 # Only GPT geometry is consulted before BOTH masks are installed and read back.
 # Caller must stop the boot on error. No retries after the first parameter write.
 set -u
-export PATH=/bin LC_ALL=C
+export PATH=/houji/bin:/bin LC_ALL=C
 umask 077
 p=/sys/module/ufshcd_core/parameters
 work=/dev/.houji-storage

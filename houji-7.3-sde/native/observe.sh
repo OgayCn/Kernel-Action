@@ -3,7 +3,7 @@
 # One passive observation. No mounts, device opens, driver changes or files.
 # Only an already readable, colocated sample-progress.sh supplies counters.
 set -u
-export LC_ALL=C PATH=/bin:/system/bin
+export LC_ALL=C PATH=/houji/bin:/bin:/system/bin
 [ "$#" = 0 ] || exit 2
 exec 2>&-
 case "$0" in */*) here=${0%/*};; *) here=.;; esac
@@ -66,7 +66,7 @@ printf 'HOUJI-OBSERVE: drm=%s panel=%s enabled=%s gpu=%s gmu=%s heap=%s\n' \
 # numbers, timestamps or absolute counters. Mirror check-progress.py v1.
 observe_progress() {
     [ -f "$here/sample-progress.sh" ] && [ -r "$here/sample-progress.sh" ] || return 1
-    rows=$(/bin/sh "$here/sample-progress.sh") || return 1
+    rows=$(sh "$here/sample-progress.sh") || return 1
     printf '%s\n' "$rows" | awk -v card="$n" '
         BEGIN {
             count=split("sample card v enc connector crtc wr_idx done_idx route_change skip reset empty fb changed start auto wr_cb done_cb idle wr_expired done_expired replay wr_pending done_pending underrun wr_irq done_irq release_id release_commit release_done release_error release_reset retire_id retire_commit retire_done retire_error retire_reset elapsed_ms", keys)
