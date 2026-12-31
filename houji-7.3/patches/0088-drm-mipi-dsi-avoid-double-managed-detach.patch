@@ -1,0 +1,24 @@
+Subject: [PATCH] drm/mipi-dsi: skip managed detach after host removal
+
+mipi_dsi_remove_device_fn() detaches the peripheral before unregistering
+it. A panel using devm_mipi_dsi_attach() then tries to detach it again
+while freeing devres. Keep the warning in mipi_dsi_detach() for bad
+explicit calls and only release an attachment that is still live.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/gpu/drm/drm_mipi_dsi.c b/drivers/gpu/drm/drm_mipi_dsi.c
+index 3ac1dd5ad640a982d4da691f833be51bc238e1a7..26050d2165dcff8720d9f79fdd305da6f0f7afba 100644
+--- a/drivers/gpu/drm/drm_mipi_dsi.c
++++ b/drivers/gpu/drm/drm_mipi_dsi.c
+@@ -414,7 +414,9 @@ static void devm_mipi_dsi_detach(void *arg)
+ {
+ 	struct mipi_dsi_device *dsi = arg;
+ 
+-	mipi_dsi_detach(dsi);
++	/* Host removal can detach the peripheral before releasing devres. */
++	if (dsi->attached)
++		mipi_dsi_detach(dsi);
+ }
+ 
+ /**

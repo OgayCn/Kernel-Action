@@ -84,3 +84,5 @@
 0084-iommu-arm-smmu-qcom-identity-domain-for-KGSL.patch
 0085-drm-msm-cancel-the-self-refresh-work-on-removal.patch
 0086-drm-msm-mdss-stop-the-interrupt-before-its-domain.patch
+0087-drm-msm-balance-fbdev-and-DSI-TX-pins.patch
+0088-drm-mipi-dsi-avoid-double-managed-detach.patch

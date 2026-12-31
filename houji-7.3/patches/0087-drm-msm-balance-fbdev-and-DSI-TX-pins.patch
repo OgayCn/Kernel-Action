@@ -1,0 +1,100 @@
+Subject: [PATCH] drm/msm: balance fbdev and DSI TX pins on unbind
+
+Unbinding MDSS on houji trips update_lru() twice with pages already
+gone but a non-zero pin_count.
+
+fbdev takes both an IOVA pin and a CPU mapping. Retain the corresponding
+KMS VMA across handle deletion and drop both pins before deleting the
+client buffer. This also balances the existing vma_put on vmap failure.
+
+6G DSI already pins its command buffer at allocation. Keep that address
+instead of pinning the same mapping once more per transfer. The v2 DMA
+allocation path is unchanged.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index f6ff8d0e0fddd798a6ab020614f3fc95e6a4bd33..ac1da18e648fe1bc69573bfd874ffe8e6569b876 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -154,6 +154,7 @@ struct msm_dsi_host {
+ 
+ 	/* DSI 6G TX buffer*/
+ 	struct drm_gem_object *tx_gem_obj;
++	u64 tx_gem_iova;
+ 	struct drm_gpuvm *vm;
+ 
+ 	/* DSI v2 TX buffer */
+@@ -1252,14 +1253,13 @@ int dsi_tx_buf_alloc_6g(struct msm_dsi_host *msm_host, int size)
+ {
+ 	struct drm_device *dev = msm_host->dev;
+ 	struct msm_drm_private *priv = dev->dev_private;
+-	uint64_t iova;
+ 	u8 *data;
+ 
+ 	msm_host->vm = drm_gpuvm_get(priv->kms->vm);
+ 
+ 	data = msm_gem_kernel_new(dev, size, MSM_BO_WC,
+ 					msm_host->vm,
+-					&msm_host->tx_gem_obj, &iova);
++					&msm_host->tx_gem_obj, &msm_host->tx_gem_iova);
+ 
+ 	if (IS_ERR(data)) {
+ 		msm_host->tx_gem_obj = NULL;
+@@ -1305,6 +1305,7 @@ void msm_dsi_tx_buf_free(struct mipi_dsi_host *host)
+ 
+ 	if (msm_host->tx_gem_obj) {
+ 		msm_gem_kernel_put(msm_host->tx_gem_obj, msm_host->vm);
++		msm_host->tx_gem_iova = 0;
+ 		drm_gpuvm_put(msm_host->vm);
+ 		msm_host->tx_gem_obj = NULL;
+ 		msm_host->vm = NULL;
+@@ -1431,14 +1432,12 @@ static int dsi_long_read_resp(u8 *buf, const struct mipi_dsi_msg *msg)
+ 
+ int dsi_dma_base_get_6g(struct msm_dsi_host *msm_host, uint64_t *dma_base)
+ {
+-	struct drm_device *dev = msm_host->dev;
+-	struct msm_drm_private *priv = dev->dev_private;
+-
+-	if (!dma_base)
++	if (!dma_base || !msm_host->tx_gem_obj)
+ 		return -EINVAL;
+ 
+-	return msm_gem_get_and_pin_iova(msm_host->tx_gem_obj,
+-				priv->kms->vm, dma_base);
++	/* msm_gem_kernel_new() pins this IOVA until msm_gem_kernel_put(). */
++	*dma_base = msm_host->tx_gem_iova;
++	return 0;
+ }
+ 
+ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
+diff --git a/drivers/gpu/drm/msm/msm_fbdev.c b/drivers/gpu/drm/msm/msm_fbdev.c
+index dd6d6c507d77e58de2ea568e66bc42ac14a3d68c..c0776a1ca999fff61a9553cdbeb8c2def56c5521 100644
+--- a/drivers/gpu/drm/msm/msm_fbdev.c
++++ b/drivers/gpu/drm/msm/msm_fbdev.c
+@@ -42,12 +42,15 @@ static void msm_fbdev_fb_destroy(struct fb_info *info)
+ {
+ 	struct drm_fb_helper *helper = (struct drm_fb_helper *)info->par;
+ 	struct drm_gem_object *bo = msm_framebuffer_bo(helper->fb, 0);
++	struct msm_drm_private *priv = bo->dev->dev_private;
+ 
+ 	DBG();
+ 
+ 	drm_fb_helper_fini(helper);
+ 
+ 	msm_gem_put_vaddr(bo);
++	msm_gem_unpin_iova(bo, priv->kms->vm);
++	msm_gem_vma_put(bo);
+ 
+ 	drm_client_buffer_delete(helper->buffer);
+ 	drm_client_release(&helper->client);
+@@ -148,6 +151,9 @@ int msm_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
+ 		goto err_drm_client_buffer_delete;
+ 	}
+ 
++	/* Keep the mapping alive after the temporary GEM handle goes away. */
++	msm_gem_vma_get(bo);
++
+ 	DBG("fbi=%p, dev=%p", fbi, dev);
+ 
+ 	helper->funcs = &msm_fbdev_helper_funcs;
