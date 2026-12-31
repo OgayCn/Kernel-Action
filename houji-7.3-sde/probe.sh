@@ -13,14 +13,19 @@ w=$(mktemp -d); s="$w/sde"; stub="$w/stub"; mkdir -p "$stub"; git init -q "$s"
 git -C "$s" fetch -q --depth=1 https://github.com/MiCode/vendor_opensource_display-drivers.git "$SDE_COMMIT"; git -C "$s" checkout -q FETCH_HEAD
 for h in $HEADERS; do mkdir -p "$w/mi/$(dirname "$h")"; curl -fsSL --retry 5 --retry-all-errors -o "$w/mi/$h" "https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/$MI_KERNEL/include/$h"; done
 while read -r p; do [ -z "$p" ] || git -C "$s" apply --whitespace=nowarn "$here/patches/$p" || { echo "::error::补丁失败 $p"; exit 1; }; done < "$here/patches/series"
-# 先只看屏幕输出必需的部分。关掉：可信虚拟机、硬件围栏、HDCP、外接显示、转接芯片、时钟仲裁（MMRM）、显示专用电源协处理器（RSC，改由普通途径投票，与 7.3 自带驱动相同）
+# 先只看屏幕输出必需的部分。关掉：可信虚拟机、硬件围栏、HDCP、外接显示、转接芯片、时钟仲裁（MMRM）、显示专用电源协处理器（RSC，改由普通途径投票，与 7.3 自带驱动相同）、从外部文件加载面板参数
 c="$s/config/gki_pineappledisp"
-off='DRM_SDE_VM|QTI_HW_FENCE|QCOM_SPEC_SYNC|HDCP_QSEECOM|DRM_MSM_DP|DRM_MSM_DP_MST|QCOM_WCD939X_I2C|QCOM_FSA4480_I2C|MSM_MMRM|MSM_EXT_DISPLAY|MSM_SDE_ROTATOR|DRM_SDE_RSC'
+off='DRM_SDE_VM|QTI_HW_FENCE|QCOM_SPEC_SYNC|HDCP_QSEECOM|DRM_MSM_DP|DRM_MSM_DP_MST|QCOM_WCD939X_I2C|QCOM_FSA4480_I2C|MSM_MMRM|MSM_EXT_DISPLAY|MSM_SDE_ROTATOR|DRM_SDE_RSC|DSI_PARSER'
 sed -i -E "/CONFIG_($off)(=| )/d" "$c.conf"; sed -i -E "/CONFIG_($off)( |\$)/d" "${c}conf.h"; # 内核自身配置里的同名开关会漏进来（DP、HDMI、旧芯片、电源总线的厂商私有接口），在这里关掉
 for o in DRM_MSM_DP DRM_MSM_DP_MST DRM_MSM_HDMI DRM_MSM_MDP4 DRM_MSM_MDP5 SPMI_MSM_PMIC_ARB; do echo "#undef CONFIG_$o"; echo "#undef CONFIG_${o}_MODULE"; done >> "${c}conf.h"
 cat "$c.conf" "${c}conf.h"
 # 高通完整构建树里的符号表，这里没有
 sed -i "/^KBUILD_EXTRA_SYMBOLS/d" "$s/msm/Kbuild"
+# 设备树：能否编译，以及合并后的关键数值
+q="$k/arch/arm64/boot/dts/qcom"; bash "$here/dts/fetch.sh" "$q/sde"; cp "$here/dts/sm8650-xiaomi-houji-sde.dts" "$q/"
+grep -q houji-sde.dtb "$q/Makefile" || echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-xiaomi-houji-sde.dtb' >> "$q/Makefile"
+make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS=-@ qcom/sm8650-xiaomi-houji-sde.dtb > "$out/dtb.log" 2>&1 || { tail -n 60 "$out/dtb.log"; echo '::error::设备树编译失败'; exit 1; }
+grep -E 'Warning|warning' "$out/dtb.log" | sort | uniq -c | sort -rn | sed -n '1,30p' || true; cp "$q/sm8650-xiaomi-houji-sde.dtb" "$out/"; echo '设备树编译通过'
 # 缺失的头文件以实际编译的报错为准：每轮把新发现的用空文件代替，再编译，直到没有新的
 : > "$out/missing-headers.txt"; : > "$out/attempted.txt"
 for round in $(seq 1 30); do

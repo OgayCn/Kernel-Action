@@ -1,0 +1,396 @@
+diff --git a/msm/dsi/dsi_phy.c b/msm/dsi/dsi_phy.c
+index 461d271..1497a7e 100644
+--- a/msm/dsi/dsi_phy.c
++++ b/msm/dsi/dsi_phy.c
+@@ -12,6 +12,8 @@
+ 
+ #include "msm_drv.h"
+ #include "msm_kms.h"
++#include <linux/clk.h>
++#include <linux/pm_runtime.h>
+ #include "dsi_phy.h"
+ #include "dsi_phy_hw.h"
+ #include "dsi_clk.h"
+@@ -167,17 +169,26 @@ static int dsi_phy_supplies_init(struct platform_device *pdev,
+ 	int i = 0;
+ 	struct dsi_regulator_info *regs;
+ 	struct regulator *vreg = NULL;
++	struct clk_bulk_data *clks;
+ 
+-	regs = &phy->pwr_info.digital;
+-	regs->vregs = devm_kzalloc(&pdev->dev, sizeof(struct dsi_vreg),
+-				   GFP_KERNEL);
+-	if (!regs->vregs)
++	/*
++	 * The vendor kernel has a "gdsc" regulator here. Upstream it is the power
++	 * domain of this device; keep it on together with the clocks needed to
++	 * reach the registers, which registering the PLL reads.
++	 */
++	rc = devm_pm_runtime_enable(&pdev->dev);
++	if (rc)
+ 		goto error;
+-
+-	regs->count = 1;
+-	snprintf(regs->vregs->vreg_name,
+-		 ARRAY_SIZE(regs->vregs[i].vreg_name),
+-		 "%s", "gdsc");
++	rc = pm_runtime_resume_and_get(&pdev->dev);
++	if (rc) {
++		DSI_PHY_ERR(phy, "failed to power on, rc = %d\n", rc);
++		goto error;
++	}
++	rc = devm_clk_bulk_get_all_enabled(&pdev->dev, &clks);
++	if (rc < 0) {
++		DSI_PHY_ERR(phy, "failed to enable clocks, rc = %d\n", rc);
++		goto error_digital;
++	}
+ 
+ 	rc = dsi_pwr_get_dt_vreg_data(&pdev->dev,
+ 					  &phy->pwr_info.phy_pwr,
+@@ -225,9 +236,7 @@ error_host_pwr:
+ 	phy->pwr_info.phy_pwr.vregs = NULL;
+ 	phy->pwr_info.phy_pwr.count = 0;
+ error_digital:
+-	devm_kfree(&pdev->dev, phy->pwr_info.digital.vregs);
+-	phy->pwr_info.digital.vregs = NULL;
+-	phy->pwr_info.digital.count = 0;
++	pm_runtime_put_sync(&pdev->dev);
+ error:
+ 	return rc;
+ }
+@@ -264,6 +273,7 @@ static int dsi_phy_supplies_deinit(struct msm_dsi_phy *phy)
+ 		phy->pwr_info.digital.vregs = NULL;
+ 		phy->pwr_info.digital.count = 0;
+ 	}
++	pm_runtime_put_sync(&phy->pdev->dev);
+ 
+ 	return rc;
+ }
+@@ -403,6 +413,7 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	dsi_phy->index = index;
++	dsi_phy->pdev = pdev;
+ 
+ 	dsi_phy->name = of_get_property(pdev->dev.of_node, "label", NULL);
+ 	if (!dsi_phy->name)
+diff --git a/msm/dsi/dsi_pll_4nm.c b/msm/dsi/dsi_pll_4nm.c
+index 58f7e06..0f1ab3b 100644
+--- a/msm/dsi/dsi_pll_4nm.c
++++ b/msm/dsi/dsi_pll_4nm.c
+@@ -902,6 +902,18 @@ int dsi_pll_clock_register_4nm(struct platform_device *pdev, struct dsi_pll_reso
+ 
+ 
+ 		rc = of_clk_add_provider(pdev->dev.of_node, of_clk_src_onecell_get, clk_data);
++		if (!rc) {
++			/* dispcc looks up its parents at the upstream PHY's node */
++			struct device_node *np = of_parse_phandle(pdev->dev.of_node,
++					"houji,clock-provider", 0);
++
++			if (np)
++				rc = of_clk_add_provider(np,
++						of_clk_src_onecell_get, clk_data);
++			of_node_put(np);
++			if (rc)
++				of_clk_del_provider(pdev->dev.of_node);
++		}
+ 	} else {
+ 		dsi1_phy_pll_out_byteclk.priv = pll_res;
+ 		dsi1_phy_pll_out_dsiclk.priv = pll_res;
+diff --git a/msm/msm_drv.c b/msm/msm_drv.c
+index a7cd607..3770e42 100644
+--- a/msm/msm_drv.c
++++ b/msm/msm_drv.c
+@@ -407,10 +407,15 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
+ {
+ 	int ret;
+ 
++	struct msm_drm_private *priv = dev->dev_private;
++
++	if ((int)irq <= 0)
++		return irq ? (int)irq : -EINVAL;
+ 	if (irq == IRQ_NOTCONNECTED)
+ 		return -ENOTCONN;
+ 
+ 	msm_irq_preinstall(dev);
++	priv->kms->irq_prepared = true;
+ 
+ 	ret = request_irq(irq, msm_irq, 0, dev->driver->name, dev);
+ 	if (ret)
+@@ -421,6 +426,7 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
+ 		free_irq(irq, dev);
+ 		return ret;
+ 	}
++	priv->kms->irq = irq;
+ 
+ 	return 0;
+ }
+@@ -430,8 +436,16 @@ static void msm_irq_uninstall(struct drm_device *dev)
+ 	struct msm_drm_private *priv = dev->dev_private;
+ 	struct msm_kms *kms = priv->kms;
+ 
++	if (!kms || !kms->irq_prepared)
++		return;
++
+ 	kms->funcs->irq_uninstall(kms);
+-	free_irq(kms->irq, dev);
++	kms->irq_prepared = false;
++	if (kms->irq > 0) {
++		irq_set_affinity_notifier(kms->irq, NULL);
++		free_irq(kms->irq, dev);
++		kms->irq = 0;
++	}
+ }
+ #else
+ static void msm_irq_uninstall(struct drm_device *dev)
+@@ -895,6 +909,23 @@ priv_alloc_fail:
+ 	return ret;
+ }
+ 
++/*
++ * The upstream driver used this interrupt as a chained one. That marks it as
++ * not requestable, and nothing clears the mark when the driver goes away. A
++ * new mapping starts clean. Do this before anything looks the interrupt up.
++ */
++static void msm_drm_renew_irq(struct platform_device *pdev)
++{
++	int irq;
++
++	if (!of_device_is_compatible(pdev->dev.of_node->parent, "houji,sde-holder"))
++		return;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq > 0)
++		irq_dispose_mapping(irq);
++}
++
+ static int msm_drm_component_init(struct device *dev)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+@@ -904,6 +935,8 @@ static int msm_drm_component_init(struct device *dev)
+ 	int ret;
+ 	struct drm_crtc *crtc;
+ 
++	msm_drm_renew_irq(pdev);
++
+ 	ret = msm_mdss_init(ddev);
+ 	if (ret)
+ 		goto mdss_init_fail;
+@@ -938,7 +971,8 @@ static int msm_drm_component_init(struct device *dev)
+ 
+ 	kms = _msm_drm_component_init_helper(priv, ddev, dev, pdev);
+ 	if (IS_ERR_OR_NULL(kms)) {
+-		DISP_DEV_ERR(dev, "msm_drm_component_init_helper failed\n");
++		ret = kms ? PTR_ERR(kms) : -ENODEV;
++		DISP_DEV_ERR(dev, "msm_drm_component_init_helper failed: %d\n", ret);
+ 		goto fail;
+ 	}
+ 
+@@ -2377,12 +2411,37 @@ static struct platform_driver msm_platform_driver = {
+ 	},
+ };
+ 
++/*
++ * The devices share registers, interrupt and SMMU stream with the upstream
++ * display driver. Their nodes are not populated at boot: whoever loads this
++ * module has unbound the upstream driver first.
++ */
++static struct platform_device * __init msm_drm_find_holder(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "houji,sde-holder");
++	struct platform_device *holder;
++
++	if (!np)
++		return ERR_PTR(-ENODEV);
++
++	holder = of_find_device_by_node(np);
++	of_node_put(np);
++	return holder ? holder : ERR_PTR(-ENODEV);
++}
++
+ static int __init msm_drm_register(void)
+ {
++	struct platform_device *holder;
++	int ret;
++
+ 	if (!modeset)
+ 		return -EINVAL;
+ 
+ 	DBG("init");
++	holder = msm_drm_find_holder();
++	if (IS_ERR(holder))
++		return PTR_ERR(holder);
++
+ 	sde_rsc_rpmh_register();
+ 	sde_rsc_register();
+ 	msm_smmu_driver_init();
+@@ -2394,28 +2453,21 @@ static int __init msm_drm_register(void)
+ 	msm_dsi_register();
+ 	msm_edp_register();
+ 	msm_hdmi_register();
+-	return 0;
+-}
+ 
+-static void __exit msm_drm_unregister(void)
+-{
+-	DBG("fini");
+-	sde_wb_unregister();
+-	msm_hdmi_unregister();
+-	msm_edp_unregister();
+-	msm_dsi_unregister();
+-	sde_rotator_smmu_driver_unregister();
+-	sde_rotator_unregister();
+-	msm_smmu_driver_cleanup();
+-	msm_hdcp_unregister();
+-	dp_display_unregister();
+-	dsi_display_unregister();
+-	sde_rsc_unregister();
+-	platform_driver_unregister(&msm_platform_driver);
++	ret = of_platform_populate(holder->dev.of_node, NULL, NULL, &holder->dev);
++	if (ret)
++		pr_err("msm_drm: creating the display devices failed: %d\n", ret);
++	put_device(&holder->dev);
++
++	/* The drivers are registered, so the module has to stay in any case */
++	return 0;
+ }
+ 
+ module_init(msm_drm_register);
+-module_exit(msm_drm_unregister);
++/*
++ * No module_exit: removing the DSI controller takes a lock it already holds,
++ * so the module must not be unloaded.
++ */
+ 
+ MODULE_AUTHOR("Rob Clark <robdclark@gmail.com");
+ MODULE_DESCRIPTION("MSM DRM Driver");
+diff --git a/msm/msm_kms.h b/msm/msm_kms.h
+index eb8a2ce..5230e27 100644
+--- a/msm/msm_kms.h
++++ b/msm/msm_kms.h
+@@ -150,6 +150,8 @@ struct msm_kms {
+ 
+ 	/* irq number to be passed on to msm_irq_install */
+ 	int irq;
++	/* irq_preinstall ran, irq_uninstall has something to undo */
++	bool irq_prepared;
+ 
+ 	/* mapper-id used to request GEM buffer mapped for scanout: */
+ 	struct msm_gem_address_space *aspace;
+diff --git a/msm/sde/sde_irq.c b/msm/sde/sde_irq.c
+index 5e97008..9639a05 100644
+--- a/msm/sde/sde_irq.c
++++ b/msm/sde/sde_irq.c
+@@ -6,6 +6,7 @@
+ 
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+ 
++#include <linux/interrupt.h>
+ #include <linux/irqdomain.h>
+ #include <linux/irq.h>
+ #include <linux/kthread.h>
+@@ -117,6 +118,9 @@ int sde_irq_postinstall(struct msm_kms *kms)
+ 	}
+ 
+ 	rc = sde_core_irq_postinstall(sde_kms);
++	if (!rc)
++		irq_set_affinity_notifier(sde_kms->irq_num,
++				&sde_kms->affinity_notify);
+ 
+ 	return rc;
+ }
+diff --git a/msm/sde/sde_kms.c b/msm/sde/sde_kms.c
+index 4ac4c74..304c470 100644
+--- a/msm/sde/sde_kms.c
++++ b/msm/sde/sde_kms.c
+@@ -2436,6 +2436,8 @@ static void _sde_kms_hw_destroy(struct sde_kms *sde_kms,
+ 	if (!priv)
+ 		return;
+ 
++	sde_core_irq_domain_fini(sde_kms);
++
+ 	if (sde_kms->genpd_init) {
+ 		sde_kms->genpd_init = false;
+ 		pm_genpd_remove(&sde_kms->genpd);
+@@ -5209,7 +5211,7 @@ static int sde_kms_hw_init(struct msm_kms *kms)
+ 	struct drm_device *dev;
+ 	struct msm_drm_private *priv;
+ 	struct platform_device *platformdev;
+-	int irq_num, rc = -EINVAL;
++	int rc = -EINVAL;
+ 
+ 	if (!kms) {
+ 		SDE_ERROR("invalid kms\n");
+@@ -5263,10 +5265,6 @@ static int sde_kms_hw_init(struct msm_kms *kms)
+ 	sde_kms->affinity_notify.notify = sde_kms_irq_affinity_notify;
+ 	sde_kms->affinity_notify.release = sde_kms_irq_affinity_release;
+ 
+-	irq_num = platform_get_irq(to_platform_device(sde_kms->dev->dev), 0);
+-	SDE_DEBUG("Registering for notification of irq_num: %d\n", irq_num);
+-	irq_set_affinity_notifier(irq_num, &sde_kms->affinity_notify);
+-
+ 	if (sde_in_trusted_vm(sde_kms)) {
+ 		rc = sde_vm_trusted_init(sde_kms);
+ 		sde_dbg_set_hw_ownership_status(false);
+diff --git a/msm/sde_power_handle.c b/msm/sde_power_handle.c
+index cfb5c68..4e7cd3f 100644
+--- a/msm/sde_power_handle.c
++++ b/msm/sde_power_handle.c
+@@ -6,6 +6,8 @@
+ 
+ #define pr_fmt(fmt)	"[drm:%s:%d]: " fmt, __func__, __LINE__
+ 
++#include <dt-bindings/power/qcom,rpmhpd.h>
++#include <linux/pm_domain.h>
+ #include <linux/clk.h>
+ #include <linux/kernel.h>
+ #include <linux/of.h>
+@@ -668,6 +670,35 @@ u64 sde_power_mmrm_get_requested_clk(struct sde_power_handle *phandle,
+ 	return rate;
+ }
+ 
++/*
++ * The vendor kernel models the display GDSC and the MMCX rail as regulators.
++ * Upstream both are power domains, switched with the runtime state of @pdev.
++ * The core clock starts at its highest rate, so ask MMCX for the level that
++ * allows it for as long as the display is on.
++ */
++static int sde_power_attach_domains(struct platform_device *pdev)
++{
++	static const char * const names[] = { "mdss", "mmcx" };
++	const struct dev_pm_domain_attach_data data = {
++		.pd_names = names,
++		.num_pd_names = ARRAY_SIZE(names),
++		.pd_flags = PD_FLAG_DEV_LINK_ON,
++	};
++	struct dev_pm_domain_list *list;
++	int rc;
++
++	if (of_count_phandle_with_args(pdev->dev.of_node, "power-domains",
++				"#power-domain-cells") <= 1)
++		return 0;
++
++	rc = devm_pm_domain_attach_list(&pdev->dev, &data, &list);
++	if (rc < 0)
++		return rc;
++
++	return dev_pm_genpd_set_performance_state(list->pd_devs[1],
++			RPMH_REGULATOR_LEVEL_NOM);
++}
++
+ int sde_power_resource_init(struct platform_device *pdev,
+ 	struct sde_power_handle *phandle)
+ {
+@@ -682,6 +713,12 @@ int sde_power_resource_init(struct platform_device *pdev,
+ 	mp = &phandle->mp;
+ 	phandle->dev = &pdev->dev;
+ 
++	rc = sde_power_attach_domains(pdev);
++	if (rc) {
++		pr_err("power domain attach failed rc=%d\n", rc);
++		goto end;
++	}
++
+ 	/* event init must happen before mmrm register */
+ 	INIT_LIST_HEAD(&phandle->event_list);
+ 
