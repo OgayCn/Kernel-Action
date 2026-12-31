@@ -8,6 +8,8 @@
 
 [B28 真机报告](https://github.com/OgayCn/Kernel-Action/issues/9#issuecomment-8255996651)确认白线已连续、颜色正常，但 239 个相邻间隔中仍有 43 个序号和时间戳重复。程序检查失败后退出，随后关屏。B30 在命令屏触发前记录编码器计数。WR 等待返回时若计数没有变化，就等待读指针中断更新，定时器设为 3 毫秒。`HOUJI-RD` 日志的 `wr` 是提交线程在等待返回后读到的值，`us` 含调度时间。保留超时和实际计数，缺少第 240 次采样时不会判为通过。
 
+[B30 真机报告](https://github.com/OgayCn/Kernel-Action/issues/9#issuecomment-8257236233)确认八色正常，白线停在底部后保持亮屏。240 次翻页耗时 1.99 秒，239 个相邻间隔全部前进一帧，读指针等待 89 次，最长 944 微秒，无超时。切换前的上游 PHY 状态仍有未解释的位，已定义错误位为 0，厂商驱动接管后两次读数均为 0。本次只验证了独立点屏。
+
 CI 还用同一套工具链在未打补丁的 Google 源码上运行 `make gki_defconfig`。`houji-kernel` 产物中的 `ci-only/gki.config` 是展开的基线，`ci-only/gki-diff.tsv` 列出它与 `kernel.config` 的差异及其是否来自机型配置。新增 `lost`（功能关闭或缺失）或 `modularized`（内建改为模块）会停止构建。`value` 列出参数变化。唯一例外是 [FONT_AUTOSELECT](https://android.googlesource.com/kernel/common/+/eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7/lib/fonts/Kconfig) 这个默认字体选择条件，它在指定 TER16x32 后自动关闭。CI 要求原有 8×16 字体和新增 16×32 字体同时内建。
 
 同一构建包含多种测试包。只使用 [#9](https://github.com/OgayCn/Kernel-Action/issues/9) 中明确指定的 ZIP，先核对文件名和 SHA-256。几种包的按键功能不同。
