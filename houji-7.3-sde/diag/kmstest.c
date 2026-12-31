@@ -127,7 +127,12 @@ int main(void)
 	double t0, t, limit;
 	char name[64], path[32];
 
-	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+	/* Under QEMU stdout and printk share the same emulated serial port.
+	 * Sending each line twice can split the shell's exit-status record.
+	 * Keep both the report and persistent kernel logging on the phone.
+	 */
+	if (!getenv("HOUJI_QEMU_STDOUT_ONLY"))
+		kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	for (n = 0; n < 8 && fd < 0; n++) {
 		struct drm_version v = { .name = name, .name_len = sizeof(name) - 1 };
 

@@ -7,7 +7,10 @@ gpu_selftest() { # 只在 QEMU 中运行；再核对一次身份，读不到型�
     [ "$model" = linux,dummy-virt ] || { echo "HOUJI-INIT: sde self test skipped on $model"; return; }
     # 没有显示节点时应以“没有设备”拒绝，说明版本、符号和接口校验都已通过
     echo "HOUJI-INIT: sde module: $(insmod $H/msm_drm.ko 2>&1)"
-    $H/kmstest; echo "HOUJI-INIT: sde kmstest without a display returns $?"
+    # QEMU 把内核和用户态输出接在同一串口，重复的 printk 会插入返回码行。
+    local rc=0
+    HOUJI_QEMU_STDOUT_ONLY=1 "$H/kmstest" || rc=$?
+    printf 'HOUJI-INIT: sde kmstest without a display returns %d\n' "$rc"
     state test; gpu_help; mark "self test"; [ -z "$hung" ] && grep -q 'self test' $G && echo "HOUJI-INIT: gpu marks ok"
 }
 limited() { # 秒数 命令...：在后台运行，超时就放弃等待。卡在内核里的进程杀不掉，但不会拖住这里

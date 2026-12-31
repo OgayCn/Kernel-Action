@@ -185,4 +185,26 @@ test -s mnt/report.txt && test ! -f mnt/state-.txt
 : >tmp/key; disk_tick; test "$mode" = disk
 ''', [])
 
+# The Actions check requires an exact line ending. Keep the real return code,
+# including unexpected success and multi-digit errors, and isolate QEMU's env.
+for rc in (0, 1, 11):
+    check(f"qemu-kms-status-{rc}", '''
+model=linux,dummy-virt
+unset HOUJI_QEMU_STDOUT_ONLY
+insmod() { echo 'No such device' >&2; return 1; }
+state() { :; }
+mkdir -p "$H"
+cat >"$H/kmstest" <<'END'
+#!/bin/sh
+[ "$HOUJI_QEMU_STDOUT_ONLY" = 1 ] || exit 88
+echo "KMS-TEST: no msm_drm device FAILED"
+exit ''' + str(rc) + '''
+END
+chmod +x "$H/kmstest"
+gpu_selftest >tmp/serial
+cat tmp/serial
+test -z "$HOUJI_QEMU_STDOUT_ONLY" || exit 1
+grep -qx "HOUJI-INIT: sde kmstest without a display returns ''' + str(rc) + '''" tmp/serial
+''', ["KMS-TEST: no msm_drm device FAILED", "HOUJI-INIT: gpu marks ok"])
+
 print(count, "diagnostic replay cases passed.")
