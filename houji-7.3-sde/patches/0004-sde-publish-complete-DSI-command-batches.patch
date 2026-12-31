@@ -1,0 +1,224 @@
+Subject: [PATCH] drm/msm: publish complete DSI batches and balance local DMA mappings
+
+Use write-combined kernel mappings for local WC and uncached objects.
+The previous device sync preceded the writes and missed non-embedded
+commands. Synchronize at batch boundaries and constrain the SDE DMA
+client to what the address registers can represent. Check mapping errors
+and contiguity before programming a single base address. Pair the local
+map with a single unmap without touching imported buffers.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/dsi/dsi_ctrl.c b/msm/dsi/dsi_ctrl.c
+index 9c3e62b..9f3bf8e 100644
+--- a/msm/dsi/dsi_ctrl.c
++++ b/msm/dsi/dsi_ctrl.c
+@@ -1521,6 +1521,7 @@ static int dsi_message_tx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
+ 		cmd_mem.length = msg->tx_len;
+ 
+ 		dsi_ctrl->cmd_len = msg->tx_len;
++		msm_gem_begin_cmd_write(dsi_ctrl->tx_cmd_buf);
+ 		memcpy(dsi_ctrl->vaddr, msg->tx_buf, msg->tx_len);
+ 		DSI_CTRL_DEBUG(dsi_ctrl,
+ 				"non-embedded mode , size of command =%zd\n",
+@@ -1572,7 +1573,8 @@ static int dsi_message_tx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
+ 
+ 		cmdbuf = (u8 *)(dsi_ctrl->vaddr);
+ 
+-		msm_gem_sync(dsi_ctrl->tx_cmd_buf);
++		if (!dsi_ctrl->cmd_len)
++			msm_gem_begin_cmd_write(dsi_ctrl->tx_cmd_buf);
+ 		for (cnt = 0; cnt < length; cnt++)
+ 			cmdbuf[dsi_ctrl->cmd_len + cnt] = buffer[cnt];
+ 
+@@ -1597,6 +1599,11 @@ static int dsi_message_tx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
+ 	}
+ 
+ kickoff:
++	/* Publish the whole batch, including the final header, before MMIO. */
++	if (*flags & DSI_CTRL_CMD_FETCH_MEMORY) {
++		msm_gem_sync(dsi_ctrl->tx_cmd_buf);
++		wmb();
++	}
+ 	dsi_kickoff_msg_tx(dsi_ctrl, msg, &cmd, &cmd_mem, *flags);
+ error:
+ 	if (buffer)
+diff --git a/msm/msm_drv.h b/msm/msm_drv.h
+index 66a5e55..9c405ba 100644
+--- a/msm/msm_drv.h
++++ b/msm/msm_drv.h
+@@ -1296,6 +1296,7 @@ void msm_gem_shrinker_init(struct drm_device *dev);
+ void msm_gem_shrinker_cleanup(struct drm_device *dev);
+ 
+ void msm_gem_sync(struct drm_gem_object *obj);
++void msm_gem_begin_cmd_write(struct drm_gem_object *obj);
+ int msm_gem_mmap_obj(struct drm_gem_object *obj,
+ 			struct vm_area_struct *vma);
+ int msm_gem_mmap(struct file *filp, struct vm_area_struct *vma);
+diff --git a/msm/msm_gem.c b/msm/msm_gem.c
+index 30caa6a..acbbf03 100644
+--- a/msm/msm_gem.c
++++ b/msm/msm_gem.c
+@@ -82,6 +82,34 @@ static struct page **get_pages_vram(struct drm_gem_object *obj, int npages)
+ 	return p;
+ }
+ 
++/* Scanout and DSI both pass one base address to hardware. A mapping may
++ * contain several segments, but the IOVA range must have no gaps.
++ */
++static bool msm_local_dma_map(struct device *dev, struct sg_table *sgt, size_t size)
++{
++	struct scatterlist *sg;
++	u64 start, next;
++	int i, count;
++
++	count = dma_map_sg(dev, sgt->sgl, sgt->orig_nents, DMA_BIDIRECTIONAL);
++	if (!count)
++		return false;
++	start = next = sg_dma_address(sgt->sgl);
++	for_each_sg(sgt->sgl, sg, count, i) {
++		if (sg_dma_address(sg) != next)
++			goto bad_map;
++		next += sg_dma_len(sg);
++	}
++	if (!start || next - start < size || next > BIT_ULL(32))
++		goto bad_map;
++	sgt->nents = count;
++	return true;
++
++bad_map:
++	dma_unmap_sg(dev, sgt->sgl, sgt->orig_nents, DMA_BIDIRECTIONAL);
++	return false;
++}
++
+ static struct page **get_pages(struct drm_gem_object *obj)
+ {
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+@@ -114,6 +142,10 @@ static struct page **get_pages(struct drm_gem_object *obj)
+ 
+ 			DISP_DEV_ERR(dev->dev, "failed to allocate sgt\n");
+ 			msm_obj->sgt = NULL;
++			if (use_pages(obj)) {
++				drm_gem_put_pages(obj, p, false, false);
++				msm_obj->pages = NULL;
++			}
+ 			return ptr;
+ 		}
+ 
+@@ -125,14 +157,19 @@ static struct page **get_pages(struct drm_gem_object *obj)
+ 		 */
+ 		} else if (msm_obj->flags & (MSM_BO_WC|MSM_BO_UNCACHED)) {
+ 			aspace_dev = msm_gem_get_aspace_device(msm_obj->aspace);
+-			if (aspace_dev) {
+-				dma_map_sg(aspace_dev, msm_obj->sgt->sgl,
+-					msm_obj->sgt->nents, DMA_BIDIRECTIONAL);
+-				/* mark the buffer as external buffer */
+-				msm_obj->flags |= MSM_BO_EXTBUF;
+-			} else {
+-				DRM_ERROR("failed to get aspace_device\n");
++			if (!aspace_dev || !msm_local_dma_map(aspace_dev,
++							      msm_obj->sgt, obj->size)) {
++				DRM_ERROR("failed to map local GEM pages\n");
++				sg_free_table(msm_obj->sgt);
++				kfree(msm_obj->sgt);
++				msm_obj->sgt = NULL;
++				drm_gem_put_pages(obj, p, false, false);
++				msm_obj->pages = NULL;
++				return ERR_PTR(-EIO);
+ 			}
++			/* The VMA must neither map again nor unmap before put_pages. */
++			msm_obj->local_dma_dev = aspace_dev;
++			msm_obj->flags |= MSM_BO_EXTBUF;
+ 		}
+ 	}
+ 
+@@ -158,6 +195,12 @@ static void put_pages(struct drm_gem_object *obj)
+ 
+ 	if (msm_obj->pages) {
+ 		if (msm_obj->sgt) {
++			if (msm_obj->local_dma_dev) {
++				dma_unmap_sg(msm_obj->local_dma_dev, msm_obj->sgt->sgl,
++						msm_obj->sgt->orig_nents, DMA_BIDIRECTIONAL);
++				msm_obj->local_dma_dev = NULL;
++				msm_obj->flags &= ~MSM_BO_EXTBUF;
++			}
+ 			sg_free_table(msm_obj->sgt);
+ 			kfree(msm_obj->sgt);
+ 		}
+@@ -193,6 +236,18 @@ void msm_gem_put_pages(struct drm_gem_object *obj)
+ 	/* when we start tracking the pin count, then do something here */
+ }
+ 
++void msm_gem_begin_cmd_write(struct drm_gem_object *obj)
++{
++	struct msm_gem_object *bo;
++
++	if (!obj)
++		return;
++	bo = to_msm_bo(obj);
++	if (bo->local_dma_dev)
++		dma_sync_sg_for_cpu(bo->local_dma_dev, bo->sgt->sgl,
++				    bo->sgt->orig_nents, DMA_BIDIRECTIONAL);
++}
++
+ void msm_gem_sync(struct drm_gem_object *obj)
+ {
+ 	struct msm_gem_object *msm_obj;
+@@ -209,10 +264,11 @@ void msm_gem_sync(struct drm_gem_object *obj)
+ 	 * dma_sync_sg_for_device synchronises a single contiguous or
+ 	 * scatter/gather mapping for the CPU and device.
+ 	 */
+-	aspace_dev = msm_gem_get_aspace_device(msm_obj->aspace);
++	aspace_dev = msm_obj->local_dma_dev ?:
++			msm_gem_get_aspace_device(msm_obj->aspace);
+ 	if (aspace_dev)
+ 		dma_sync_sg_for_device(aspace_dev, msm_obj->sgt->sgl,
+-				msm_obj->sgt->nents, DMA_BIDIRECTIONAL);
++				msm_obj->sgt->orig_nents, DMA_BIDIRECTIONAL);
+ 	else
+ 		DRM_ERROR("failed to get aspace_device\n");
+ }
+@@ -744,8 +800,13 @@ static void *get_vaddr(struct drm_gem_object *obj, unsigned madv)
+ 			msm_obj->vaddr = dma_buf_vmap(obj->import_attach->dmabuf);
+ #endif
+ 		} else {
++			pgprot_t prot = PAGE_KERNEL;
++
++			/* Don't leave a write-back mapping of the DSI or LUT DMA buffer. */
++			if (msm_obj->local_dma_dev)
++				prot = pgprot_writecombine(prot);
+ 			msm_obj->vaddr = vmap(pages, obj->size >> PAGE_SHIFT,
+-				VM_MAP, PAGE_KERNEL);
++				VM_MAP, prot);
+ 		}
+ 
+ 		if (msm_obj->vaddr == NULL) {
+diff --git a/msm/msm_gem.h b/msm/msm_gem.h
+index 579136d..148d193 100644
+--- a/msm/msm_gem.h
++++ b/msm/msm_gem.h
+@@ -120,6 +120,8 @@ struct msm_gem_object {
+ 
+ 	struct page **pages;
+ 	struct sg_table *sgt;
++	/* Device owning the persistent DMA mapping of local WC/UC pages. */
++	struct device *local_dma_dev;
+ 	void *vaddr;
+ 
+ 	struct list_head vmas;    /* list of msm_gem_vma */
+diff --git a/msm/msm_smmu.c b/msm/msm_smmu.c
+index 68ba5f8..0ed9c0d 100644
+--- a/msm/msm_smmu.c
++++ b/msm/msm_smmu.c
+@@ -544,6 +544,11 @@ static int msm_smmu_probe(struct platform_device *pdev)
+ 	client->secure = domain->secure;
+ 	client->domain_attached = true;
+ 
++	/* DSI_DMA_CMD_OFFSET and the SDE scanout addresses are 32 bits. */
++	ret = dma_set_mask_and_coherent(client->dev, DMA_BIT_MASK(32));
++	if (ret)
++		return dev_err_probe(client->dev, ret, "no 32-bit display DMA aperture\n");
++
+ 	if (!client->dev->dma_parms)
+ 		client->dev->dma_parms = devm_kzalloc(client->dev,
+ 				sizeof(*client->dev->dma_parms), GFP_KERNEL);

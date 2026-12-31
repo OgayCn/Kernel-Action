@@ -1,0 +1,182 @@
+Subject: [PATCH] drm/msm: sample DSI while clocks are on and trace IRQ delivery
+
+Report the initial kick and first timeout only. Separate software clock
+rates from hardware lock and controller status. Do not log memory
+addresses, panel data or command payloads.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/dsi/dsi_ctrl.c b/msm/dsi/dsi_ctrl.c
+index 9f3bf8e..3796bff 100644
+--- a/msm/dsi/dsi_ctrl.c
++++ b/msm/dsi/dsi_ctrl.c
+@@ -16,6 +16,8 @@
+ #include "msm_mmu.h"
+ #include "dsi_ctrl.h"
+ #include "dsi_ctrl_hw.h"
++#include "dsi_ctrl_reg.h"
++#include "dsi_pll.h"
+ #include "dsi_clk.h"
+ #include "dsi_pwr.h"
+ #include "dsi_catalog.h"
+@@ -368,6 +370,38 @@ dsi_ctrl_get_aspace(struct dsi_ctrl *dsi_ctrl,
+ 	return msm_gem_smmu_address_space_get(dsi_ctrl->drm_dev, domain);
+ }
+ 
++static unsigned long houji_clk_rate(struct clk *clk)
++{
++	return IS_ERR_OR_NULL(clk) ? 0 : clk_get_rate(clk);
++}
++
++/* Read only live, non-destructive status. Do not print pointers or payload. */
++static void houji_dsi_snapshot(struct dsi_ctrl *ctrl, const char *stage)
++{
++	struct dsi_ctrl_hw *hw = &ctrl->hw;
++	struct dsi_ctrl_clk_info *clks = &ctrl->clk_info;
++
++	pr_info("HOUJI-DSI: %s irq=%d isr=%d done=%d mask=%#x int=%#x ctrl=%#x status=%#x fifo=%#x\n",
++		stage, ctrl->irq_info.irq_num, atomic_read(&ctrl->houji_irqs),
++		atomic_read(&ctrl->houji_done), READ_ONCE(ctrl->irq_info.irq_stat_mask),
++		DSI_R32(hw, DSI_INT_CTRL), DSI_R32(hw, DSI_CTRL),
++		DSI_R32(hw, DSI_STATUS), DSI_R32(hw, DSI_FIFO_STATUS));
++	pr_info("HOUJI-DSI: trig=%#x dma=%#x len=%u addr_matches=%d lane=%#x phy_err=%#x timeout=%#x clk=%#x\n",
++		DSI_R32(hw, DSI_TRIG_CTRL), DSI_R32(hw, DSI_COMMAND_MODE_DMA_CTRL),
++		DSI_R32(hw, DSI_DMA_CMD_LENGTH),
++		DSI_R32(hw, DSI_DMA_CMD_OFFSET) == ctrl->cmd_buffer_iova,
++		DSI_R32(hw, DSI_LANE_STATUS), DSI_R32(hw, DSI_DLN0_PHY_ERR),
++		DSI_R32(hw, DSI_TIMEOUT_STATUS), DSI_R32(hw, DSI_CLK_CTRL));
++	houji_dsi_pll_snapshot(ctrl->cell_index);
++	pr_info("HOUJI-DSI: CCF Hz pll_byte=%lu pll_dsi=%lu byte=%lu intf=%lu pixel=%lu esc=%lu\n",
++		houji_clk_rate(clks->pll_op_clks.byte_clk),
++		houji_clk_rate(clks->pll_op_clks.pixel_clk),
++		houji_clk_rate(clks->hs_link_clks.byte_clk),
++		houji_clk_rate(clks->hs_link_clks.byte_intf_clk),
++		houji_clk_rate(clks->hs_link_clks.pixel_clk),
++		houji_clk_rate(clks->lp_link_clks.esc_clk));
++}
++
+ static void dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
+ {
+ 	int ret = 0;
+@@ -383,6 +417,10 @@ static void dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
+ 			msecs_to_jiffies(DSI_CTRL_TX_TO_MS));
+ 	if (ret == 0 && !atomic_read(&dsi_ctrl->dma_irq_trig)) {
+ 		status = dsi_hw_ops.get_interrupt_status(&dsi_ctrl->hw);
++		if (!dsi_ctrl->houji_first_timeout) {
++			dsi_ctrl->houji_first_timeout = true;
++			houji_dsi_snapshot(dsi_ctrl, "first-timeout");
++		}
+ 		if (status & mask) {
+ 			status |= (DSI_CMD_MODE_DMA_DONE | DSI_BTA_DONE);
+ 			dsi_hw_ops.clear_interrupt_status(&dsi_ctrl->hw,
+@@ -1605,6 +1643,12 @@ kickoff:
+ 		wmb();
+ 	}
+ 	dsi_kickoff_msg_tx(dsi_ctrl, msg, &cmd, &cmd_mem, *flags);
++	if (!dsi_ctrl->houji_first_tx) {
++		dsi_ctrl->houji_first_tx = true;
++		pr_info("HOUJI-DSI: first packet type=%#x flags=%#x ctrl_flags=%#x\n",
++			msg->type, msg->flags, *flags);
++		houji_dsi_snapshot(dsi_ctrl, "first-kick");
++	}
+ error:
+ 	if (buffer)
+ 		devm_kfree(&dsi_ctrl->pdev->dev, buffer);
+@@ -2103,6 +2147,8 @@ static int dsi_ctrl_dev_probe(struct platform_device *pdev)
+ 
+ 	INIT_WORK(&dsi_ctrl->post_cmd_tx_work, dsi_ctrl_post_cmd_transfer_work);
+ 	atomic_set(&dsi_ctrl->dma_irq_trig, 0);
++	atomic_set(&dsi_ctrl->houji_irqs, 0);
++	atomic_set(&dsi_ctrl->houji_done, 0);
+ 
+ 	spin_lock_init(&dsi_ctrl->irq_info.irq_lock);
+ 
+@@ -2838,6 +2884,10 @@ static irqreturn_t dsi_ctrl_isr(int irq, void *ptr)
+ 	if (dsi_ctrl->hw.ops.get_error_status)
+ 		errors = dsi_ctrl->hw.ops.get_error_status(&dsi_ctrl->hw);
+ 
++	if (atomic_inc_return(&dsi_ctrl->houji_irqs) == 1)
++		pr_info("HOUJI-DSI: first ISR status=%#x errors=%#llx\n",
++			status, (unsigned long long)errors);
++
+ 	/* clear interrupts */
+ 	if (dsi_ctrl->hw.ops.clear_interrupt_status)
+ 		dsi_ctrl->hw.ops.clear_interrupt_status(&dsi_ctrl->hw, 0x0);
+@@ -2849,6 +2899,7 @@ static irqreturn_t dsi_ctrl_isr(int irq, void *ptr)
+ 		dsi_ctrl_handle_error_status(dsi_ctrl, errors);
+ 
+ 	if (status & DSI_CMD_MODE_DMA_DONE) {
++		atomic_inc(&dsi_ctrl->houji_done);
+ 		if (dsi_ctrl->enable_cmd_dma_stats) {
+ 			u32 reg = dsi_ctrl->hw.ops.log_line_count(&dsi_ctrl->hw,
+ 						dsi_ctrl->cmd_mode);
+diff --git a/msm/dsi/dsi_ctrl.h b/msm/dsi/dsi_ctrl.h
+index cf8cb1a..7b6e0bf 100644
+--- a/msm/dsi/dsi_ctrl.h
++++ b/msm/dsi/dsi_ctrl.h
+@@ -298,6 +298,10 @@ struct dsi_ctrl {
+ 	struct workqueue_struct *post_cmd_tx_workq;
+ 	bool post_tx_queued;
+ 	atomic_t dma_irq_trig;
++	atomic_t houji_irqs;
++	atomic_t houji_done;
++	bool houji_first_tx;
++	bool houji_first_timeout;
+ 
+ 	/* Debug Information */
+ 	struct dentry *debugfs_root;
+diff --git a/msm/dsi/dsi_pll.h b/msm/dsi/dsi_pll.h
+index 07a1f99..6ddbbaa 100644
+--- a/msm/dsi/dsi_pll.h
++++ b/msm/dsi/dsi_pll.h
+@@ -206,6 +206,7 @@ static inline struct dsi_pll_clk *to_pll_clk_hw(struct clk_hw *hw)
+ int dsi_pll_clock_register_5nm(struct platform_device *pdev,
+ 				  struct dsi_pll_resource *pll_res);
+ int dsi_pll_clock_register_4nm(struct platform_device *pdev, struct dsi_pll_resource *pll_res);
++void houji_dsi_pll_snapshot(u32 index);
+ 
+ int dsi_pll_init(struct platform_device *pdev,
+ 				struct dsi_pll_resource **pll_res);
+diff --git a/msm/dsi/dsi_pll_4nm.c b/msm/dsi/dsi_pll_4nm.c
+index 0f1ab3b..1732cc6 100644
+--- a/msm/dsi/dsi_pll_4nm.c
++++ b/msm/dsi/dsi_pll_4nm.c
+@@ -176,6 +176,25 @@ static inline int dsi_pll_get_pclk_div(struct dsi_pll_resource *pll)
+ static struct dsi_pll_resource *pll_rsc_db[DSI_PLL_MAX];
+ static struct dsi_pll_4nm plls[DSI_PLL_MAX];
+ 
++/* Only called during a transfer, while the clocks and PHY are voted on. */
++void houji_dsi_pll_snapshot(u32 index)
++{
++	struct dsi_pll_resource *pll;
++	u32 status;
++
++	if (index >= DSI_PLL_MAX)
++		return;
++	pll = pll_rsc_db[index];
++	if (!pll || pll->phy_pll_bypass)
++		return;
++
++	status = DSI_PLL_REG_R(pll->pll_base, PLL_COMMON_STATUS_ONE);
++	pr_info("HOUJI-DSI: pll%u lock=%u status=%#x cfg0=%#x cfg1=%#x\n",
++		index, status & 1, status,
++		DSI_PLL_REG_R(pll->phy_base, PHY_CMN_CLK_CFG0),
++		DSI_PLL_REG_R(pll->phy_base, PHY_CMN_CLK_CFG1));
++}
++
+ static void dsi_pll_config_slave(struct dsi_pll_resource *rsc)
+ {
+ 	u32 reg;
+diff --git a/msm/sde/sde_irq.c b/msm/sde/sde_irq.c
+index 9639a05..a5c9c91 100644
+--- a/msm/sde/sde_irq.c
++++ b/msm/sde/sde_irq.c
+@@ -62,6 +62,8 @@ irqreturn_t sde_irq(struct msm_kms *kms)
+ 
+ 		mapping = irq_find_mapping(sde_kms->irq_controller.domain,
+ 				hwirq);
++		if (BIT(hwirq) == IRQ_SOURCE_DSI0)
++			pr_info_once("HOUJI-DSI: parent routed DSI0 to irq=%u\n", mapping);
+ 		if (mapping == 0) {
+ 			SDE_EVT32(hwirq, SDE_EVTLOG_ERROR);
+ 			goto error;

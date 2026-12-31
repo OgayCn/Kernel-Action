@@ -1,2 +1,5 @@
 0001-sde-port-to-the-7.3-kernel-interfaces.patch
 0002-sde-use-the-7.3-power-and-clock-providers.patch
+0003-sde-scope-the-TE-interrupt-to-one-status-check.patch
+0004-sde-publish-complete-DSI-command-batches.patch
+0005-sde-sample-live-DSI-state-at-first-transfer-and-timeout.patch

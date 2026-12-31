@@ -71,7 +71,7 @@
 		compatible = "qcom,smmu_sde_unsec";
 		/* The stream the upstream display uses too: never both at once */
 		iommus = <&apps_smmu 0x1c00 0x2>;
-		dma-coherent;
+		/* Match upstream MDSS. Do not suppress DMA cache maintenance. */
 		clocks = <&dispcc DISP_CC_MDSS_MDP_CLK>;
 		clock-names = "mdp_core_clk";
 	};

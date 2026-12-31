@@ -1,0 +1,257 @@
+Subject: [PATCH] drm/msm/dsi: scope the TE interrupt to one status check
+
+An unthreaded TE handler cannot use IRQF_ONESHOT on 7.3. The original
+code also paired devm_request_irq() with free_irq(), leaked a devres
+record per check and tried to enable and free IRQs on request failure.
+
+Use request_irq()/free_irq() for the lifetime of the synchronous check.
+Count individual edges with complete() instead of clearing a completion
+after enabling the IRQ. The panel lock serializes checks, and free_irq()
+synchronizes all handlers before the stack completion expires.
+
+Remove the obsolete debugfs disable path. It was checking for TE mode
+immediately after setting the mode to register-read.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/msm/dsi/dsi_display.c b/msm/dsi/dsi_display.c
+index 8103bbd9b98bb7e65440bc399fe857e718c48f2c..88c053993c97f7b820ba36c6ce04c928ff25a96e 100644
+--- a/msm/dsi/dsi_display.c
++++ b/msm/dsi/dsi_display.c
+@@ -4,6 +4,8 @@
+  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/completion.h>
++#include <linux/interrupt.h>
+ #include <linux/list.h>
+ #include <linux/of.h>
+ #include <linux/of_gpio.h>
+@@ -470,97 +472,6 @@ end:
+ 	dsi_panel_release_panel_lock(display->panel);
+ }
+ 
+-static irqreturn_t dsi_display_panel_te_irq_handler(int irq, void *data)
+-{
+-	struct dsi_display *display = (struct dsi_display *)data;
+-
+-	/*
+-	 * This irq handler is used for sole purpose of identifying
+-	 * ESD attacks on panel and we can safely assume IRQ_HANDLED
+-	 * in case of display not being initialized yet
+-	 */
+-	if (!display)
+-		return IRQ_HANDLED;
+-
+-	SDE_EVT32(SDE_EVTLOG_FUNC_CASE1);
+-	complete_all(&display->esd_te_gate);
+-	return IRQ_HANDLED;
+-}
+-
+-static void dsi_display_change_te_irq_status(struct dsi_display *display,
+-					bool enable)
+-{
+-	if (!display) {
+-		DSI_ERR("Invalid params\n");
+-		return;
+-	}
+-
+-	/* Handle unbalanced irq enable/disable calls */
+-	if (enable && !display->is_te_irq_enabled) {
+-		enable_irq(gpio_to_irq(display->disp_te_gpio));
+-		display->is_te_irq_enabled = true;
+-	} else if (!enable && display->is_te_irq_enabled) {
+-		disable_irq(gpio_to_irq(display->disp_te_gpio));
+-		display->is_te_irq_enabled = false;
+-	}
+-}
+-
+-static void dsi_display_register_te_irq(struct dsi_display *display)
+-{
+-	int rc = 0;
+-	struct platform_device *pdev;
+-	struct device *dev;
+-	unsigned int te_irq;
+-
+-	pdev = display->pdev;
+-	if (!pdev) {
+-		DSI_ERR("invalid platform device\n");
+-		return;
+-	}
+-
+-	dev = &pdev->dev;
+-	if (!dev) {
+-		DSI_ERR("invalid device\n");
+-		return;
+-	}
+-
+-	if (display->trusted_vm_env) {
+-		DSI_INFO("GPIO's are not enabled in trusted VM\n");
+-		return;
+-	}
+-
+-	if (!gpio_is_valid(display->disp_te_gpio)) {
+-		rc = -EINVAL;
+-		goto error;
+-	}
+-
+-	init_completion(&display->esd_te_gate);
+-	te_irq = gpio_to_irq(display->disp_te_gpio);
+-
+-	/* Avoid deferred spurious irqs with disable_irq() */
+-	irq_set_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
+-
+-	rc = devm_request_irq(dev, te_irq, dsi_display_panel_te_irq_handler,
+-			      IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+-			      "TE_GPIO", display);
+-	if (rc) {
+-		DSI_ERR("TE request_irq failed for ESD rc:%d\n", rc);
+-		irq_clear_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
+-		goto error;
+-	}
+-
+-	disable_irq(te_irq);
+-	display->is_te_irq_enabled = false;
+-
+-	return;
+-
+-error:
+-	/* disable the TE based ESD check */
+-	DSI_WARN("Unable to register for TE IRQ\n");
+-	if (display->panel->esd_config.status_mode == ESD_MODE_PANEL_TE)
+-		display->panel->esd_config.esd_enabled = false;
+-}
+-
+ /* Allocate memory for cmd dma tx buffer */
+ static int dsi_host_alloc_cmd_tx_buffer(struct dsi_display *display)
+ {
+@@ -969,47 +880,52 @@ static int dsi_display_status_bta_request(struct dsi_display *display)
+ 	return rc;
+ }
+ 
+-static void dsi_display_release_te_irq(struct dsi_display *display)
++static irqreturn_t dsi_display_panel_te_irq_handler(int irq, void *data)
+ {
+-	int te_irq = 0;
+-
+-	te_irq = gpio_to_irq(display->disp_te_gpio);
+-	if (te_irq)
+-		free_irq(te_irq, display);
++	SDE_EVT32(SDE_EVTLOG_FUNC_CASE1);
++	complete(data);
++	return IRQ_HANDLED;
+ }
+ 
+ static int dsi_display_status_check_te(struct dsi_display *display,
+ 		int rechecks)
+ {
+-	int rc = 1, i = 0;
++	DECLARE_COMPLETION_ONSTACK(te_gate);
++	int te_irq, rc, i;
+ #ifdef MI_DISPLAY_MODIFY
+-	int const esd_te_timeout = msecs_to_jiffies(15*20);
++	const unsigned long esd_te_timeout = msecs_to_jiffies(15 * 20);
+ #else
+-	int const esd_te_timeout = msecs_to_jiffies(3*20);
++	const unsigned long esd_te_timeout = msecs_to_jiffies(3 * 20);
+ #endif
+ 
+ 	if (!rechecks)
+-		return rc;
++		return 1;
++	if (display->trusted_vm_env || !gpio_is_valid(display->disp_te_gpio))
++		return -EINVAL;
+ 
+-	/* register te irq handler */
+-	dsi_display_register_te_irq(display);
++	te_irq = gpio_to_irq(display->disp_te_gpio);
++	if (te_irq <= 0)
++		return te_irq ? te_irq : -EINVAL;
+ 
+-	dsi_display_change_te_irq_status(display, true);
++	/* One hard IRQ per falling edge, owned only for this status check. */
++	rc = request_irq(te_irq, dsi_display_panel_te_irq_handler,
++			 IRQF_TRIGGER_FALLING, "TE_GPIO", &te_gate);
++	if (rc) {
++		DSI_ERR("TE request_irq failed for ESD rc:%d\n", rc);
++		return rc;
++	}
+ 
++	rc = 1;
+ 	for (i = 0; i < rechecks; i++) {
+-		reinit_completion(&display->esd_te_gate);
+-		if (!wait_for_completion_timeout(&display->esd_te_gate,
+-					esd_te_timeout)) {
++		if (!wait_for_completion_timeout(&te_gate, esd_te_timeout)) {
+ 			DSI_ERR("TE check failed\n");
+-			dsi_display_change_te_irq_status(display, false);
+-			dsi_display_release_te_irq(display);
+-			return -EINVAL;
++			rc = -ETIMEDOUT;
++			break;
+ 		}
+ 	}
+ 
+-	dsi_display_change_te_irq_status(display, false);
+-	dsi_display_release_te_irq(display);
+-
++	/* Synchronize against the handler before the completion goes away. */
++	free_irq(te_irq, &te_gate);
+ 	return rc;
+ }
+ 
+@@ -1537,23 +1453,6 @@ int dsi_display_set_power(struct drm_connector *connector,
+ }
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+-static bool dsi_display_is_te_based_esd(struct dsi_display *display)
+-{
+-	u32 status_mode = 0;
+-
+-	if (!display->panel) {
+-		DSI_ERR("Invalid panel data\n");
+-		return false;
+-	}
+-
+-	status_mode = display->panel->esd_config.status_mode;
+-
+-	if (status_mode == ESD_MODE_PANEL_TE &&
+-			gpio_is_valid(display->disp_te_gpio))
+-		return true;
+-	return false;
+-}
+-
+ static ssize_t debugfs_dump_info_read(struct file *file,
+ 				      char __user *user_buf,
+ 				      size_t user_len,
+@@ -1906,8 +1805,6 @@ static ssize_t debugfs_alter_esd_check_mode(struct file *file,
+ 			goto error;
+ 		}
+ 		esd_config->status_mode = ESD_MODE_REG_READ;
+-		if (dsi_display_is_te_based_esd(display))
+-			dsi_display_change_te_irq_status(display, false);
+ 	}
+ 
+ 	if (!strcmp(buf, "esd_sw_sim_success\n"))
+diff --git a/msm/dsi/dsi_display.h b/msm/dsi/dsi_display.h
+index 15f4455a3b58f1b77cd01ccc7d7273d65fbfe085..2d49c7e09a1978460db98b9ae1c0b16c4968e683 100644
+--- a/msm/dsi/dsi_display.h
++++ b/msm/dsi/dsi_display.h
+@@ -149,8 +149,6 @@ struct dsi_display_ext_bridge {
+  * @sw_te_using_wd:   Is software te enabled
+  * @display_lock:     Mutex for dsi_display interface.
+  * @disp_te_gpio:     GPIO for panel TE interrupt.
+- * @is_te_irq_enabled:bool to specify whether TE interrupt is enabled.
+- * @esd_te_gate:      completion gate to signal TE interrupt.
+  * @ctrl_count:       Number of DSI interfaces required by panel.
+  * @ctrl:             Controller information for DSI display.
+  * @panel:            Handle to DSI panel.
+@@ -213,8 +211,6 @@ struct dsi_display {
+ 	bool sw_te_using_wd;
+ 	struct mutex display_lock;
+ 	int disp_te_gpio;
+-	bool is_te_irq_enabled;
+-	struct completion esd_te_gate;
+ 
+ 	u32 ctrl_count;
+ 	struct dsi_display_ctrl ctrl[MAX_DSI_CTRLS_PER_DISPLAY];
