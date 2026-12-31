@@ -11,8 +11,12 @@ python3 -B "$tests/test-kmstest-coexist.py"
 python3 -B "$tests/test-kmstest-dmabuf.py"
 python3 -B "$tests/test-coexist.py"
 python3 -B "$tests/test-touch-windows.py"
+python3 -B "$tests/test-touch-signal.py"
 if [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
   bash "$tests/../diag/build-kmstest.sh" "$w/kmstest"
+  bash "$tests/../diag/build-kmstest.sh" "$w/kmstest-atomic" coexist
+  "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang" \
+    -O2 -Wall -Werror -static -s "$tests/../diag/touch-signal.c" -o "$w/tcmtest"
 fi
 curl -fsSL --retry 3 -o bb.tar.bz2 "https://busybox.net/downloads/busybox-$BUSYBOX_VERSION.tar.bz2" || \
   curl -fsSL --retry 3 -o bb.tar.bz2 "https://distfiles.gentoo.org/distfiles/busybox-$BUSYBOX_VERSION.tar.bz2"

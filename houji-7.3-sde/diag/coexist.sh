@@ -12,6 +12,10 @@ before_display() {
     # Keep the text display and its prompts until all three windows end.
     # Missing touch evidence is independent of the display verdict.
     if [ "$fw" = ok ] && coexist_board; then
+        if [ -x "$H/tcmtest" ]; then
+            touch_signal
+            return
+        fi
         echo "TOUCH-TEST: coexist preflight v1" >>"$G"
         limited 30 touch_test || echo "TOUCH-TEST: unavailable" >>"$G"
     fi
@@ -118,19 +122,23 @@ coexist_series() {
         /^KMS-TEST: [0-9]+ DMABUF add linear framebuffer$/ { step(n == 3 ? 4 : 7) }
         /^KMS-TEST: PRIME two qcom,system framebuffers ready$/ { step(8) }
         /^KMS-TEST: XR24 pitch=4800,4800 bars: / { step(9) }
-        /^KMS-TEST: SETCRTC returned,/ { step(10) }
-        /^KMS-TEST: COEXIST FORWARD$/ { step(11) }
-        /^KMS-TEST: 240 flips in / { step(n == 11 ? 12 : 16) }
-        /^KMS-TEST: COEXIST READY$/ { step(13) }
-        /^KGSL-TEST: close device: ok$/ { step(14) }
-        /^KMS-TEST: COEXIST REVERSE$/ { step(15) }
-        /^KMS-TEST: COEXIST PASSED$/ { step(17) }
+        /^KMS-TEST: ATOMIC TEST_ONLY ok primary XR24 full frame$/ { step(10); next }
+        /^KMS-TEST: ATOMIC modeset complete, nonblocking flips with OUT_FENCE_PTR$/ { step(11); next }
+        /^KMS-TEST: COEXIST FORWARD$/ { step(12) }
+        /^KMS-TEST: 240 flips in / { step(n == 12 ? 13 : 18) }
+        /^KMS-TEST: ATOMIC verified commits=240 sync_files=240 matching_events=240$/ { step(14); next }
+        /^KMS-TEST: COEXIST READY$/ { step(15) }
+        /^KGSL-TEST: close device: ok$/ { step(16) }
+        /^KMS-TEST: COEXIST REVERSE$/ { step(17) }
+        /^KMS-TEST: ATOMIC verified commits=480 sync_files=480 matching_events=480$/ { step(19); next }
+        /^KMS-TEST: COEXIST PASSED$/ { step(20) }
+        /^KMS-TEST: (ATOMIC|SETCRTC)/ { bad++ }
         END { exit (n != expected || bad) }
     ' "$G"
 }
 
 coexist_resume() {
-    coexist_series 13 || { mark "coexist PRIME sequence FAILED"; return 1; }
+    coexist_series 15 || { mark "coexist PRIME sequence FAILED"; return 1; }
     dmesg | display_rd_ok 240 || { mark "coexist forward RD_PTR FAILED"; return 1; }
     mark "coexist forward complete"
     coexist_gpu || return 1
@@ -157,12 +165,12 @@ coexist_hold_failure() {
 coexist_rounds() {
     local kms_pid
     mark "starting kmstest RD_PTR v1"
-    mark "coexist KMS start PRIME"
+    mark "coexist KMS start PRIME ATOMIC"
     "$H/kmstest" --coexist-prime >>"$G" 2>&1 & kms_pid=$!
     coexist_wait READY || return 1
     coexist_resume || { coexist_hold_failure; return 1; }
     coexist_wait PASSED || return 1
-    coexist_series 17 || { mark "coexist sequence FAILED"; return 1; }
+    coexist_series 20 || { mark "coexist sequence FAILED"; return 1; }
     dmesg | display_rd_ok 480 || { mark "coexist reverse RD_PTR FAILED"; return 1; }
     mark "coexist reverse complete"
 }

@@ -117,7 +117,8 @@ class TestDisplay(unittest.TestCase):
         # The counter can wrap between samples, including an unsampled interval.
         self.assertEqual(signals(template.replace("INSERT", samples(-30)))["stage"], "kms_events_only")
 
-    def test_combined_prime(self):
+    @staticmethod
+    def prime_rows():
         prefix = """KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384
 KMS-TEST: 5 DMABUF allocate
 KMS-TEST: 6 DMABUF import PRIME
@@ -131,6 +132,16 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
         rows = (BOTH.replace("coexist KMS start", "coexist KMS start PRIME")
                 .replace("KMS-TEST: XR24", prefix + "KMS-TEST: XR24")
                 .replace("KMS-TEST: COEXIST PASSED", end + "KMS-TEST: COEXIST PASSED"))
+        rd = ["HOUJI-RD: enc=23 n=%d base=%d wr=%d end=%d us=0 waits=0 max_us=0 timeouts=0\n"
+              % (i, i - 1, i, i) for i in (1, 2, 3, 4, *range(60, 481, 60))]
+        measured_rd = measured(rows).replace("HOUJI-SDE: coexist KMS start",
+                                             "HOUJI-SDE: starting kmstest RD_PTR v1\nHOUJI-SDE: coexist KMS start")
+        measured_rd = measured_rd.replace("COEXIST FORWARD\n", "COEXIST FORWARD\n" + "".join(rd[:8]))
+        measured_rd = measured_rd.replace("COEXIST REVERSE\n", "COEXIST REVERSE\n" + "".join(rd[8:]))
+        return prefix, end, rows, rd, measured_rd
+
+    def test_combined_prime(self):
+        prefix, end, rows, rd, measured_rd = self.prime_rows()
         self.assertNotEqual(signals(combined(rows))["stage"], "coexist_events_only")
         report = measured(rows)
         result = analyze(self.export(combined(report), BOTH_DONE))
@@ -138,14 +149,9 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
         self.assertNotIn("read_pointer", result)  # B29 predates RD_PTR diagnostics.
         self.assertEqual(result["coexist"]["prime"],
                          dict(sequence_verified=True, gpu_rendering="unverified"))
-        rd = ["HOUJI-RD: enc=23 n=%d base=%d wr=%d end=%d us=0 waits=0 max_us=0 timeouts=0\n"
-              % (i, i - 1, i, i) for i in (1, 2, 3, 4, *range(60, 481, 60))]
-        measured_rd = report.replace("HOUJI-SDE: coexist KMS start",
-                                     "HOUJI-SDE: starting kmstest RD_PTR v1\nHOUJI-SDE: coexist KMS start")
-        measured_rd = measured_rd.replace("COEXIST FORWARD\n", "COEXIST FORWARD\n" + "".join(rd[:8]))
-        measured_rd = measured_rd.replace("COEXIST REVERSE\n", "COEXIST REVERSE\n" + "".join(rd[8:]))
         good = signals(combined(measured_rd))
         self.assertEqual(good["stage"], "coexist_events_only", good)
+        self.assertNotIn("atomic", good["coexist"])
         self.assertEqual(good["read_pointer"]["events"], 480)
         no_start = measured_rd.replace("HOUJI-SDE: starting kmstest RD_PTR v1\n", "")
         for broken in (no_start, no_start.replace(rd[7], "")):
@@ -168,6 +174,41 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
             for replacement in ("", item * 2):
                 bad = report.replace(item, replacement, 1)
                 self.assertNotEqual(signals(combined(bad))["stage"], "coexist_events_only", item)
+
+    def test_combined_atomic_prime(self):
+        _, end, _, _, legacy = self.prime_rows()
+        start = "coexist KMS start PRIME ATOMIC"
+        old = "KMS-TEST: SETCRTC returned, panel output still needs visual confirmation\n"
+        test = "KMS-TEST: ATOMIC TEST_ONLY ok primary XR24 full frame\n"
+        mode = "KMS-TEST: ATOMIC modeset complete, nonblocking flips with OUT_FENCE_PTR\n"
+        first = "KMS-TEST: ATOMIC verified commits=240 sync_files=240 matching_events=240\n"
+        last = "KMS-TEST: ATOMIC verified commits=480 sync_files=480 matching_events=480\n"
+        rows = (legacy.replace("coexist KMS start PRIME", start)
+                .replace(old, test + mode)
+                .replace("KMS-TEST: COEXIST READY", first + "KMS-TEST: COEXIST READY")
+                .replace(end, last + end))
+        log = combined(rows)
+        result = analyze(self.export(log, BOTH_DONE))
+        self.assertEqual(result["stage"], "coexist_events_only", result)
+        self.assertTrue(result["coexist"]["atomic"]["sequence_verified"])
+        self.assertEqual(result["read_pointer"]["events"], 480)
+        for line in (start, test, mode, first, last):
+            for broken in (log.replace(line, ""), log.replace(line, "", 1), log.replace(line, line * 2)):
+                self.assertNotEqual(signals(broken)["stage"], "coexist_events_only", line)
+        for broken in (rows.replace(start, "coexist KMS start PRIME"), rows.replace(test, old + test),
+                       rows.replace(test + mode, mode + test),
+                       rows.replace(first, "TEMP").replace(last, first).replace("TEMP", last),
+                       rows.replace(last + end, end + last),
+                       rows.replace("sync_files=240", "sync_files=239"),
+                       rows.replace("matching_events=480", "matching_events=4800"),
+                       legacy.replace("coexist KMS start PRIME", start)):
+            s = signals(combined(broken))
+            self.assertFalse(s["coexist"]["atomic"]["sequence_verified"])
+            self.assertNotEqual(s["stage"], "coexist_events_only")
+        no_rd = "".join(line for line in rows.splitlines(keepends=True)
+                        if "HOUJI-RD:" not in line and "RD_PTR" not in line)
+        self.assertIn("missing_read_pointer_samples", signals(combined(no_rd))["trace_checks"])
+        self.assertEqual(signals(log + "KMS-TEST: ATOMIC fence TIMEOUT\n")["stage"], "output_error")
 
     def test_combined_two_distinct_passes(self):
         s = analyze(self.export(combined(), BOTH_DONE))

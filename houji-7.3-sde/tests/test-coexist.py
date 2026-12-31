@@ -25,6 +25,14 @@ cases = {
     "prime_dupe": "coexist PRIME sequence FAILED",
     "prime_pitch": "coexist PRIME sequence FAILED",
     "prime_order": "coexist PRIME sequence FAILED",
+    "prime_legacy": "coexist PRIME sequence FAILED",
+    "prime_test_missing": "coexist PRIME sequence FAILED",
+    "prime_modeset_missing": "coexist PRIME sequence FAILED",
+    "prime_test_late": "coexist PRIME sequence FAILED",
+    "prime_no_sync": "coexist PRIME sequence FAILED",
+    "prime_bad_sync": "coexist PRIME sequence FAILED",
+    "prime_early_sync": "coexist PRIME sequence FAILED",
+    "prime_extra_sync": "coexist PRIME sequence FAILED",
     "rd_timeout": "coexist forward RD_PTR FAILED",
     "rd_missing": "coexist forward RD_PTR FAILED",
     "rd_encoder": "coexist forward RD_PTR FAILED",
@@ -50,6 +58,10 @@ cases = {
     "second_exit": "kmstest exited",
     "dupe_reverse": "coexist sequence FAILED",
     "no_flips": "coexist sequence FAILED",
+    "reverse_no_sync": "coexist sequence FAILED",
+    "reverse_old_sync": "coexist sequence FAILED",
+    "reverse_bad_sync": "coexist sequence FAILED",
+    "reverse_late_sync": "coexist sequence FAILED",
     "kms_failed": "inconsistent kmstest log",
 }
 
@@ -59,6 +71,9 @@ H="$PWD/houji"; G="$PWD/tmp/log"; model="Xiaomi 14"
 sleep() { :; }
 state() { :; }
 mark() { echo "HOUJI-SDE: $*" >>"$G"; }
+test_mode="KMS-TEST: ATOMIC TEST_ONLY ok primary XR24 full frame"
+first_sync="KMS-TEST: ATOMIC verified commits=240 sync_files=240 matching_events=240"
+last_sync="KMS-TEST: ATOMIC verified commits=480 sync_files=480 matching_events=480"
 hang() { hung=1; mark "$1 HANGS"; }
 display_prepare() { mark prepare; }
 dmesg() {
@@ -145,10 +160,21 @@ kill() {
                     [ "$name" != prime_pitch ] || pitch=4864
                     echo "KMS-TEST: XR24 pitch=$pitch,$pitch bars: white yellow cyan green magenta red blue dark-grey"
                     [ "$name" != prime_order ] || echo "$msg"
-                    echo "KMS-TEST: SETCRTC returned, panel output still needs visual confirmation"
+                    [ "$name" != prime_legacy ] || echo "KMS-TEST: SETCRTC returned, unexpected"
+                    case "$name" in prime_test_missing|prime_test_late) ;; *) echo "$test_mode";; esac
+                    [ "$name" = prime_modeset_missing ] ||
+                        echo "KMS-TEST: ATOMIC modeset complete, nonblocking flips with OUT_FENCE_PTR"
+                    [ "$name" != prime_test_late ] || echo "$test_mode"
                 } >>"$G"
                 echo "KMS-TEST: COEXIST FORWARD" >>"$G"
+                [ "$name" != prime_early_sync ] || echo "$first_sync" >>"$G"
                 echo "KMS-TEST: 240 flips in 2.00 s, vblank counter moved by 240" >>"$G"
+                case "$name" in
+                    prime_no_sync|prime_early_sync) ;;
+                    prime_bad_sync) echo "KMS-TEST: ATOMIC verified commits=240 sync_files=239 matching_events=240";;
+                    prime_extra_sync) echo "$first_sync"; echo "$first_sync";;
+                    *) echo "$first_sync";;
+                esac >>"$G"
                 echo "KMS-TEST: COEXIST READY" >>"$G"
                 [ "$name" != kms_dupe ] || echo "KMS-TEST: COEXIST READY" >>"$G"
                 stage=held
@@ -167,7 +193,14 @@ kill() {
             [ "$name" != dupe_reverse ] || echo "KMS-TEST: COEXIST REVERSE" >>"$G"
             [ "$name" = no_flips ] || echo "KMS-TEST: 240 flips in 2.00 s, vblank counter moved by 240" >>"$G"
             [ "$name" != kms_failed ] || echo "KMS-TEST: flip 36 FAILED" >>"$G"
-            echo "KMS-TEST: COEXIST PASSED" >>"$G";;
+            case "$name" in
+                reverse_no_sync|reverse_late_sync) ;;
+                reverse_old_sync) echo "$first_sync";;
+                reverse_bad_sync) echo "KMS-TEST: ATOMIC verified commits=480 sync_files=480 matching_events=4800";;
+                *) echo "$last_sync";;
+            esac >>"$G"
+            echo "KMS-TEST: COEXIST PASSED" >>"$G"
+            [ "$name" != reverse_late_sync ] || echo "$last_sync" >>"$G";;
         -9) :;;
         *) exit 57;;
     esac
@@ -217,8 +250,10 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "houji/kmstest").write_bytes(b'#!/bin/sh\n[ "$1" = --coexist-prime ] || echo "KMS-TEST: args FAILED"\n')
     (root / "houji/kmstest").chmod(0o755)
     (root / "test.sh").write_bytes(harness.encode())
+    # Git Bash starts a Windows process for every external applet in the replay.
     result = subprocess.run([shell, "test.sh", *cases], cwd=root, text=True, capture_output=True,
-                            timeout=90, env={**os.environ, "BASH_ENV": "", "LC_ALL": "C"})
+                            timeout=240 if os.name == "nt" else 90,
+                            env={**os.environ, "BASH_ENV": "", "LC_ALL": "C"})
     if result.returncode or result.stderr:
         raise ValueError((result.returncode, result.stderr, result.stdout[-500:]))
     seen = []
@@ -228,7 +263,7 @@ with tempfile.TemporaryDirectory() as tmp:
         seen.append(case)
         assert cases[case] in output and (rc == "0") == (case == "success"), (case, rc, output)
         if case == "success":
-            assert output.index("window check") < output.index("coexist KMS start")
+            assert output.index("window check") < output.index("coexist KMS start PRIME ATOMIC")
         if case == "rd_missing":
             assert output.index("TOUCH-TEST: unavailable") < output.index("coexist KMS start")
         if case != "success":

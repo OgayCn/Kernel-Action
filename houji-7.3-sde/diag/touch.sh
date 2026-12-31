@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Optional preflight while the text console is still bound. Never open
-# an input device, controller command, raw frame or recovery control.
+# Optional preflight on the text console. The shell handles only totals.
+# No controller writes, Linux input events or recovery requests.
 touch_snapshot() {
     local counts recovered before after rest
     IFS=' ' read -r before rest </proc/uptime &&
@@ -54,6 +54,19 @@ touch_deltas() {
             if (NR!=4 || good!=4) exit 1
             for (i=2; i<=4; i++) print lines[i]
         }'
+}
+
+touch_signal() {
+    local logs
+    # Foreground only. Neither stdout nor FD 4 contains individual frames.
+    # FD 3 duplicates the text console before stdout is redirected.
+    if limited 26 "$H/tcmtest" 3>&1 >/tmp/tcm-counts 4>/tmp/tcm-levels &&
+       logs=$(touch_deltas </tmp/tcm-counts); then
+        cat /tmp/tcm-levels >>"$G"
+        printf 'TOUCH-TEST: coexist preflight v1\n%s\n' "$logs" >>"$G"
+    else
+        printf 'LEVEL: unavailable\nTOUCH-TEST: coexist preflight v1\nTOUCH-TEST: unavailable\n' >>"$G"
+    fi
 }
 
 touch_test() {

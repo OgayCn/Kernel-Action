@@ -7,7 +7,7 @@ base="$here/../../houji-7.3"
 profile=$(cat "$here/profile")
 python3 -B "$here/check-profile.py" "$profile" "$in/sm8650-xiaomi-houji.dtb" "$in/vendor_boot.img"
 cc="${ANDROID_NDK_ROOT:?}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
-bash "$here/build-kmstest.sh" "$w/r/houji/kmstest"
+bash "$here/build-kmstest.sh" "$w/r/houji/kmstest" "$profile"
 install -m644 "$in/msm_drm.ko" "$w/r/houji/"
 [[ ! -e "$out/fw.sha256" ]] || { echo '::error::输出目录已含 GPU 固件清单'; exit 1; }
 case "$profile" in
@@ -15,6 +15,7 @@ case "$profile" in
     install -m644 "$here/display.sh" "$w/r/houji/gpu.sh" ;;
   coexist)
     mkdir "$w/r/houji/fw"
+    "$cc" -O2 -Wall -Werror -static -s "$here/touch-signal.c" -o "$w/r/houji/tcmtest"
     "$cc" -O2 -Wall -Werror -static -s -D__user= -I"$in" "$base/kgsl/kgsltest.c" -o "$w/r/houji/kgsltest"
     install -m644 "$here/display.sh" "$here/touch.sh" "$in/msm_kgsl.ko" "$base/gpudiag/fw.sha256" "$w/r/houji/"
     install -m644 "$here/coexist.sh" "$w/r/houji/gpu.sh"

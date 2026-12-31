@@ -70,6 +70,7 @@ RELEASED = "upstream display driver released the hardware"
 PASSED = "KMS events PASSED"
 COMBINED = PASSED + " before and after KGSL open, check both phases by eye"
 COEXIST = "KMS-TEST: COEXIST "
+ATOMIC_START = "coexist KMS start PRIME ATOMIC"
 OPEN = "coexist KGSL open START"
 POWER = "coexist power starts total failed "
 PREFLIGHT = ("coexist firmware check FAILED", "coexist board check FAILED")
@@ -245,7 +246,7 @@ def complete(section):
             flips.start() < section.find("KMS-TEST: PASSED:") < section.find(PASSED))
 
 
-def coexist(pre, dmesg, checks, counts):
+def coexist(pre, dmesg, checks, counts, atomic):
     """Match two complete copies of a single invocation. Never splice partial phases."""
     data = {}
     sources = (pre, dmesg)
@@ -254,14 +255,14 @@ def coexist(pre, dmesg, checks, counts):
                r"insmod returned |coexist |KMS events PASSED).*)|"
                r"(KMS-TEST: (?:/dev/dri/card\d+ is msm_drm|COEXIST |\d+ flips |marker row |"
                r"event|DRM sequence |DRM intervals |XR24 pitch=|SETCRTC returned|PASSED:|"
-               r"PRIME |(?:\d+ )?DMABUF ).*|KGSL-TEST: .*)")
+               r"ATOMIC|PRIME |(?:\d+ )?DMABUF ).*|KGSL-TEST: .*)")
     copies = [[a or b for a, b in re.findall(pattern, s, re.M)] for s in sources]
     phase = [FLIPS.pattern, r"KMS-TEST: marker row .*", r"KMS-TEST: DRM sequence .*",
              r"KMS-TEST: DRM intervals .*"]
     if has_event_stats(*sources):
         phase.insert(2, EVENT.pattern)
-    prime = any("coexist KMS start PRIME" in s or "KMS-TEST: PRIME " in s
-                or "KMS-TEST: DMABUF " in s for s in sources)
+    prime = atomic or any("coexist KMS start PRIME" in s or "KMS-TEST: PRIME " in s
+                          or "KMS-TEST: DMABUF " in s for s in sources)
     buffers = []
     drawing = []
     pitch = r"\d+,\d+"
@@ -274,17 +275,27 @@ def coexist(pre, dmesg, checks, counts):
         drawing = [re.escape("KMS-TEST: DMABUF CPU writes and DRM events only. No GPU rendering. Check the panel by eye.")]
         if not has_event_stats(*sources):
             checks.append("missing_prime_event_counters")
+    start = "coexist KMS start PRIME" if prime else "coexist KMS start"
+    modeset = [r"KMS-TEST: SETCRTC returned, .+"]
+    forward, reverse = phase.copy(), phase.copy()
+    if atomic:
+        start = ATOMIC_START
+        modeset = ["KMS-TEST: ATOMIC TEST_ONLY ok primary XR24 full frame",
+                   "KMS-TEST: ATOMIC modeset complete, nonblocking flips with OUT_FENCE_PTR"]
+        # kmstest keeps both counters over the pause. The second line is cumulative.
+        for steps, n in ((forward, 240), (reverse, 480)):
+            steps.append(f"KMS-TEST: ATOMIC verified commits={n} sync_files={n} matching_events={n}")
     order = [
         START + r" .+", RELEASED, "insmod returned 0",
-        "coexist KMS start PRIME" if prime else "coexist KMS start", CARD.pattern, *buffers,
-        "KMS-TEST: XR24 pitch=" + pitch + " bars: .+", r"KMS-TEST: SETCRTC returned, .+",
-        COEXIST + "FORWARD", *phase, COEXIST + "READY", "coexist forward complete",
+        start, CARD.pattern, *buffers,
+        "KMS-TEST: XR24 pitch=" + pitch + " bars: .+", *modeset,
+        COEXIST + "FORWARD", *forward, COEXIST + "READY", "coexist forward complete",
         r"coexist loading msm_kgsl\.ko", "coexist insmod returned 0", OPEN,
         "KGSL-TEST: opening the device starts the GPU", "KGSL-TEST: 1 open device: ok",
         "KGSL-TEST: 2 read properties: ok",
         r"KGSL-TEST: chip 0x43051401, gpu id \d{1,10}, gmem \d{1,10} KB, mmu [1-9]\d{0,9}",
         "KGSL-TEST: close device: ok", "coexist open returned 0", POWER + r"1 [1-9]\d{0,8} 0",
-        COEXIST + "REVERSE", *phase, *drawing, COEXIST + "PASSED", "coexist reverse complete", COMBINED,
+        COEXIST + "REVERSE", *reverse, *drawing, COEXIST + "PASSED", "coexist reverse complete", COMBINED,
     ]
     duplicate = (any(s.count(START) > 1 or s.count(OPEN) > 1 or len(FLIPS.findall(s)) > 2 or
                      "KMS-TEST: PASSED:" in s or any(s.count(COEXIST + m) > 1 for m in ("READY", "PASSED"))
@@ -295,6 +306,8 @@ def coexist(pre, dmesg, checks, counts):
         checks.append("incomplete_coexist_sequence")
     if prime:
         data["prime"] = dict(sequence_verified=complete, gpu_rendering="unverified")
+    if atomic:
+        data["atomic"] = dict(sequence_verified=complete)
 
     previous = previous_end = None
     for label, stop, y in (("forward", "READY", 2570), ("reverse", "PASSED", 60)):
@@ -447,6 +460,74 @@ def touch_preflight(pre, dmesg):
     return touch_summary("\n".join(rows[first+1:end]))
 
 
+def touch_levels(pre, touch):
+    """Accept aggregate evidence only for the matching three prompted windows."""
+    invalid = {"status": "incomplete"}
+    if not touch or touch["status"] not in ("raw_without_native", "unavailable"):
+        return invalid
+    rows = pre.splitlines()
+    positions = [i for i, line in enumerate(rows) if line.startswith("LEVEL:")]
+    marker = "TOUCH-TEST: coexist preflight v1"
+    if rows.count(marker) != 1:
+        return invalid
+    stop = rows.index(marker)
+    if positions == [stop-1] and rows[stop-1] == "LEVEL: unavailable":
+        return {"status": "unavailable"}
+    if positions != list(range(stop-6, stop)) or "windows" not in touch:
+        return invalid
+    windows = touch["windows"]
+    if any(not 0 < v["irq"] == v["c0"] == v["c0_1564"] for v in windows.values()):
+        return invalid
+
+    def fields(line, label, names):
+        keys = names.split()
+        m = re.fullmatch("LEVEL: " + label + "".join(" " + k + r"=([0-9]{1,5})" for k in keys), line)
+        if m:
+            return dict(zip(keys, map(int, m.groups())))
+        return None
+
+    head = fields(rows[stop-6], "v1", "read valid shape checksum gaps timing train")
+    if not head or head["read"] != head["valid"] + head["shape"] + head["checksum"]:
+        return invalid
+    if head["shape"] or head["checksum"] or head["gaps"] or head["timing"]:
+        return {"status": "stream_unverified", "totals": head}
+    if (not 180 <= head["train"] <= 300 or head["read"] > 5000 or
+            abs(head["read"] - sum(v["irq"] for v in windows.values())) > 8):
+        return invalid
+    table = {}
+    phases = ("idle", "single", "rest1", "double", "rest2")
+    for i, (k, tenths) in enumerate(zip(phases, (20, 60, 15, 60, 15))):
+        w = fields(rows[stop-5+i], k, "frames pos neg broad common peak")
+        if not w or not 9 * tenths <= w["frames"] <= 15 * tenths or w["peak"] > 15:
+            return invalid
+        if (max(w["pos"], w["neg"]) + w["broad"] > w["frames"] or
+                w["common"] > w["frames"] or ((w["pos"] or w["neg"]) and w["peak"] < 2)):
+            return invalid
+        table[k] = w
+    if abs(table["idle"]["frames"] + head["train"] - windows["idle"]["irq"]) > 8:
+        return invalid
+    for key, rest in (("single", "rest1"), ("double", "rest2")):
+        margin = windows[key]["irq"] - table[key]["frames"] - table[rest]["frames"]
+        if not 40 <= margin <= 80:
+            return invalid
+
+    def rate(k, field):
+        return table[k][field] / table[k]["frames"]
+
+    controls = ("idle", "rest1", "rest2")
+    if any(rate(k, field) > 0.01 for k in phases for field in ("broad", "common")):
+        verdict = "broad_or_common_change"
+    elif any(rate(k, field) > 0.005 for k in controls for field in ("pos", "neg")):
+        verdict = "unstable_rest"
+    elif any(min(rate(k, field) for k in ("single", "double")) >=
+             max(rate(k, field) for k in controls) + 0.01 for field in ("pos", "neg")):
+        verdict = "sparse_change_in_both_windows"
+    else:
+        verdict = "inconclusive"
+    return dict(status=verdict, totals=head, windows=table, layout="hypothesis",
+                contacts="unverified")
+
+
 def signals(log):
     # Use the kernel copy of fault counters only. The first part of report.txt
     # also contains kmstest stdout and, on older builds, a deferred-probe list.
@@ -471,10 +552,13 @@ def signals(log):
     extra = {}
     if "TOUCH-TEST:" in pre:
         extra["touch"] = touch_preflight(pre, dmesg)
-    if RD_MARK in log or "HOUJI-RD:" in log:
+    if "LEVEL:" in pre:
+        extra["touch_levels"] = touch_levels(pre, extra.get("touch"))
+    atomic = combined and (ATOMIC_START in log or "KMS-TEST: ATOMIC" in log)
+    if atomic or RD_MARK in log or "HOUJI-RD:" in log:
         extra["read_pointer"] = read_pointer(dmesg, checks, counts, combined)
     if combined:
-        info, finished, duplicate = coexist(pre, dmesg, checks, counts)
+        info, finished, duplicate = coexist(pre, dmesg, checks, counts, atomic)
         extra["coexist"] = info
         flips = timing = None  # Each phase has its own counter and cadence.
     else:
@@ -503,7 +587,7 @@ def signals(log):
         result = "vendor_card_unconfirmed"
     elif counts or "display test FAILED" in log or re.search(r"KMS-TEST: [^\n]*FAILED|\bHANGS\b", log):
         result = "output_error"
-    elif combined and re.search(r"(?:KGSL-TEST:|COEXIST |coexist )[^\n]*(?:FAILED|TIMEOUT)", log):
+    elif combined and re.search(r"(?:KGSL-TEST:|COEXIST |coexist |KMS-TEST: ATOMIC )[^\n]*(?:FAILED|TIMEOUT)", log):
         result = "output_error"
     elif not finished:
         result = "insufficient_evidence"
@@ -564,6 +648,8 @@ def analyze(folder):
     s = signals(log)
     if "touch" in s and (not valid or state != ["done"]):
         s["touch"] = {"status": "incomplete"}
+        if "touch_levels" in s:
+            s["touch_levels"] = {"status": "incomplete"}
     s.update(states=state, state_valid=valid, previous_stages=sorted({k for k, _ in previous}),
              previous_panic=any(v for _, v in previous),
              readonly_disks=int(protection[0][0]) if len(protection) == 1 else None,
