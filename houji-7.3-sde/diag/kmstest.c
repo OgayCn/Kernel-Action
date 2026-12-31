@@ -8,10 +8,14 @@
  * The process then stays, as closing the device would turn the panel off.
  * --coexist holds the first image while a separate KGSL check runs. SIGUSR1
  * from its supervisor requests a reverse pass with the same CRTC and buffers.
+ * --dmabuf imports two ordinary qcom,system allocations via DRM PRIME. This
+ * exercises cached CPU writes and scanout, without opening a GPU device.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -26,6 +30,17 @@
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
 #include <drm/drm_fourcc.h>
+
+/* The CI executable cannot select a phone panel, even via command-line
+ * options. The ordinary executable still accepts only the vendor DSI card.
+ */
+#ifdef HOUJI_TEST_VKMS
+#define TEST_DRIVER "vkms"
+#define TEST_CONNECTOR DRM_MODE_CONNECTOR_VIRTUAL
+#else
+#define TEST_DRIVER "msm_drm"
+#define TEST_CONNECTOR DRM_MODE_CONNECTOR_DSI
+#endif
 
 #define FLIPS 240
 #define LINE_HEIGHT 24U
@@ -78,6 +93,8 @@ struct buf {
 	uint32_t fb, pitch, line;
 	uint64_t size;
 	uint8_t *p;
+	int dma_fd;
+	uint32_t gem;
 };
 
 static void make_buffer(int fd, struct buf *b, uint32_t w, uint32_t h)
@@ -91,6 +108,7 @@ static void make_buffer(int fd, struct buf *b, uint32_t w, uint32_t h)
 		say("invalid framebuffer pitch or size FAILED");
 		exit(1);
 	}
+	b->dma_fd = -1;
 	b->pitch = c.pitch;
 	b->size = c.size;
 	f.handles[0] = c.handle;
@@ -146,6 +164,150 @@ static void move_line(struct buf *b, const uint32_t *rows, uint32_t w, uint32_t 
 		if (!old || y < old || y >= old + LINE_HEIGHT)
 			memcpy(b->p + (size_t)y * b->pitch, rows + w, w * sizeof(*rows));
 	b->line = line;
+}
+
+/* run() exits on ioctl failures. Keep the ownership record alive until
+ * atexit() runs, including a partial second import or a failed SETCRTC.
+ */
+static struct {
+	int drm, heap;
+	struct buf pair[2];
+	uint32_t *rows;
+} imports = {
+	.drm = -1, .heap = -1,
+	.pair = { { .dma_fd = -1, .p = MAP_FAILED }, { .dma_fd = -1, .p = MAP_FAILED } },
+};
+
+static int finish_imports(void)
+{
+	int failed = 0;
+
+	if (imports.drm < 0)
+		return 0;
+	for (int j = 1; j >= 0; j--) {
+		struct buf *b = &imports.pair[j];
+		struct drm_gem_close gem = { .handle = b->gem };
+
+		if (b->fb && ioctl(imports.drm, DRM_IOCTL_MODE_RMFB, &b->fb) < 0) {
+			say("DMABUF remove framebuffer FAILED: %s", strerror(errno));
+			failed = 1;
+		}
+		if (b->gem && ioctl(imports.drm, DRM_IOCTL_GEM_CLOSE, &gem) < 0) {
+			say("DMABUF close handle FAILED: %s", strerror(errno));
+			failed = 1;
+		}
+		if (b->p != MAP_FAILED && munmap(b->p, b->size) < 0) {
+			say("DMABUF unmap FAILED: %s", strerror(errno));
+			failed = 1;
+		}
+		if (b->dma_fd >= 0 && close(b->dma_fd) < 0)
+			failed = 1;
+	}
+	if (imports.heap >= 0 && close(imports.heap) < 0)
+		failed = 1;
+	if (close(imports.drm) < 0)
+		failed = 1;
+	imports.drm = -1;
+	free(imports.rows);
+	return failed;
+}
+
+static void release_imports(void)
+{
+	finish_imports();
+}
+
+/* SYNC handles CPU cache ownership. The previous flip event, not SYNC,
+ * tells us when it is safe to write the back buffer again.
+ */
+static int sync_write(const struct buf *b, int end)
+{
+	struct dma_buf_sync sync = {
+		.flags = DMA_BUF_SYNC_WRITE | (end ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START),
+	};
+	double deadline;
+
+	if (b->dma_fd < 0)
+		return 0;
+	deadline = now() + 2;
+	while (ioctl(b->dma_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) {
+		if ((errno == EINTR || errno == EAGAIN) && now() < deadline)
+			continue;
+		say("DMABUF SYNC %s FAILED: %s", end ? "END" : "START", strerror(errno));
+		return 1;
+	}
+	return 0;
+}
+
+static int import_pictures(uint32_t w, uint32_t h, const uint32_t *rows)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	uint32_t pitch = w * 4;
+	uint64_t bytes = (uint64_t)pitch * h;
+
+	if (w != 1200 || h != 2670 || page <= 0 || (page & (page - 1))) {
+		say("DMABUF expected 1200x2670 and valid page size FAILED");
+		return 1;
+	}
+	bytes = (bytes + page - 1) & ~((uint64_t)page - 1);
+	say("DMABUF CPU writes to qcom,system, linear XR24 %ux%u pitch=%u bytes=%" PRIu64,
+	    w, h, pitch, bytes);
+	imports.heap = open("/dev/dma_heap/qcom,system", O_RDONLY | O_CLOEXEC);
+	if (imports.heap < 0) {
+		say("DMABUF open qcom,system FAILED: %s", strerror(errno));
+		return 1;
+	}
+	for (int j = 0; j < 2; j++) {
+		struct buf *b = &imports.pair[j];
+		struct dma_heap_allocation_data a = { .len = bytes, .fd_flags = O_RDWR | O_CLOEXEC };
+		struct drm_prime_handle prime = { 0 };
+		struct drm_mode_fb_cmd2 fb = {
+			.width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888,
+			.pitches = { pitch },
+		};
+
+		run(imports.heap, DMA_HEAP_IOCTL_ALLOC, &a, "DMABUF allocate");
+		if (a.fd > INT32_MAX || (j && (int)a.fd == imports.pair[0].dma_fd)) {
+			say("DMABUF invalid or repeated allocation fd FAILED");
+			return 1;
+		}
+		b->dma_fd = a.fd;
+		b->pitch = pitch;
+		b->size = bytes;
+		b->p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, b->dma_fd, 0);
+		if (b->p == MAP_FAILED) {
+			say("DMABUF mmap FAILED: %s", strerror(errno));
+			return 1;
+		}
+		if (sync_write(b, 0))
+			return 1;
+		background(b, rows, w, h);
+		if (!j)
+			move_line(b, rows, w, h, 0);
+		if (sync_write(b, 1))
+			return 1;
+
+		prime.fd = b->dma_fd;
+		run(imports.drm, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime, "DMABUF import PRIME");
+		if (!prime.handle || (j && prime.handle == imports.pair[0].gem)) {
+			say("DMABUF invalid or repeated PRIME handle FAILED");
+			return 1;
+		}
+		b->gem = fb.handles[0] = prime.handle;
+		run(imports.drm, DRM_IOCTL_MODE_ADDFB2, &fb, "DMABUF add linear framebuffer");
+		if (!fb.fb_id || (j && fb.fb_id == imports.pair[0].fb)) {
+			say("DMABUF invalid or repeated framebuffer FAILED");
+			return 1;
+		}
+		b->fb = fb.fb_id;
+	}
+	if (close(imports.heap) < 0) {
+		imports.heap = -1;
+		say("DMABUF close heap FAILED: %s", strerror(errno));
+		return 1;
+	}
+	imports.heap = -1;
+	return 0;
 }
 
 /* This client only ever has one flip in flight. Ignore other DRM event types. */
@@ -264,8 +426,12 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 		double draw = now();
 
 		f.fb_id = back->fb;
+		if (sync_write(back, 0))
+			return 1;
 		move_line(back, rows, set->mode.hdisplay, set->mode.vdisplay,
 			  reverse ? FLIPS - n - 1 : n + 1);
+		if (sync_write(back, 1))
+			return 1;
 		draw = now() - draw;
 		draw_total += draw;
 		if (draw > draw_max)
@@ -380,19 +546,27 @@ int main(int argc, char **argv)
 	struct drm_mode_get_encoder enc = { 0 };
 	struct drm_mode_crtc set = { 0 };
 	struct drm_mode_modeinfo *modes = NULL, mode;
-	uint32_t cons[16], crtcs[16], encs[16], encoders[8], best, i, j;
-	struct buf b[2];
+	uint32_t cons[16], crtcs[16], encs[16], encoders[8], i, j;
+	struct buf local[2], *b = local;
 	uint32_t *rows;
 	struct drm_event_vblank last = { 0 };
 	sigset_t command;
 	int coexist = argc == 2 && !strcmp(argv[1], "--coexist");
+	int dmabuf = argc == 2 && !strcmp(argv[1], "--dmabuf");
 	int fd = -1, n, rc;
 	char name[64], path[32];
 
-	if (argc != 1 && !coexist) {
-		say("usage: kmstest [--coexist]");
+#ifdef HOUJI_TEST_VKMS
+	if (!dmabuf) {
+		say("usage: kmstest --dmabuf (VKMS CI only)");
 		return 2;
 	}
+#else
+	if (argc != 1 && !coexist && !dmabuf) {
+		say("usage: kmstest [--coexist|--dmabuf]");
+		return 2;
+	}
+#endif
 	/* Block before touching DRM. A command immediately after READY must
 	 * stay pending until sigtimedwait(), not terminate the process.
 	 */
@@ -406,8 +580,10 @@ int main(int argc, char **argv)
 	 * Sending each line twice can split the shell's exit-status record.
 	 * Keep both the report and persistent kernel logging on the phone.
 	 */
+#ifndef HOUJI_TEST_VKMS
 	if (!getenv("HOUJI_QEMU_STDOUT_ONLY"))
 		kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+#endif
 	for (n = 0; n < 8 && fd < 0; n++) {
 		struct drm_version v = { .name = name, .name_len = sizeof(name) - 1 };
 
@@ -416,17 +592,30 @@ int main(int argc, char **argv)
 		if (fd < 0)
 			continue;
 		memset(name, 0, sizeof(name));
-		if (ioctl(fd, DRM_IOCTL_VERSION, &v) || strcmp(name, "msm_drm")) {
+		if (ioctl(fd, DRM_IOCTL_VERSION, &v) || strcmp(name, TEST_DRIVER)) {
+#ifdef HOUJI_TEST_VKMS
+			say("skipping %s, expected vkms", path);
+#else
 			say("%s is \"%s\", not the vendor driver", path, name);
+#endif
 			close(fd);
 			fd = -1;
 		}
 	}
 	if (fd < 0) {
-		say("no msm_drm device FAILED");
+		say("no " TEST_DRIVER " device FAILED");
 		return 1;
 	}
-	say("%s is msm_drm", path);
+	say("%s is " TEST_DRIVER, path);
+	if (dmabuf) {
+		imports.drm = fd;
+		if (atexit(release_imports)) {
+			say("DMABUF register cleanup FAILED");
+			close(fd);
+			return 1;
+		}
+		b = imports.pair;
+	}
 
 	res.connector_id_ptr = (uintptr_t)cons;
 	res.crtc_id_ptr = (uintptr_t)crtcs;
@@ -444,7 +633,7 @@ int main(int argc, char **argv)
 		run(fd, DRM_IOCTL_MODE_GETCONNECTOR, &con, "ask an output for its modes");
 		say("output %u type %u status %u modes %u encoders %u", con.connector_id,
 		    con.connector_type, con.connection, con.count_modes, con.count_encoders);
-		if (con.connector_type != DRM_MODE_CONNECTOR_DSI || con.connection != 1 || !con.count_modes)
+		if (con.connector_type != TEST_CONNECTOR || con.connection != 1 || !con.count_modes)
 			continue;
 		n = con.count_modes;
 		modes = calloc(n, sizeof(*modes));
@@ -461,10 +650,28 @@ int main(int argc, char **argv)
 			con.count_modes = n;
 		break;
 	}
-	if (!modes || !con.count_modes || !con.count_encoders || con.count_encoders > 8) {
+	if (!modes || !con.count_modes || !con.count_encoders || con.count_encoders > 8 ||
+	    con.connector_type != TEST_CONNECTOR || con.connection != 1) {
+#ifdef HOUJI_TEST_VKMS
+		say("no connected virtual output FAILED");
+#else
 		say("no connected DSI panel FAILED");
+#endif
 		return 1;
 	}
+#ifdef HOUJI_TEST_VKMS
+	/* vkms advertises standard no-EDID modes. Exercise the same 1200x2670
+	 * XR24 allocation as the phone with 1280 * 2700 * 60 pixels/s.
+	 */
+	mode = (struct drm_mode_modeinfo) {
+		.clock = 207360, .vrefresh = 60, .type = DRM_MODE_TYPE_USERDEF,
+		.hdisplay = 1200, .hsync_start = 1216, .hsync_end = 1248, .htotal = 1280,
+		.vdisplay = 2670, .vsync_start = 2674, .vsync_end = 2680, .vtotal = 2700,
+		.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC, .name = "1200x2670",
+	};
+	say("VKMS Virtual 1200x2670 at 60 Hz");
+#else
+	uint32_t best;
 	for (best = 0, j = 0; j < con.count_modes; j++) {
 		say("mode %u: %s %ux%u %u Hz clock %u type 0x%x", j, modes[j].name, modes[j].hdisplay,
 		    modes[j].vdisplay, modes[j].vrefresh, modes[j].clock, modes[j].type);
@@ -473,6 +680,8 @@ int main(int argc, char **argv)
 	}
 	mode = modes[best];
 	say("using mode %u", best);
+#endif
+	free(modes);
 
 	enc.encoder_id = con.encoder_id ? con.encoder_id : encoders[0];
 	run(fd, DRM_IOCTL_MODE_GETENCODER, &enc, "ask which controller fits");
@@ -493,11 +702,17 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	make_rows(rows, mode.hdisplay);
-	for (j = 0; j < 2; j++) {
-		make_buffer(fd, &b[j], mode.hdisplay, mode.vdisplay);
-		background(&b[j], rows, mode.hdisplay, mode.vdisplay);
+	if (dmabuf) {
+		imports.rows = rows;
+		if (import_pictures(mode.hdisplay, mode.vdisplay, rows))
+			return 1;
+	} else {
+		for (j = 0; j < 2; j++) {
+			make_buffer(fd, &b[j], mode.hdisplay, mode.vdisplay);
+			background(&b[j], rows, mode.hdisplay, mode.vdisplay);
+		}
+		move_line(&b[0], rows, mode.hdisplay, mode.vdisplay, 0);
 	}
-	move_line(&b[0], rows, mode.hdisplay, mode.vdisplay, 0);
 	say("XR24 pitch=%u,%u bars: white yellow cyan green magenta red blue dark-grey",
 	    b[0].pitch, b[1].pitch);
 
@@ -507,9 +722,13 @@ int main(int argc, char **argv)
 	set.count_connectors = 1;
 	set.mode = mode;
 	set.mode_valid = 1;
+#ifdef HOUJI_TEST_VKMS
+	run(fd, DRM_IOCTL_MODE_SETCRTC, &set, "set the virtual display mode");
+#else
 	run(fd, DRM_IOCTL_MODE_SETCRTC, &set, "turn the panel on");
 	say("SETCRTC returned, panel output still needs visual confirmation");
 	sleep(3);
+#endif
 
 	if (coexist)
 		say("COEXIST FORWARD");
@@ -517,7 +736,7 @@ int main(int argc, char **argv)
 	if (rc) {
 		if (coexist)
 			say("COEXIST FORWARD %s", rc == 124 ? "TIMEOUT" : "FAILED");
-		return coexist ? rc : 1;
+		return coexist || dmabuf ? rc : 1;
 	}
 	if (coexist) {
 		rc = wait_for_gpu(&command);
@@ -531,11 +750,25 @@ int main(int argc, char **argv)
 		}
 	}
 	free(rows);
+	imports.rows = NULL;
+#ifdef HOUJI_TEST_VKMS
+	if (finish_imports()) {
+		say("DMABUF VKMS cleanup FAILED");
+		return 1;
+	}
+	say("VKMS CPU writes and virtual DRM events only");
+	say("DMABUF PASSED");
+	return 0;
+#else
 	/* The driver may run on a timer when the panel is silent: only eyes can tell */
-	if (coexist)
+	if (dmabuf) {
+		say("DMABUF CPU writes and DRM events only. No GPU rendering. Check the panel by eye.");
+		say("DMABUF PASSED");
+	} else if (coexist)
 		say("COEXIST PASSED");
 	else
 		say("PASSED: DRM events only. Check panel colours and motion by eye.");
 	for (;;)
 		pause();
+#endif
 }

@@ -38,6 +38,12 @@
 
 不会改动 ABL、分区表、`userdata`、`persist` 和基带，也不会切换槽位。
 
+## CI 中的显示测试
+
+两种 QEMU CPU 都启动同一份 7.3.6 内核。在四个高通名称的 DMA 堆上分别分配两块全屏缓冲，成对同步 CPU 访问，重新映射后核对每行首尾像素。接着由同版本 Linux 的 VKMS 虚拟显示驱动导入两块 `qcom,system` 缓冲，以 1200×2670、60 Hz 运行 240 次翻帧，检查时间戳、序号和退出清理。
+
+VKMS 模块与虚拟显示程序只追加到 QEMU 的临时启动镜像。手机诊断程序只接受 `msm_drm` 的 DSI 输出。虚拟测试无法证明小米屏幕的颜色、真实刷新节奏、SMMU 映射或 Adreno 渲染正常。
+
 ## 目录
 
 `patches/` 移植补丁（每个都有 `Origin`）· `dts/` 设备树 · `houji.config` 配置片段 · `initramfs/` 诊断环境 · `anykernel/` 刷机脚本 · `ci/` 构建脚本 · [`DEFERRED.md`](DEFERRED.md) 未完成项

@@ -30,11 +30,17 @@ enum {
 	DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_MODE_SETCRTC, DRM_IOCTL_MODE_PAGE_FLIP,
 	DRM_IOCTL_WAIT_VBLANK, DRM_MODE_CONNECTOR_DSI, DRM_FORMAT_XRGB8888,
 	DRM_MODE_PAGE_FLIP_EVENT, _DRM_VBLANK_HIGH_CRTC_SHIFT, _DRM_VBLANK_RELATIVE,
-	DRM_EVENT_FLIP_COMPLETE, DRM_MODE_TYPE_PREFERRED, POLLIN, O_WRONLY, O_CLOEXEC, O_RDWR
+	DRM_EVENT_FLIP_COMPLETE, DRM_MODE_TYPE_PREFERRED, POLLIN, O_WRONLY, O_CLOEXEC = 64, O_RDWR = 2, O_RDONLY = 0
 };
 struct pollfd { int fd, events, revents; };
 struct drm_version { char *name; size_t name_len; };
-struct drm_mode_modeinfo { uint32_t hdisplay, vdisplay, vrefresh, type, clock; char name[32]; };
+enum { DRM_MODE_CONNECTOR_VIRTUAL = 15, DRM_MODE_TYPE_USERDEF = 32,
+       DRM_MODE_FLAG_PHSYNC = 1, DRM_MODE_FLAG_NVSYNC = 8 };
+struct drm_mode_modeinfo {
+	uint32_t hdisplay, vdisplay, vrefresh, type, clock, hsync_start, hsync_end, htotal;
+	uint32_t vsync_start, vsync_end, vtotal, flags;
+	char name[32];
+};
 struct drm_mode_card_res {
 	uintptr_t connector_id_ptr, crtc_id_ptr, encoder_id_ptr;
 	uint32_t count_connectors, count_crtcs, count_encoders;
@@ -46,7 +52,10 @@ struct drm_mode_get_connector {
 struct drm_mode_get_encoder { uint32_t encoder_id, possible_crtcs; };
 struct drm_mode_create_dumb { uint32_t width, height, bpp, pitch, handle; uint64_t size; };
 struct drm_mode_map_dumb { uint32_t handle, offset; };
-struct drm_mode_fb_cmd2 { uint32_t width, height, pixel_format, handles[4], pitches[4], fb_id; };
+struct drm_mode_fb_cmd2 {
+	uint32_t width, height, pixel_format, handles[4], pitches[4], fb_id, flags, offsets[4];
+	uint64_t modifier[4];
+};
 struct drm_mode_crtc {
 	uint32_t crtc_id, fb_id, count_connectors, mode_valid;
 	uintptr_t set_connectors_ptr;
@@ -65,14 +74,26 @@ static uint32_t image[2][400][65], sequence = UINT32_MAX - 241;
 static int opened, allocated, modeset, snapshots, flips, waiting;
 static uint64_t us;
 static int is(const char *name) { return !strcmp(getenv("SCENARIO"), name); }
-static int device(const char *path)
+static int virtual_card(void) { return !strncmp(getenv("SCENARIO"), "dma-vkms", 8); }
+#include "kmstest-dmabuf.h"
+static int device(const char *path, int flags)
 {
+	if (!strcmp(path, "/dev/dma_heap/qcom,system"))
+		return open_heap(flags);
+	if (opened && !strncmp(path, "/dev/dri/card", 13))
+		return -1;
 	assert(!strcmp(path, "/dev/dri/card0") && ++opened == 1);
+	if (dma_case())
+		assert(!atexit(check_cleanup));
 	return 9;
 }
 
 static void picture(int n)
 {
+	if (dma_case()) {
+		dma_picture(n & 1, n);
+		return;
+	}
 	/* Width 64, height 400: the marker moves exactly one row per flip. */
 	int line = 60 + (n > 240 ? 480 - n : n);
 	for (int y = 0; y < 400; y++) {
@@ -83,10 +104,20 @@ static void picture(int n)
 }
 static int control(int fd, unsigned long req, void *arg)
 {
+	if (dma_case() && (req >= DMA_HEAP_IOCTL_ALLOC || req == DRM_IOCTL_MODE_ADDFB2)) {
+		int rc = dma_control(fd, req, arg);
+		if (req == DRM_IOCTL_MODE_RMFB && virtual_card()) {
+			assert(flips == 240 && snapshots == 2 && !pending_flip && modeset == 1);
+			assert(external[0].ends == 121 && external[1].ends == 121);
+			if (is("dma-vkms-rmfb"))
+				return fail_io();
+		}
+		return rc;
+	}
 	assert(fd == 9);
 	switch (req) {
 	case DRM_IOCTL_VERSION:
-		strcpy(((struct drm_version *)arg)->name, "msm_drm");
+		strcpy(((struct drm_version *)arg)->name, virtual_card() ? "vkms" : "msm_drm");
 		break;
 	case DRM_IOCTL_MODE_GETRESOURCES: {
 		struct drm_mode_card_res *p = arg;
@@ -98,10 +129,18 @@ static int control(int fd, unsigned long req, void *arg)
 	case DRM_IOCTL_MODE_GETCONNECTOR: {
 		struct drm_mode_get_connector *p = arg;
 		p->connector_type = DRM_MODE_CONNECTOR_DSI;
+		if (virtual_card() && !is("dma-vkms-dsi") && !(is("dma-vkms-switch") && p->modes_ptr))
+			p->connector_type = DRM_MODE_CONNECTOR_VIRTUAL;
 		p->count_encoders = p->count_modes = p->connection = p->encoder_id = 1;
-		if (p->modes_ptr)
-			*(struct drm_mode_modeinfo *)p->modes_ptr =
-				(struct drm_mode_modeinfo){ .hdisplay = 64, .vdisplay = 400 };
+		if (p->modes_ptr) {
+			struct drm_mode_modeinfo *mode = (void *)p->modes_ptr;
+			mode->hdisplay = dma_case() && !is("dma-size") ? 1200 : 64;
+			mode->vdisplay = dma_case() ? 2670 : 400;
+			if (virtual_card()) {
+				mode->hdisplay = 1024;
+				mode->vdisplay = 768;
+			}
+		}
 		break;
 	}
 	case DRM_IOCTL_MODE_GETENCODER:
@@ -109,7 +148,7 @@ static int control(int fd, unsigned long req, void *arg)
 		break;
 	case DRM_IOCTL_MODE_CREATE_DUMB: {
 		struct drm_mode_create_dumb *p = arg;
-		assert(allocated < 2);
+		assert(!dma_case() && allocated < 2);
 		p->handle = ++allocated;
 		p->pitch = sizeof(image[0][0]);
 		p->size = sizeof(image[0]);
@@ -126,10 +165,21 @@ static int control(int fd, unsigned long req, void *arg)
 		break;
 	}
 	case DRM_IOCTL_MODE_SETCRTC:
+		if (virtual_card()) {
+			struct drm_mode_modeinfo m = ((struct drm_mode_crtc *)arg)->mode;
+			assert(m.type == DRM_MODE_TYPE_USERDEF && m.hdisplay == 1200 && m.vdisplay == 2670);
+			assert(m.clock * 1000 == 60 * m.htotal * m.vtotal && m.vrefresh == 60);
+			assert(m.hdisplay < m.hsync_start && m.hsync_start < m.hsync_end && m.hsync_end < m.htotal);
+			assert(m.vdisplay < m.vsync_start && m.vsync_start < m.vsync_end && m.vsync_end < m.vtotal);
+		}
+		if (is("dma-modeset"))
+			return fail_io();
 		assert(++modeset == 1 && allocated == 2 && ((struct drm_mode_crtc *)arg)->fb_id == 1);
 		picture(0);
 		break;
 	case DRM_IOCTL_WAIT_VBLANK:
+		if (is("dma-vblank"))
+			return fail_io();
 		assert(modeset && flips == (snapshots + 1) / 2 * 240);
 		if (++snapshots == 3 && is("rollback"))
 			sequence--;
@@ -139,6 +189,12 @@ static int control(int fd, unsigned long req, void *arg)
 		struct drm_mode_crtc_page_flip *p = arg;
 		assert(snapshots == (flips < 240 ? 1 : 3));
 		picture(flips);
+		if (is("dma-flip"))
+			return fail_io();
+		if (dma_case()) {
+			assert(!pending_flip && !external[0].sync && !external[1].sync);
+			pending_flip = 1;
+		}
 		flips++;
 		assert(p->crtc_id == 77 && p->fb_id == 1 + (flips & 1) && p->user_data == flips);
 		picture(flips);
@@ -152,10 +208,12 @@ static int control(int fd, unsigned long req, void *arg)
 static int event_ready(struct pollfd *p, int ms)
 {
 	assert(p->fd == 9 && p->events == POLLIN && ms > 0 && ms <= 2000);
+	if (is("dma-timeout"))
+		return 0;
 	if ((flips == 77 && is("forward-timeout")) || (flips == 241 && is("reverse-timeout")))
 		return 0;
 	p->revents = POLLIN;
-	us += flips == 241 && is("late-event") ? 2100000 : 10000;
+	us += flips == 241 && is("late-event") ? 2100000 : virtual_card() ? 16667 : 10000;
 	return 1;
 }
 static int event(void *dest)
@@ -168,8 +226,9 @@ static int event(void *dest)
 	};
 	if (is("stale-cookie") && flips == 241)
 		e.user_data = 1;
-	if ((is("bad-forward") && flips == 89) || (is("bad-reverse") && flips == 411))
+	if (((is("bad-forward") || is("dma-events")) && flips == 89) || (is("bad-reverse") && flips == 411))
 		e.sequence--;
+	pending_flip = 0;
 	memcpy(dest, &e, sizeof(e));
 	return sizeof(e);
 }
@@ -202,9 +261,17 @@ static int wait_command(const sigset_t *set, const struct timespec *ts)
 	us += is("late-command") ? 180000000 : 1000000;
 	return SIGUSR1;
 }
+#ifndef HOUJI_TEST_VKMS
 static void held(void)
 {
 	assert(opened == 1 && allocated == 2 && modeset == 1);
+	if (dma_case()) {
+		assert(flips == 240 && snapshots == 2 && !waiting && !pending_flip);
+		assert(external[0].ends == 121 && external[1].ends == 121);
+		assert(external[0].fb && external[1].fb && !heap_open);
+		picture(flips);
+		exit(0);
+	}
 	assert(flips == (is("single") ? 240 : 480));
 	assert(snapshots == (is("single") ? 2 : 4));
 	assert(waiting == (is("single") ? 0 : is("interrupt") ? 2 : 1));
@@ -212,14 +279,19 @@ static void held(void)
 	exit(0);
 }
 
+#endif
+
 #define ioctl control
-#define open(path, flags) device(path)
-#define close(fd) abort()
+#define open(path, flags) device(path, flags)
+#define close(fd) mock_close(fd)
+#define sysconf(name) page_bytes()
+#define munmap(p, n) unmap_buffer(p, n)
+#define memcpy(dst, src, len) tracked_copy(dst, src, len)
 #define write(fd, data, size) (-1)
 #define read(fd, data, size) event(data)
 #define poll(fd, nfds, ms) event_ready(fd, ms)
-#define mmap(addr, size, prot, flags, fd, offset) ((void *)image[offset])
-#define MAP_FAILED ((void *)-1)
+#define mmap(addr, size, prot, flags, fd, offset) \
+	((fd) == 9 ? (void *)image[offset] : map_buffer(fd, size, prot, flags, offset))
 #define clock_gettime(clock, p) do { (p)->tv_sec = us / 1000000; (p)->tv_nsec = (us % 1000000) * 1000; } while (0)
 #define sleep(seconds) (us += 1000000 * (seconds))
 #define pause() held()

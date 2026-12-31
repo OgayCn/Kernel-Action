@@ -93,6 +93,12 @@ volume_up() { # 从标准输入读按键事件，直到音量上键按下（EV_K
 }
 if [ "$model" != "Xiaomi 14" ]; then
     # QEMU 自检
+    if [ "$model" = linux,dummy-virt ] && [ -x /qemu-dma-heap ]; then
+        /qemu-dma-heap && echo "HOUJI-INIT: DMA buffers ok"
+        insmod /vkms.ko enable_cursor=0 enable_writeback=0 &&
+            HOUJI_QEMU_STDOUT_ONLY=1 /qemu-kms --dmabuf &&
+            echo "HOUJI-INIT: VKMS PRIME ok"
+    fi
     if modprobe pci-pwrctrl-pwrseq && modprobe qcom_battmgr &&
         modprobe qcom_q6v5_pas && modprobe ath12k_wifi7 &&
         [ "$(grep -cE '^(pci_pwrctrl_pwrseq|qcom_battmgr|qcom_q6v5_pas|ath12k_wifi7) ' /proc/modules)" = 4 ]; then

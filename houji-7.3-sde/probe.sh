@@ -136,6 +136,18 @@ if [ "$full" ]; then
     [[ "$(modinfo -F scmversion "$out/msm_drm.ko")" == "g${SDE_COMMIT:0:12}-dirty" ]] || {
       echo '::error::显示模块没有记录正确的小米源码版本'; exit 1; }
   fi
-  echo '显示驱动编译并链接通过'; exit 0
+  echo '显示驱动编译并链接通过'
+  # CI 单独编译同一份 Google 源码的虚拟显示模块。只供 QEMU 使用，
+  # 不改手机配置、modules_install 结果或任何 AK3 的 ramdisk。
+  if [[ ${GITHUB_ACTIONS:-} == true && -d "$GITHUB_WORKSPACE/out" ]]; then
+    cp -r "$k/drivers/gpu/drm/vkms" "$w/vkms"
+    make -s -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -j"$(nproc)" \
+        M="$w/vkms" CONFIG_DRM_VKMS=m modules
+    test "$(modinfo -F name "$w/vkms/vkms.ko")" = vkms
+    test -z "$(modinfo -F depends "$w/vkms/vkms.ko")"
+    install -Dm644 "$w/vkms/vkms.ko" "$GITHUB_WORKSPACE/out/ci-only/vkms.ko"
+    llvm-strip --strip-debug "$GITHUB_WORKSPACE/out/ci-only/vkms.ko"
+  fi
+  exit 0
 fi
 echo "最后一轮 make 返回 $r。链接未核验：这里没有完整内核的符号表，要用 external-symbols.txt 与主构建的 Module.symvers 核对，上面的 modpost 输出不作数"
