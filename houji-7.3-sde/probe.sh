@@ -22,14 +22,33 @@ cat "$c.conf" "${c}conf.h"
 # 高通完整构建树里的符号表，这里没有
 sed -i "/^KBUILD_EXTRA_SYMBOLS/d" "$s/msm/Kbuild"
 # 设备树：能否编译，以及合并后的关键数值
-q="$k/arch/arm64/boot/dts/qcom"; bash "$here/dts/fetch.sh" "$q/sde"; cp "$here/dts/sm8650-xiaomi-houji-sde.dts" "$q/"
+q="$k/arch/arm64/boot/dts/qcom"; bash "$here/dts/fetch.sh" "$q/sde"
+board=sm8650-xiaomi-houji
+cp "$here/dts/$board"-{sde.dts,sde.dtsi,kgsl-sde.dts} "$q/"
 # Replay N3 command lists through the patched C before spending time on the module.
 HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dts "$q/sde"
 HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
-grep -q houji-sde.dtb "$q/Makefile" || echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-xiaomi-houji-sde.dtb' >> "$q/Makefile"
-make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS=-@ qcom/sm8650-xiaomi-houji-sde.dtb > "$out/dtb.log" 2>&1 || { tail -n 60 "$out/dtb.log"; echo '::error::设备树编译失败'; exit 1; }
-grep -E 'Warning|warning' "$out/dtb.log" | sort | uniq -c | sort -rn | sed -n '1,30p' || true; cp "$q/sm8650-xiaomi-houji-sde.dtb" "$out/"; echo '设备树编译通过'
+for dt in "$board"-{sde,kgsl-sde}.dtb; do
+  grep -Fq "$dt" "$q/Makefile" || printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$dt" >> "$q/Makefile"
+done
+# -L 只用于校验：记录 phandle 在属性内的准确位置。产物仍按原来的 -@ 编译。
+for flags in '-@ -L' '-@'; do
+  make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS="$flags" "qcom/$board"-{kgsl,sde,kgsl-sde}.dtb > "$out/dtb.log" 2>&1 || {
+    tail -n 60 "$out/dtb.log"; echo '::error::设备树编译失败'; exit 1; }
+  if [[ "$flags" == *-L ]]; then cp "$q/$board"-{kgsl,sde,kgsl-sde}.dtb "$w/"; fi
+done
+grep -E 'Warning|warning' "$out/dtb.log" | sort | uniq -c | sort -rn | sed -n '1,30p' || true
+ci="$here/../houji-7.3/ci"
+python3 -E "$here/../houji-7.3/kgsl/check-dt.py" "$q/$board-sde.dtb" "$q/$board-kgsl-sde.dtb"
+python3 -E "$here/dts/check-shared.py" "$q/$board-kgsl.dtb" "$q/$board-kgsl-sde.dtb"
+for dt in kgsl kgsl-sde; do
+  python3 -E "$ci/rename-nodes.py" "$q/$board-$dt.dtb" "$w/$dt.dtb" soc@0=soc usb@a600000=dwc3@a600000
+done
+python3 -E "$here/dts/check-shared.py" "$w/kgsl.dtb" "$w/kgsl-sde.dtb"
+python3 -E "$ci/check-reserved.py" "$w/kgsl-sde.dtb" "$ci/reserved-OS4.0.2.0.XNCCN.txt"
+python3 -E "$here/dts/check-combined.py" "$q" "$w"
+cp "$q/$board"-{sde,kgsl-sde}.dtb "$out/"; echo '设备树编译通过'
 # 缺失的头文件以实际编译的报错为准：每轮把新发现的用空文件代替，再编译，直到没有新的
 : > "$out/missing-headers.txt"; : > "$out/attempted.txt"; full=; [ -s "$k/Module.symvers" ] && full=1
 for round in $(seq 1 30); do
