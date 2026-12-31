@@ -6,11 +6,14 @@
  * Every step is printed before it runs. "KMS-TEST: PASSED" needs the mode to
  * be set, every flip to complete and DRM sequence numbers and times to advance.
  * The process then stays, as closing the device would turn the panel off.
+ * --coexist holds the first image while a separate KGSL check runs. SIGUSR1
+ * from its supervisor requests a reverse pass with the same CRTC and buffers.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -231,7 +234,146 @@ static int cadence(const struct drm_event_vblank *events, uint32_t start, uint32
 	return !gaps[0] && !back && !outside && !bad_time;
 }
 
-int main(void)
+static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struct buf b[2],
+		      const uint32_t *rows, int reverse, struct drm_event_vblank *last)
+{
+	struct drm_event_vblank events[FLIPS];
+	union drm_wait_vblank v0 = { 0 }, v1 = { 0 };
+	int n, moved, done = 0;
+	double t0, t, limit, draw_total = 0, draw_max = 0;
+
+	v0.request.type = _DRM_VBLANK_RELATIVE | (i << _DRM_VBLANK_HIGH_CRTC_SHIFT);
+	run(fd, DRM_IOCTL_WAIT_VBLANK, &v0, "read the vblank counter");
+	if (reverse && v0.reply.sequence - last->sequence > INT32_MAX) {
+		say("vblank counter moved backwards between passes FAILED");
+		return 1;
+	}
+	say("%d flip %d times", ++step, FLIPS);
+	t0 = now();
+	for (n = 0; n < FLIPS; n++) {
+		/* Never accept a late completion from the previous pass. */
+		struct drm_mode_crtc_page_flip f = {
+			.crtc_id = set->crtc_id, .flags = DRM_MODE_PAGE_FLIP_EVENT,
+			.user_data = (reverse ? FLIPS : 0) + n + 1,
+		};
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+		struct buf *back = &b[f.user_data & 1];
+		char ev[256];
+		ssize_t r;
+		int flipped = 0;
+		double draw = now();
+
+		f.fb_id = back->fb;
+		move_line(back, rows, set->mode.hdisplay, set->mode.vdisplay,
+			  reverse ? FLIPS - n - 1 : n + 1);
+		draw = now() - draw;
+		draw_total += draw;
+		if (draw > draw_max)
+			draw_max = draw;
+		limit = now() + 2;
+		if (ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &f)) {
+			say("flip %d FAILED: %s", n, strerror(errno));
+			return 1;
+		}
+		while (!flipped) {
+			int left = (limit - now()) * 1000;
+
+			int ready = left > 0 ? poll(&p, 1, left) : 0;
+
+			if (ready < 0 && errno == EINTR)
+				continue;
+			if (ready != 1 || !(p.revents & POLLIN)) {
+				say("flip %d FAILED: no event within 2 s", n);
+				return ready == 0 ? 124 : 1;
+			}
+			r = read(fd, ev, sizeof(ev));
+			if (r < 0 && (errno == EINTR || errno == EAGAIN))
+				continue;
+			if (r < (ssize_t)sizeof(struct drm_event)) {
+				say("flip %d FAILED: reading the event: %s", n, r < 0 ? strerror(errno) : "too short");
+				return 1;
+			}
+			flipped = completion(ev, (size_t)r, &f, &events[n]);
+			if (flipped < 0) {
+				say("flip %d FAILED: malformed or unexpected DRM completion", n);
+				return 1;
+			}
+		}
+		if (now() > limit) {
+			say("flip %d FAILED: took longer than 2 s", n);
+			return 124;
+		}
+		done++;
+		if (n < 3 || n % 60 == 59)
+			say("flip %d done after %.2f s", n + 1, now() - t0);
+	}
+	t = now() - t0;
+	v1.request.type = _DRM_VBLANK_RELATIVE | (i << _DRM_VBLANK_HIGH_CRTC_SHIFT);
+	run(fd, DRM_IOCTL_WAIT_VBLANK, &v1, "read the vblank counter again");
+	moved = (int32_t)(v1.reply.sequence - v0.reply.sequence);
+	say("%d flips in %.2f s, vblank counter moved by %d", done, t, moved);
+	say("marker row update us mean=%.1f max=%.1f final_y=%u height=%u",
+	    draw_total * 1e6 / done, draw_max * 1e6, b[reverse ? 0 : FLIPS & 1].line, LINE_HEIGHT);
+	if (!cadence(events, v0.reply.sequence, v1.reply.sequence)) {
+		say("DRM sequence or timestamp check FAILED");
+		return 1;
+	}
+	/* One vblank per flip at least, and no more than the fastest mode allows */
+	if (moved < FLIPS || moved > (t + 1) * 150) {
+		say("the vblank counter does not fit FAILED");
+		return 1;
+	}
+	if (reverse && (events[0].sequence == last->sequence ||
+			events[0].tv_sec < last->tv_sec ||
+			(events[0].tv_sec == last->tv_sec && events[0].tv_usec <= last->tv_usec))) {
+		say("DRM sequence or timestamp did not advance between passes FAILED");
+		return 1;
+	}
+	*last = events[FLIPS - 1];
+	return 0;
+}
+
+/* No automatic continuation. Without the command, keep displaying the
+ * last completed frame until the deadline, even if KGSL exits early.
+ */
+static int wait_for_gpu(const sigset_t *command)
+{
+	sigset_t pending;
+	double end;
+
+	if (sigpending(&pending) || sigismember(&pending, SIGUSR1) != 0) {
+		say("COEXIST unexpected pending signal or sigpending FAILED");
+		return 1;
+	}
+	say("COEXIST READY");
+	end = now() + 180;
+	for (;;) {
+		double left = end - now();
+		struct timespec timeout;
+		int sig;
+
+		if (left <= 0)
+			break;
+		timeout.tv_sec = (time_t)left;
+		timeout.tv_nsec = (long)((left - timeout.tv_sec) * 1000000000);
+		sig = sigtimedwait(command, NULL, &timeout);
+		if (sig == SIGUSR1) {
+			if (now() >= end)
+				break;
+			return 0;
+		}
+		if (errno == EINTR)
+			continue;
+		if (errno == EAGAIN)
+			break;
+		say("COEXIST signal wait FAILED: %s", strerror(errno));
+		return 1;
+	}
+	say("COEXIST WAIT TIMEOUT");
+	return 124;
+}
+
+int main(int argc, char **argv)
 {
 	struct drm_mode_card_res res = { 0 };
 	struct drm_mode_get_connector con;
@@ -241,11 +383,24 @@ int main(void)
 	uint32_t cons[16], crtcs[16], encs[16], encoders[8], best, i, j;
 	struct buf b[2];
 	uint32_t *rows;
-	struct drm_event_vblank events[FLIPS];
-	union drm_wait_vblank v0 = { 0 }, v1 = { 0 };
-	int fd = -1, n, done = 0, moved;
-	double t0, t, limit, draw_total = 0, draw_max = 0;
+	struct drm_event_vblank last = { 0 };
+	sigset_t command;
+	int coexist = argc == 2 && !strcmp(argv[1], "--coexist");
+	int fd = -1, n, rc;
 	char name[64], path[32];
+
+	if (argc != 1 && !coexist) {
+		say("usage: kmstest [--coexist]");
+		return 2;
+	}
+	/* Block before touching DRM. A command immediately after READY must
+	 * stay pending until sigtimedwait(), not terminate the process.
+	 */
+	if (coexist && (sigemptyset(&command) || sigaddset(&command, SIGUSR1) ||
+			sigprocmask(SIG_BLOCK, &command, NULL))) {
+		say("COEXIST signal setup FAILED: %s", strerror(errno));
+		return 1;
+	}
 
 	/* Under QEMU stdout and printk share the same emulated serial port.
 	 * Sending each line twice can split the shell's exit-status record.
@@ -356,81 +511,31 @@ int main(void)
 	say("SETCRTC returned, panel output still needs visual confirmation");
 	sleep(3);
 
-	v0.request.type = _DRM_VBLANK_RELATIVE | (i << _DRM_VBLANK_HIGH_CRTC_SHIFT);
-	run(fd, DRM_IOCTL_WAIT_VBLANK, &v0, "read the vblank counter");
-	say("%d flip %d times", ++step, FLIPS);
-	t0 = now();
-	for (n = 0; n < FLIPS; n++) {
-		struct drm_mode_crtc_page_flip f = { .crtc_id = set.crtc_id, .flags = DRM_MODE_PAGE_FLIP_EVENT, .user_data = n + 1 };
-		struct pollfd p = { .fd = fd, .events = POLLIN };
-		struct buf *back = &b[(n + 1) & 1];
-		char ev[256];
-		ssize_t r;
-		int flipped = 0;
-		double draw = now();
-
-		f.fb_id = back->fb;
-		move_line(back, rows, mode.hdisplay, mode.vdisplay, n + 1);
-		draw = now() - draw;
-		draw_total += draw;
-		if (draw > draw_max)
-			draw_max = draw;
-		limit = now() + 2;
-		if (ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &f)) {
-			say("flip %d FAILED: %s", n, strerror(errno));
-			return 1;
-		}
-		while (!flipped) {
-			int left = (limit - now()) * 1000;
-
-			int ready = left > 0 ? poll(&p, 1, left) : 0;
-
-			if (ready < 0 && errno == EINTR)
-				continue;
-			if (ready != 1 || !(p.revents & POLLIN)) {
-				say("flip %d FAILED: no event within 2 s", n);
-				return 1;
-			}
-			r = read(fd, ev, sizeof(ev));
-			if (r < 0 && (errno == EINTR || errno == EAGAIN))
-				continue;
-			if (r < (ssize_t)sizeof(struct drm_event)) {
-				say("flip %d FAILED: reading the event: %s", n, r < 0 ? strerror(errno) : "too short");
-				return 1;
-			}
-			flipped = completion(ev, (size_t)r, &f, &events[n]);
-			if (flipped < 0) {
-				say("flip %d FAILED: malformed or unexpected DRM completion", n);
-				return 1;
-			}
-		}
-		if (now() > limit) {
-			say("flip %d FAILED: took longer than 2 s", n);
-			return 1;
-		}
-		done++;
-		if (n < 3 || n % 60 == 59)
-			say("flip %d done after %.2f s", n + 1, now() - t0);
+	if (coexist)
+		say("COEXIST FORWARD");
+	rc = flip_round(fd, i, &set, b, rows, 0, &last);
+	if (rc) {
+		if (coexist)
+			say("COEXIST FORWARD %s", rc == 124 ? "TIMEOUT" : "FAILED");
+		return coexist ? rc : 1;
 	}
-	t = now() - t0;
-	v1.request.type = _DRM_VBLANK_RELATIVE | (i << _DRM_VBLANK_HIGH_CRTC_SHIFT);
-	run(fd, DRM_IOCTL_WAIT_VBLANK, &v1, "read the vblank counter again");
-	moved = (int32_t)(v1.reply.sequence - v0.reply.sequence);
+	if (coexist) {
+		rc = wait_for_gpu(&command);
+		if (rc)
+			return rc;
+		say("COEXIST REVERSE");
+		rc = flip_round(fd, i, &set, b, rows, 1, &last);
+		if (rc) {
+			say("COEXIST REVERSE %s", rc == 124 ? "TIMEOUT" : "FAILED");
+			return rc;
+		}
+	}
 	free(rows);
-	say("%d flips in %.2f s, vblank counter moved by %d", done, t, moved);
-	say("marker row update us mean=%.1f max=%.1f final_y=%u height=%u",
-	    draw_total * 1e6 / done, draw_max * 1e6, b[FLIPS & 1].line, LINE_HEIGHT);
-	if (!cadence(events, v0.reply.sequence, v1.reply.sequence)) {
-		say("DRM sequence or timestamp check FAILED");
-		return 1;
-	}
-	/* One vblank per flip at least, and no more than the fastest mode allows */
-	if (moved < FLIPS || moved > (t + 1) * 150) {
-		say("the vblank counter does not fit FAILED");
-		return 1;
-	}
 	/* The driver may run on a timer when the panel is silent: only eyes can tell */
-	say("PASSED: DRM events only. Check panel colours and motion by eye.");
+	if (coexist)
+		say("COEXIST PASSED");
+	else
+		say("PASSED: DRM events only. Check panel colours and motion by eye.");
 	for (;;)
 		pause();
 }
