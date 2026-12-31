@@ -30,6 +30,7 @@ HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dts "$q/sde"
 HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-vbif.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-power.py" "$s"
+HOSTCC=clang python3 "$here/tests/test-crtc.py" "$s"
 for dt in "$board"-{sde,kgsl-sde}.dtb; do
   grep -Fq "$dt" "$q/Makefile" || printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$dt" >> "$q/Makefile"
 done

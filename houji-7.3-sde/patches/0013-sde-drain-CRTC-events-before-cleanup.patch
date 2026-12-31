@@ -1,0 +1,100 @@
+Subject: [PATCH] drm/msm: drain CRTC power events before cleanup
+
+Unregister outside crtc_lock in the same order as event delivery.
+Clean up on destroy when a failed shutdown never disabled the CRTC.
+Drop the lock on an invalid mode and keep vblank reporting alive
+when the optional sysfs files could not be created.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index 9429da4..cdfe306 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -613,15 +613,34 @@ static void sde_crtc_event_notify(struct drm_crtc *crtc, uint32_t type, void *pa
+ 			DRMID(crtc), type, payload, *data);
+ }
+ 
++/*
++ * Power dispatch holds phandle_lock while taking crtc_lock. Unregister
++ * outside crtc_lock and drain the callback before freeing its resources.
++ */
++static void _sde_crtc_unregister_power_event(struct sde_crtc *sde_crtc)
++{
++	struct sde_power_event *event = xchg(&sde_crtc->power_event, NULL);
++	struct msm_drm_private *priv;
++
++	if (IS_ERR_OR_NULL(event))
++		return;
++
++	priv = sde_crtc->base.dev->dev_private;
++	sde_power_handle_unregister_event(&priv->phandle, event);
++}
++
+ static void sde_crtc_destroy(struct drm_crtc *crtc)
+ {
+-	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
++	struct sde_crtc *sde_crtc;
+ 
+ 	SDE_DEBUG("\n");
+ 
+ 	if (!crtc)
+ 		return;
+ 
++	sde_crtc = to_sde_crtc(crtc);
++	_sde_crtc_unregister_power_event(sde_crtc);
++
+ 	if (sde_crtc->vsync_event_sf)
+ 		sysfs_put(sde_crtc->vsync_event_sf);
+ 	if (sde_crtc->retire_frame_event_sf)
+@@ -3047,7 +3066,8 @@ static void sde_crtc_vblank_notify(struct drm_crtc *crtc, ktime_t ts)
+ 		sde_crtc->vblank_cb_count++;
+ 
+ 	sde_crtc->vblank_last_cb_time = ts;
+-	sysfs_notify_dirent(sde_crtc->vsync_event_sf);
++	if (sde_crtc->vsync_event_sf)
++		sysfs_notify_dirent(sde_crtc->vsync_event_sf);
+ 
+ 	drm_crtc_handle_vblank(crtc);
+ 	DRM_DEBUG_VBL("crtc%d, ts:%llu\n", crtc->base.id, ktime_to_us(ts));
+@@ -5371,6 +5391,7 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
+ 		drm_crtc_vblank_off(crtc);
+ 	}
+ 
++	_sde_crtc_unregister_power_event(sde_crtc);
+ 	mutex_lock(&sde_crtc->crtc_lock);
+ 	SDE_EVT32_VERBOSE(DRMID(crtc));
+ 
+@@ -5437,12 +5458,6 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
+ 			sde_encoder_control_idle_pc(encoder, true);
+ 	}
+ 
+-	if (sde_crtc->power_event) {
+-		sde_power_handle_unregister_event(&priv->phandle,
+-				sde_crtc->power_event);
+-		sde_crtc->power_event = NULL;
+-	}
+-
+ 	/**
+ 	 * All callbacks are unregistered and frame done waits are complete
+ 	 * at this point. No buffers are accessed by hardware.
+@@ -5544,9 +5559,10 @@ static void sde_crtc_enable(struct drm_crtc *crtc,
+ 	 */
+ 	sde_core_perf_crtc_update_uidle(crtc, true);
+ 	msm_mode = sde_crtc_get_msm_mode(crtc->state);
+-	if (!msm_mode){
++	if (!msm_mode) {
+ 		SDE_ERROR("invalid msm mode, %s\n",
+ 			crtc->state->adjusted_mode.name);
++		mutex_unlock(&sde_crtc->crtc_lock);
+ 		return;
+ 	}
+ 
+@@ -8353,6 +8369,7 @@ int sde_crtc_post_init(struct drm_device *dev, struct drm_crtc *crtc)
+ 			rc = -EINVAL;
+ 		else
+ 			rc = PTR_ERR(sde_crtc->sysfs_dev);
++		sde_crtc->sysfs_dev = NULL;
+ 		goto end;
+ 	}
+ 
