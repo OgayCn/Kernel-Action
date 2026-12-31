@@ -11,3 +11,6 @@
 0011-sde-compare-first-DSI-trigger-and-DMA-completion.patch
 0012-sde-refuse-new-work-on-AXI-resume-failure.patch
 0013-sde-drain-CRTC-events-before-cleanup.patch
+0014-sde-prime-fix.patch
+0015-sde-prime-vmap.patch
+0016-sde-balance-direct-CPU-mapping-of-imports.patch

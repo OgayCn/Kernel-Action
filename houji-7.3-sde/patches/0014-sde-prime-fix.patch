@@ -1,0 +1,47 @@
+Subject: [PATCH] sde: balance normal PRIME attachment errors and dma-buf locking
+
+The DRM fd importer holds the file PRIME and GEM name mutexes. Use
+the dma-buf wrappers that take the reservation lock around mapping
+and rollback, as the DRM core already does on final release. Keep
+the GEM base object and the SDE object on the same reservation for
+mapped imports. Drop the import reference if attaching fails.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/msm_gem_prime.c b/msm/msm_gem_prime.c
+index 70c387a..e6e94e5 100644
+--- a/msm/msm_gem_prime.c
++++ b/msm/msm_gem_prime.c
+@@ -218,6 +218,7 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
+ 	attach = dma_buf_attach(dma_buf, attach_dev);
+ 	if (IS_ERR(attach)) {
+-		DRM_ERROR("dma_buf_attach failure, err=%ld\n", PTR_ERR(attach));
+-		return ERR_CAST(attach);
++		ret = PTR_ERR(attach);
++		DRM_ERROR("dma_buf_attach failure, err=%d\n", ret);
++		goto fail_put;
+ 	}
+ 
+@@ -237,5 +238,6 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
+ 	 */
+ 	if (!is_vmid_tvm && !is_vmid_cam_preview && !is_vmid_sec_display) {
+-		sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
++		/* PRIME holds the handle locks, not the dma-buf reservation. */
++		sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
+ 		if (IS_ERR(sgt)) {
+ 			ret = PTR_ERR(sgt);
+@@ -260,4 +262,7 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
+ 
+ 	obj->import_attach = attach;
++	/* Use the same reservation as msm_gem_import for mapped buffers. */
++	if (sgt)
++		obj->resv = dma_buf->resv;
+ 
+ 	return obj;
+@@ -265,5 +270,5 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
+ fail_unmap:
+ 	if (sgt)
+-		dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
++		dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+ fail_detach:
+ 	dma_buf_detach(dma_buf, attach);

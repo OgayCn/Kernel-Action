@@ -1,0 +1,55 @@
+Subject: [PATCH] sde: pair ordinary PRIME vmaps under the shared GEM reservation
+
+On mapped imports the GEM vmap callbacks run under the exporter's
+reservation. Forward them to the locked dma-buf operations to avoid
+starting CPU access inside the same lock. Leave local GEMs alone.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/msm_gem_prime.c b/msm/msm_gem_prime.c
+index e6e94e5..1ab01bf 100644
+--- a/msm/msm_gem_prime.c
++++ b/msm/msm_gem_prime.c
+@@ -49,8 +49,27 @@ struct sg_table *msm_gem_prime_get_sg_table(struct drm_gem_object *obj)
+ }
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
++/*
++ * The GEM callbacks already hold obj->resv. For a normal PRIME import this
++ * is the exporter's reservation. Delegate the mapping to dma-buf directly:
++ * begin/end_cpu_access must be outside this lock.
++ */
++static struct dma_buf *msm_gem_prime_shared_import(struct drm_gem_object *obj)
++{
++	struct dma_buf_attachment *attach = obj->import_attach;
++
++	if (IS_ERR_OR_NULL(attach) || obj->resv != attach->dmabuf->resv)
++		return NULL;
++	return attach->dmabuf;
++}
++
+ int msm_gem_prime_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+ {
++	struct dma_buf *buf = msm_gem_prime_shared_import(obj);
++
++	if (buf)
++		return dma_buf_vmap(buf, map);
++
+ 	map->vaddr = msm_gem_get_vaddr(obj);
+ 	return IS_ERR_OR_NULL(map->vaddr);
+ }
+@@ -75,6 +94,14 @@ void msm_gem_prime_vunmap(struct drm_gem_object *obj, struct dma_buf_map *map)
+ void msm_gem_prime_vunmap(struct drm_gem_object *obj, void *vaddr)
+ #endif
+ {
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
++	struct dma_buf *buf = msm_gem_prime_shared_import(obj);
++
++	if (buf) {
++		dma_buf_vunmap(buf, map);
++		return;
++	}
++#endif
+ 	msm_gem_put_vaddr(obj);
+ }
+ 

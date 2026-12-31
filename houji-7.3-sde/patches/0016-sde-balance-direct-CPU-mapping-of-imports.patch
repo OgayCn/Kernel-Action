@@ -1,0 +1,176 @@
+Subject: [PATCH] drm/msm: bracket direct SDE access to imported buffers
+
+These callers do not already hold the exporter's reservation.
+Use the corresponding dma-buf mapping wrappers, end CPU access on
+every failure and last put, and reject I/O maps for plain pointer
+clients. Keep the native DSI and LUT mapping cache and prevent the
+eight-bit mapping user count from wrapping.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/msm_gem.c b/msm/msm_gem.c
+index acbbf03..57e23c8 100644
+--- a/msm/msm_gem.c
++++ b/msm/msm_gem.c
+@@ -21,6 +21,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/dma-buf.h>
++#include <linux/limits.h>
+ #include <linux/version.h>
+ #include <linux/module.h>
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0))
+@@ -749,14 +750,48 @@ fail:
+ 	return ret;
+ }
+ 
++/* Direct SDE CPU users hold the private GEM mutex, not the exporter
++ * reservation. Keep CPU access paired, including failed vmaps. These
++ * clients require normal memory and cannot dereference an I/O mapping.
++ */
++static int msm_import_get_cpu(struct drm_gem_object *obj, void **vaddr)
++{
++	struct dma_buf *buf = obj->import_attach->dmabuf;
++	struct iosys_map map;
++	int ret;
++
++	ret = dma_buf_begin_cpu_access(buf, DMA_BIDIRECTIONAL);
++	if (ret)
++		return ret;
++
++	ret = dma_buf_vmap_unlocked(buf, &map);
++	if (!ret) {
++		if (iosys_map_is_null(&map)) {
++			ret = -ENOMEM;
++		} else if (!map.is_iomem) {
++			*vaddr = map.vaddr;
++			return 0;
++		} else {
++			dma_buf_vunmap_unlocked(buf, &map);
++			ret = -EOPNOTSUPP;
++		}
++	}
++	dma_buf_end_cpu_access(buf, DMA_BIDIRECTIONAL);
++	return ret;
++}
++
++static void msm_import_put_cpu(struct drm_gem_object *obj, void *vaddr)
++{
++	struct dma_buf *buf = obj->import_attach->dmabuf;
++	struct iosys_map map = IOSYS_MAP_INIT_VADDR(vaddr);
++
++	dma_buf_vunmap_unlocked(buf, &map);
++	dma_buf_end_cpu_access(buf, DMA_BIDIRECTIONAL);
++}
++
+ static void *get_vaddr(struct drm_gem_object *obj, unsigned madv)
+ {
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+-	struct iosys_map map;
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+-	struct dma_buf_map map;
+-#endif
+ 	int ret = 0;
+ 
+ 	mutex_lock(&msm_obj->lock);
+@@ -774,6 +809,10 @@ static void *get_vaddr(struct drm_gem_object *obj, unsigned madv)
+ 	 * same object from within the vmap() call (while we already
+ 	 * hold msm_obj->lock)
+ 	 */
++	if (msm_obj->vmap_count == U8_MAX) {
++		mutex_unlock(&msm_obj->lock);
++		return ERR_PTR(-EOVERFLOW);
++	}
+ 	msm_obj->vmap_count++;
+ 
+ 	if (!msm_obj->vaddr) {
+@@ -784,21 +823,9 @@ static void *get_vaddr(struct drm_gem_object *obj, unsigned madv)
+ 		}
+ 
+ 		if (obj->import_attach) {
+-			if (obj->dev && obj->dev->dev && !dev_is_dma_coherent(obj->dev->dev)) {
+-				ret = dma_buf_begin_cpu_access(
+-					obj->import_attach->dmabuf, DMA_BIDIRECTIONAL);
+-				if (ret)
+-					goto fail;
+-			}
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+-			ret = dma_buf_vmap(obj->import_attach->dmabuf, &map);
++			ret = msm_import_get_cpu(obj, &msm_obj->vaddr);
+ 			if (ret)
+ 				goto fail;
+-			msm_obj->vaddr = map.vaddr;
+-#else
+-			msm_obj->vaddr = dma_buf_vmap(obj->import_attach->dmabuf);
+-#endif
+ 		} else {
+ 			pgprot_t prot = PAGE_KERNEL;
+ 
+@@ -834,8 +861,11 @@ void msm_gem_put_vaddr(struct drm_gem_object *obj)
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+ 
+ 	mutex_lock(&msm_obj->lock);
+-	WARN_ON(msm_obj->vmap_count < 1);
+-	msm_obj->vmap_count--;
++	if (!WARN_ON(msm_obj->vmap_count < 1)) {
++		msm_obj->vmap_count--;
++		if (obj->import_attach && !msm_obj->vmap_count)
++			msm_gem_vunmap_locked(obj);
++	}
+ 	mutex_unlock(&msm_obj->lock);
+ }
+ 
+@@ -863,11 +893,6 @@ int msm_gem_madvise(struct drm_gem_object *obj, unsigned madv)
+ static void msm_gem_vunmap_locked(struct drm_gem_object *obj)
+ {
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+-	struct iosys_map map = IOSYS_MAP_INIT_VADDR(msm_obj->vaddr);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+-	struct dma_buf_map map = DMA_BUF_MAP_INIT_VADDR(msm_obj->vaddr);
+-#endif
+ 
+ 	WARN_ON(!mutex_is_locked(&msm_obj->lock));
+ 
+@@ -875,13 +900,7 @@ static void msm_gem_vunmap_locked(struct drm_gem_object *obj)
+ 		return;
+ 
+ 	if (obj->import_attach) {
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+-		dma_buf_vunmap(obj->import_attach->dmabuf, &map);
+-#else
+-		dma_buf_vunmap(obj->import_attach->dmabuf, msm_obj->vaddr);
+-#endif
+-		if (obj->dev && obj->dev->dev && !dev_is_dma_coherent(obj->dev->dev))
+-			dma_buf_end_cpu_access(obj->import_attach->dmabuf, DMA_BIDIRECTIONAL);
++		msm_import_put_cpu(obj, msm_obj->vaddr);
+ 	} else {
+ 		vunmap(msm_obj->vaddr);
+ 	}
+@@ -933,11 +952,6 @@ void msm_gem_free_object(struct drm_gem_object *obj)
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+ 	struct drm_device *dev = obj->dev;
+ 	struct msm_drm_private *priv = dev->dev_private;
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+-	struct iosys_map map = IOSYS_MAP_INIT_VADDR(msm_obj->vaddr);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+-	struct dma_buf_map map = DMA_BUF_MAP_INIT_VADDR(msm_obj->vaddr);
+-#endif
+ 
+ 	/* object should not be on active list: */
+ 	WARN_ON(is_active(msm_obj));
+@@ -958,11 +972,7 @@ void msm_gem_free_object(struct drm_gem_object *obj)
+ 
+ 	if (obj->import_attach) {
+ 		if (msm_obj->vaddr)
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+-			dma_buf_vunmap(obj->import_attach->dmabuf, &map);
+-#else
+-			dma_buf_vunmap(obj->import_attach->dmabuf, msm_obj->vaddr);
+-#endif
++			msm_import_put_cpu(obj, msm_obj->vaddr);
+ 
+ 		/* Don't drop the pages for imported dmabuf, as they are not
+ 		 * ours, just free the array we allocated:
