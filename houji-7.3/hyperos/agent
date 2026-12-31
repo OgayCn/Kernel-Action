@@ -126,15 +126,16 @@ gpu_wait() { # 等待音量上键（gpio-keys 的任意一次按键事件）
 tell() { /textmode; printf '\033[2J\033[H\n\n GPU TEST\n\n %s\n\n The touch screen does not work yet.\n' "$*" >/dev/tty1; }
 since() { echo $(($(cut -d. -f1 /proc/uptime)-t0)); }
 rec() { in1 /system/bin/logcat -b main,system,crash -v threadtime -T 1 2>&1 | head -c $2 >/tmp/pic-$1.raw & }
-frame() { # 截一张并搬到屏幕；失败时写明是哪一步、什么原因
+frame() { # 截一张并搬到屏幕；失败时写明是哪一步、什么原因。成功时记下这一帧有内容的像素数和校验值
     in1 /system/bin/timeout 60 /system/bin/screencap >/tmp/shot.raw 2>/tmp/shot.err; r=$?
-    [ $r = 0 ] && { /mirror /dev/fb0 </tmp/shot.raw 2>>/tmp/shot.err; r=$?; [ $r = 0 ] && { cksum </tmp/shot.raw >>/tmp/sums; return 0; }; r="mirror $r"; }
-    echo "$(since)s $1: failed ($r) $(wc -c </tmp/shot.raw) bytes: $(tail -n 1 /tmp/shot.err)" >>/tmp/gpu.txt; return 1
+    [ $r = 0 ] && { /mirror /dev/fb0 </tmp/shot.raw 2>>/tmp/shot.err; r=$?; [ $r = 0 ] && {
+        set -- "$1" $(tail -n 1 /tmp/shot.err); [ "$2" = PICTURE ] && [ -n "$4" ] && {
+            pixels=$3; sum=$4; echo $sum >>/tmp/sums; [ -n "$geom" ] || { geom=1; grep 'mirror: picture' /tmp/shot.err >>/tmp/gpu.txt; }; return 0; }; }; r="mirror $r"; }
+    pixels=0; sum=; echo "$(since)s $1: failed ($r) $(wc -c </tmp/shot.raw) bytes: $(tail -n 1 /tmp/shot.err)" >>/tmp/gpu.txt; return 1
 }
 rebooting() { [ "$(dmesg | grep -c "init asked to reboot")" -gt "$asked" ]; }
-moving() { [ "$(sort -u /tmp/sums 2>/dev/null | wc -l)" -ge 2 ]; } # 画面确实在变，不是同一张静止图
-# 最近一张截图不是黑屏：去掉 0 和 255（纯黑、纯白、不透明度）后仍有足够的内容。开头 16 字节是尺寸等信息
-lit() { local n; n=$(tail -c +17 /tmp/shot.raw | tr -d '\000\377' | head -c 20000 | wc -c); stage "last picture: $n bytes of content"; [ $n -ge 20000 ]; }
+# 最近一帧不是黑屏。数字由 mirror 对那一帧计算；失败的一帧记为 0
+lit() { stage "last picture: ${pixels:-0} pixels with content, $sum"; [ "${pixels:-0}" -ge 5000 ]; }
 # 显示服务正在用高通驱动绘制。每次都重新取证：
 # 正面证据是驱动自己的记录，显示服务经它分配了至少 1 MB 显存；渲染器名称若有打印，必须是 Adreno
 on_adreno() {
@@ -175,7 +176,8 @@ try() {
       n1=$(ls -t /proc/1/root/data/tombstones 2>/dev/null | grep -v pb | head -n 1); [ -n "$n1" ] && head -c 40000 /proc/1/root/data/tombstones/$n1; } >>/tmp/gpu.txt 2>&1
     stage "$(grep -ac 'validateBufferSize.*failed' /tmp/pic-$1.raw) buffers refused, allocator uses the GPU library: $(grep -c libadreno_utils /proc/$(svcpid vendor.qti.hardware.display.allocator)/maps 2>/dev/null)"
     log "GPU test: $1: $ok frames"; setp ctl.stop bootanim; [ $ok -ge 3 ] || return 1
-    [ "$1" != gpu ] || { moving && on_adreno; } || { stage "frames arrive, but are still or not drawn by the Adreno driver"; return 1; }
+    # 开机标志可以是静止的，所以只要求有内容，并且由高通驱动绘制
+    [ "$1" != gpu ] || { lit && on_adreno; } || { stage "frames arrive, but are black or not drawn by the Adreno driver"; return 1; }
 }
 # 等级 0：立即写进断电保留区，硬重置后仍能看到最后一步
 stage() { echo "<0>HOUJI-AGENT: GPU test: $*" >/dev/kmsg; echo "== $(since)s $*" >>/tmp/gpu.txt; }
@@ -195,17 +197,18 @@ gpu_run() { # 逐步推进，任何一步失败就返回，由 gpu_test 统一�
     [ $r = 0 ] && grep -q '"deviceName" : "Adreno' /tmp/vk.txt || return 1
     tell "Step 4 of 4: HyperOS draws with the GPU"; regralloc && try gpu "" "" "" || return 1
     tell "The GPU works. Starting HyperOS, please wait"; rec system 12000000; setp ctl.start zygote; in1 /system/bin/svc power stayon true 2>/dev/null
-    t1=$(since); frames=0; shots=0; bad=; : >/tmp/sums
+    # 保留开机标志的校验值作对照：最后的画面必须与它不同
+    logo=$sum; t1=$(since); frames=0; shots=0; bad=; : >/tmp/sums
     while t=$(($(since)-t1)); [ $t -lt 300 ]; do
         frame system && { frames=$((frames+1)); [ $((t/45)) -ge $shots ] && { png "system-${t}s"; shots=$((t/45+1)); }; } || sleep 3
         [ $((frames % 40)) -eq 39 ] && in1 /system/bin/timeout 10 /system/bin/input keyevent 224
         rebooting && { stage "HyperOS asked to reboot"; bad=1; break; }
     done
-    stage "$frames system frames, $(sort -u /tmp/sums | wc -l) different"; [ -z "$bad" ] && [ $frames -ge 3 ] && moving && on_adreno && desktop && frame system && lit && ! rebooting
+    stage "$frames system frames, $(sort -u /tmp/sums | wc -l) different"; [ -z "$bad" ] && [ $frames -ge 3 ] && on_adreno && desktop && frame system && lit && [ "$sum" != "$logo" ] && ! rebooting
 }
 gpu_test() {
     gpu=1; echo "5 4 1 5" >/proc/sys/kernel/printk; echo "<0>HOUJI-ATTEMPT: GPU test starts" >/dev/kmsg; : >/tmp/gpu.txt; t0=$(cut -d. -f1 /proc/uptime)
-    gpu_run && stage "ALL STEPS PASSED" || stage "stopped here"
+    gpu_run && stage "ALL STEPS PASSED: the GPU draws for HyperOS. The picture is copied to the screen, this is not native display" || stage "stopped here"
     tell "Saving the results..."
     { for f in gpu_model gpuclk gpu_busy_percentage reset_count pagefaults pagefault_procs; do echo "$f: $(timeout 5 cat /sys/class/kgsl/kgsl-3d0/$f 2>&1)"; done
       in1 /system/bin/getprop | grep -E 'boot_completed|graphics.egl|renderengine|init.svc.(surfaceflinger|zygote|bootanim)'; } >>/tmp/gpu.txt
@@ -213,7 +216,9 @@ gpu_test() {
     timeout 20 head -c 12000000 /sys/class/kgsl/kgsl-3d0/snapshot/dump >/tmp/o/kgsl-snapshot.bin 2>/dev/null; [ -s /tmp/o/kgsl-snapshot.bin ] || rm -f /tmp/o/kgsl-snapshot.bin
     rm -f /tmp/shot.raw; for f in /tmp/pic-*.raw; do [ -f $f ] && { redact <$f >/tmp/o/$(basename $f .raw).txt; rm -f $f; }; done
     in1 /system/bin/logcat -d -b all -v threadtime 2>&1 | redact | tail -c 12000000 >/tmp/o/logcat-gpu.txt
-    dmesg | tail -n 8000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
+    # 其余文件是按键前保存的，这里重新取一份测试结束时的
+    in1 /system/bin/getprop 2>&1 | redact >/tmp/o/getprop-gpu.txt; in1 /system/bin/ps -AZ >/tmp/o/ps-gpu.txt 2>&1
+    dmesg | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
     echo "" >/config/usb_gadget/houjilog/UDC; echo "" >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file
     mkdisk; echo /tmp/disk.img >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file; ls /sys/class/udc | head -1 >/config/usb_gadget/houjilog/UDC; gpu=done
 }

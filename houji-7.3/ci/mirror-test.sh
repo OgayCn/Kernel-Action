@@ -16,6 +16,14 @@ fb = open(w + '/fb', 'rb').read(); assert len(fb) == ST * PH, len(fb)
 px = lambda x, y: struct.unpack_from('<I', fb, y * ST + x * 4)[0]
 dh = H * PW // W; top = (PH - dh) // 2
 assert px(5, top - 1) == 0 and px(5, top) == 0xff0000 and px(PW - 1, top + dh - 1) == 0x0000ff and px(5, top + dh) == 0
+def pic(fmt, *px): # 每个像素重复铺满整张图，返回最后一行的像素数和校验值
+    d = struct.pack('<4I', W, H, fmt, 0) + (b''.join(px) * (W * H // len(px) + 1))[:W * H * 4]; open(w + '/fb', 'wb').close()
+    r = subprocess.run([w + '/mirror', w + '/fb', str(PW), str(PH), str(ST)], input=d, capture_output=True); assert r.returncode == 0, r.stderr
+    k, n, s = r.stderr.splitlines()[-1].split(); assert k == b'PICTURE'; return int(n), s
+black, junk = pic(2, bytes(4)), pic(2, bytes((0, 0, 0, 99)), bytes((0, 0, 0, 200)))
+assert black[0] == 0 and black == junk, (black, junk) # 第四个字节没有意义，不影响结论
+assert pic(1, bytes((9, 9, 9, 255)))[0] == 0 and pic(1, b'\xff' * 4)[0] == W * H and pic(1, b'\xff' * 4)[1] != black[1]
+bad = subprocess.run([w + '/mirror', w + '/fb', str(PW), str(PH), str(ST)], input=raw[:5000], capture_output=True); assert bad.returncode == 1 and b'PICTURE' not in bad.stderr
 assert run(raw[:5000], str(PW), str(PH), str(ST)) == 1 and run(b'', str(PW), str(PH), str(ST)) == 1
-print('画面搬运程序：缩放、居中、颜色和异常输入均正确')
+print('画面搬运程序：缩放、居中、颜色、内容判断和异常输入均正确')
 PY

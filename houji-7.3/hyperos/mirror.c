@@ -37,7 +37,8 @@ int main(int argc, char **argv)
 	struct fb_fix_screeninfo fix = { 0 };
 	uint32_t hdr[4], w, h, dw, dh, top, x, y;
 	uint8_t *src, *dst;
-	size_t size, done = 0;
+	size_t size, done = 0, i, lit = 0;
+	uint64_t hash = 0xcbf29ce484222325ULL;
 	int fd, tty;
 
 	/* Called as "textmode": hand the panel back to the text console. */
@@ -59,6 +60,14 @@ int main(int argc, char **argv)
 	if (!src || read_all(0, src, (size_t)w * h * 4)) {
 		fprintf(stderr, "mirror: short screenshot\n");
 		return 1;
+	}
+
+	/* The fourth byte of a pixel may hold anything: judge the colours only. */
+	for (i = 0; i < (size_t)w * h; i++) {
+		const uint8_t *p = src + i * 4;
+
+		lit += p[0] > 16 || p[1] > 16 || p[2] > 16;
+		hash = (hash ^ (p[0] | p[1] << 8 | p[2] << 16)) * 0x100000001b3ULL;
 	}
 
 	fd = open(argv[1], O_RDWR);
@@ -92,6 +101,8 @@ int main(int argc, char **argv)
 		dw = (uint64_t)w * dh / h;
 	}
 	top = (var.yres - dh) / 2;
+	fprintf(stderr, "mirror: picture %ux%u, screen %ux%u stride %u, drawn %ux%u at %u,%u\n",
+		w, h, var.xres, var.yres, fix.line_length, dw, dh, (var.xres - dw) / 2, top);
 	size = (size_t)fix.line_length * var.yres;
 	dst = calloc(1, size);
 	if (!dst)
@@ -116,5 +127,7 @@ int main(int argc, char **argv)
 		}
 		done += n;
 	}
+	/* Last line, read by the agent: only printed for a frame that was shown. */
+	fprintf(stderr, "PICTURE %zu %016llx\n", lit, (unsigned long long)hash);
 	return 0;
 }
