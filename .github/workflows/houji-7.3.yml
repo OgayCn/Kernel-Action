@@ -194,11 +194,19 @@ jobs:
           # 点屏诊断包：同一内核，换成带高通显示节点的设备树；QEMU 中没有显示硬件，驱动应能加载到查找设备那一步
           cp -r in in2; cp in/sm8650-xiaomi-houji-sde.dtb in2/sm8650-xiaomi-houji.dtb
           python3 houji-7.3-sde/dts/check-shared.py in/sm8650-xiaomi-houji.dtb in/sm8650-xiaomi-houji-sde.dtb
+          if grep -qx coexist houji-7.3-sde/diag/profile; then
+            python3 houji-7.3/ci/rename-nodes.py in/sm8650-xiaomi-houji-sde.dtb in2/sm8650-xiaomi-houji.dtb \
+              soc@0=soc usb@a600000=dwc3@a600000
+            cmp in2/sm8650-xiaomi-houji.dtb in/ci-only/native-rgb.dtb
+          fi
           python3 houji-7.3/ci/check-reserved.py in2/sm8650-xiaomi-houji.dtb houji-7.3/ci/reserved-OS4.0.2.0.XNCCN.txt
           python3 armada/ports/houji/pack-images.py in2 armada/ports/houji/firmware/stock
           bash houji-7.3-sde/diag/pack.sh in2 armada/build_files/vendor/mkbootimg/mkbootimg.py sd; mv sd/display.rd .; cp in2/{vendor_boot,dtbo}.img sd/
           bash houji-7.3/ci/test-ak3.sh sd busybox sh
           bash houji-7.3/ci/qemu.sh in/Image display.rd cortex-a76 display.log > display.txt || { cat display.txt; exit 1; }
+          if grep -qx coexist houji-7.3-sde/diag/profile; then
+            grep -qE '^HOUJI-INIT: coexist early handoff rejects dummy board[[:space:]]*$' display.log
+          fi
           grep 'HOUJI-INIT: sde' display.log; grep -q "HOUJI-INIT: sde module: .*No such device" display.log; grep -q 'KMS-TEST: no msm_drm device FAILED' display.log; grep -qE 'HOUJI-INIT: sde kmstest without a display returns 1[[:space:]]*$' display.log; grep -q 'HOUJI-INIT: gpu marks ok' display.log
           cp -r kp/AnyKernel3 ak4; cp houji-7.3/anykernel/anykernel.sh sd/* ak4/
           V="$(cat in/release.txt)-${GITHUB_SHA::8}"; mkdir dist

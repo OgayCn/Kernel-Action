@@ -15,6 +15,7 @@ case "$profile" in
     install -m644 "$here/display.sh" "$w/r/houji/gpu.sh" ;;
   coexist)
     mkdir "$w/r/houji/fw"
+    install -m644 "$here/../native/sde-handoff.sh" "$w/r/houji/"
     "$cc" -O2 -Wall -Werror -static -s "$here/touch-signal.c" -o "$w/r/houji/tcmtest"
     "$cc" -O2 -Wall -Werror -static -s -D__user= -I"$in" "$base/kgsl/kgsltest.c" -o "$w/r/houji/kgsltest"
     install -m644 "$here/display.sh" "$here/touch.sh" "$in/msm_kgsl.ko" "$base/gpudiag/fw.sha256" "$w/r/houji/"
