@@ -121,7 +121,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (out / f"{name}.inc").write_text("".join(parts), encoding="utf-8")
     binary = out / ("test.exe" if os.name == "nt" else "test")
     hostcc = shlex.split(os.getenv("HOSTCC", "cc"))
-    subprocess.run([*hostcc, "-std=gnu11", "-O1", "-funsigned-char", "-Wall", "-Werror",
+    subprocess.run([*hostcc, "-std=gnu11", "-O1", "-UNDEBUG", "-funsigned-char", "-Wall", "-Werror",
                     "-Wno-sign-compare", "-Wno-unused-but-set-variable", "-I", tmp,
                     str(Path(__file__).with_name("dsi-dma-test.c")), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

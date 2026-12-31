@@ -6,3 +6,6 @@
 0006-sde-discard-incomplete-DSI-batches-on-errors.patch
 0007-sde-unwind-partially-created-display-workers.patch
 0008-sde-fail-IRQ-setup-before-using-incomplete-tables.patch
+0009-sde-bound-hardware-polls-and-report-write-pointer-errors.patch
+0010-sde-release-retained-AXI-halts-on-houji.patch
+0011-sde-compare-first-DSI-trigger-and-DMA-completion.patch

@@ -1,0 +1,140 @@
+Subject: [PATCH] drm/msm: compare the first DSI trigger with hardware completion
+
+Sample busy state before the software trigger and log it afterwards.
+Look for a first successful completion as well as the first timeout.
+Match the upstream clock and FIFO snapshot. Check the DMA domain,
+scatterlist and interconnect votes once without logging addresses.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/dsi/dsi_ctrl.c b/msm/dsi/dsi_ctrl.c
+index 5a16a4a..73fcacb 100644
+--- a/msm/dsi/dsi_ctrl.c
++++ b/msm/dsi/dsi_ctrl.c
+@@ -8,10 +8,13 @@
+ #include <linux/err.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/clk.h>
++#include <linux/iommu.h>
++#include <linux/scatterlist.h>
+ #include <linux/of_irq.h>
+ #include <video/mipi_display.h>
+ 
+ #include "msm_drv.h"
++#include "msm_gem.h"
+ #include "msm_kms.h"
+ #include "msm_mmu.h"
+ #include "dsi_ctrl.h"
+@@ -375,12 +378,53 @@ static unsigned long houji_clk_rate(struct clk *clk)
+ 	return IS_ERR_OR_NULL(clk) ? 0 : clk_get_rate(clk);
+ }
+ 
++/*
++ * First kick only. The caller holds ctrl_lock and the TX page is pinned.
++ * Compare the live DMA-domain translation without touching the payload.
++ * A bounce mapping need not point at the original page. -1 means unchecked.
++ */
++static void houji_dsi_fetch_snapshot(struct dsi_ctrl *ctrl)
++{
++	struct msm_drm_private *priv = ctrl->drm_dev->dev_private;
++	struct sde_power_handle *power = &priv->phandle;
++	struct sde_power_data_bus_handle *bus = power->data_bus_handle;
++	struct msm_gem_object *bo;
++	struct iommu_domain *domain;
++	struct scatterlist *sg;
++	u32 iova = ctrl->cmd_buffer_iova;
++	bool dma, matches;
++	int page_ok = -1;
++
++	if (ctrl->secure_mode || IS_ERR_OR_NULL(ctrl->tx_cmd_buf))
++		return;
++	bo = to_msm_bo(ctrl->tx_cmd_buf);
++	if (!bo->local_dma_dev || !bo->sgt || !bo->sgt->sgl)
++		return;
++	sg = bo->sgt->sgl;
++	domain = iommu_get_domain_for_dev(bo->local_dma_dev);
++	dma = domain && iommu_is_dma_domain(domain);
++	matches = iova && sg_dma_address(sg) == iova &&
++		  sg_dma_len(sg) >= ctrl->cmd_buffer_size;
++	if (dma && matches && !sg_dma_is_swiotlb(sg))
++		page_ok = iommu_iova_to_phys(domain, iova) == sg_phys(sg);
++
++	/* Last accepted software votes in B/s, sampled without phandle_lock. */
++	pr_info("HOUJI-DSI: fetch dma_domain=%d sg_match=%d page_match=%d mnoc_ib=%llu ebi_ib=%llu reg_vote=%u\n",
++		dma, matches, page_ok,
++		READ_ONCE(bus[SDE_POWER_HANDLE_DBUS_ID_MNOC].curr_val.ib),
++		READ_ONCE(bus[SDE_POWER_HANDLE_DBUS_ID_EBI].curr_val.ib),
++		READ_ONCE(power->reg_bus_handle.curr_idx));
++}
++
+ /* Read only live, non-destructive status. Do not print pointers or payload. */
+ static void houji_dsi_snapshot(struct dsi_ctrl *ctrl, const char *stage)
+ {
+ 	struct dsi_ctrl_hw *hw = &ctrl->hw;
+ 	struct dsi_ctrl_clk_info *clks = &ctrl->clk_info;
+ 
++	if (ctrl->houji_pre_sample && !strcmp(stage, "first-kick"))
++		pr_info("HOUJI-DSI: before-kick status=%#x int=%#x fifo=%#x\n",
++			ctrl->houji_pre_status, ctrl->houji_pre_int, ctrl->houji_pre_fifo);
+ 	pr_info("HOUJI-DSI: %s irq=%d isr=%d done=%d mask=%#x int=%#x ctrl=%#x status=%#x fifo=%#x\n",
+ 		stage, ctrl->irq_info.irq_num, atomic_read(&ctrl->houji_irqs),
+ 		atomic_read(&ctrl->houji_done), READ_ONCE(ctrl->irq_info.irq_stat_mask),
+@@ -392,6 +436,12 @@ static void houji_dsi_snapshot(struct dsi_ctrl *ctrl, const char *stage)
+ 		DSI_R32(hw, DSI_DMA_CMD_OFFSET) == ctrl->cmd_buffer_iova,
+ 		DSI_R32(hw, DSI_LANE_STATUS), DSI_R32(hw, DSI_DLN0_PHY_ERR),
+ 		DSI_R32(hw, DSI_TIMEOUT_STATUS), DSI_R32(hw, DSI_CLK_CTRL));
++	if (ctrl->version >= DSI_CTRL_VERSION_2_8)
++		pr_info("HOUJI-DSI: path clk_status=%#x dma_fifo=%#x vbif=%#x\n",
++			DSI_R32(hw, DSI_CLK_STATUS), DSI_R32(hw, DSI_DMA_FIFO_CTRL),
++			DSI_R32(hw, DSI_VBIF_CTRL));
++	if (!strcmp(stage, "first-kick"))
++		houji_dsi_fetch_snapshot(ctrl);
+ 	houji_dsi_pll_snapshot(ctrl->cell_index);
+ 	pr_info("HOUJI-DSI: CCF Hz pll_byte=%lu pll_dsi=%lu byte=%lu intf=%lu pixel=%lu esc=%lu\n",
+ 		houji_clk_rate(clks->pll_op_clks.byte_clk),
+@@ -435,6 +485,9 @@ static void dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
+ 		}
+ 		dsi_ctrl_disable_status_interrupt(dsi_ctrl,
+ 					DSI_SINT_CMD_MODE_DMA_DONE);
++	} else if (ret && !dsi_ctrl->houji_first_complete) {
++		dsi_ctrl->houji_first_complete = true;
++		houji_dsi_snapshot(dsi_ctrl, "first-complete");
+ 	}
+ 	SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_EXIT);
+ 
+diff --git a/msm/dsi/dsi_ctrl.h b/msm/dsi/dsi_ctrl.h
+index dd7c121..47635fa 100644
+--- a/msm/dsi/dsi_ctrl.h
++++ b/msm/dsi/dsi_ctrl.h
+@@ -302,6 +302,9 @@ struct dsi_ctrl {
+ 	atomic_t houji_done;
+ 	bool houji_first_tx;
+ 	bool houji_first_timeout;
++	bool houji_first_complete;
++	bool houji_pre_sample;
++	u32 houji_pre_status, houji_pre_int, houji_pre_fifo;
+ 
+ 	/* Debug Information */
+ 	struct dentry *debugfs_root;
+diff --git a/msm/dsi/dsi_ctrl_hw_cmn.c b/msm/dsi/dsi_ctrl_hw_cmn.c
+index 6c5b9d0..311ba4a 100644
+--- a/msm/dsi/dsi_ctrl_hw_cmn.c
++++ b/msm/dsi/dsi_ctrl_hw_cmn.c
+@@ -978,8 +978,16 @@ void dsi_ctrl_hw_cmn_kickoff_command(struct dsi_ctrl_hw *ctrl_hw,
+ 	/* wait for writes to complete before kick off */
+ 	wmb();
+ 
+-	if (!(flags & DSI_CTRL_HW_CMD_WAIT_FOR_TRIGGER))
++	if (!(flags & DSI_CTRL_HW_CMD_WAIT_FOR_TRIGGER)) {
++		/* Log later, outside the trigger sequence. */
++		if (!ctrl->houji_first_tx) {
++			ctrl->houji_pre_status = DSI_R32(ctrl_hw, DSI_STATUS);
++			ctrl->houji_pre_int = DSI_R32(ctrl_hw, DSI_INT_CTRL);
++			ctrl->houji_pre_fifo = DSI_R32(ctrl_hw, DSI_FIFO_STATUS);
++			ctrl->houji_pre_sample = true;
++		}
+ 		DSI_W32(ctrl_hw, DSI_CMD_MODE_DMA_SW_TRIGGER, 0x1);
++	}
+ 
+ 	SDE_EVT32(ctrl_hw->index, cmd->length, flags);
+ }

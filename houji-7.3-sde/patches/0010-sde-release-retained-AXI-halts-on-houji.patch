@@ -1,0 +1,347 @@
+Subject: [PATCH] drm/msm: release retained AXI halts before restoring display clients
+
+The PHY keeps MDSS powered across the initial KMS runtime suspend.
+Track only our own changes to CLKON, HALT and QACTIVE on houji.
+Check both request and acknowledgement under the VBIF mutex. Poll
+for at most 4 ms per direction. Restore the bus before IRQ and CRTC
+state, preserve unmatched requests, and log the first power cycle.
+Handle failed power event registrations before teardown.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index 7ce91f2..9429da4 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -5595,6 +5595,11 @@ static void sde_crtc_enable(struct drm_crtc *crtc,
+ 		SDE_POWER_EVENT_POST_ENABLE | SDE_POWER_EVENT_POST_DISABLE |
+ 		SDE_POWER_EVENT_PRE_DISABLE | SDE_POWER_EVENT_MMRM_CALLBACK,
+ 		sde_crtc_handle_power_event, crtc, sde_crtc->name);
++	if (IS_ERR(sde_crtc->power_event)) {
++		SDE_ERROR("CRTC power callback registration failed: %ld\n",
++				PTR_ERR(sde_crtc->power_event));
++		sde_crtc->power_event = NULL;
++	}
+ 
+ 	/* Enable ESD thread */
+ 	for (i = 0; i < cstate->num_connectors; i++) {
+diff --git a/msm/sde/sde_hw_uidle.c b/msm/sde/sde_hw_uidle.c
+index bfa6921..d8ef5fc 100644
+--- a/msm/sde/sde_hw_uidle.c
++++ b/msm/sde/sde_hw_uidle.c
+@@ -203,6 +203,35 @@ static void sde_hw_uilde_active_override(struct sde_hw_uidle *uidle,
+ 	SDE_REG_WRITE(c, UIDLE_QACTIVE_HF_OVERRIDE, reg_val);
+ }
+ 
++/* Paired under phandle_lock. Preserve an existing QACTIVE override. */
++void sde_hw_uidle_houji_power(struct sde_hw_uidle *uidle, bool suspend)
++{
++	struct sde_hw_blk_reg_map *c;
++	u32 val, mask = BIT(0) | BIT(31);
++
++	if (!uidle || !uidle->ops.active_override_enable ||
++	    (!suspend && !uidle->houji_qactive_owned))
++		return;
++
++	c = &uidle->hw;
++	val = SDE_REG_READ(c, UIDLE_QACTIVE_HF_OVERRIDE);
++	if (suspend) {
++		if (!uidle->houji_qactive_owned) {
++			if (val & BIT(31))
++				return;
++			uidle->houji_qactive_saved = val & mask;
++			uidle->houji_qactive_owned = true;
++		}
++		SDE_REG_WRITE(c, UIDLE_QACTIVE_HF_OVERRIDE, val | mask);
++	} else {
++		if ((val & mask) == mask)
++			SDE_REG_WRITE(c, UIDLE_QACTIVE_HF_OVERRIDE,
++				(val & ~mask) | uidle->houji_qactive_saved);
++		uidle->houji_qactive_owned = false;
++	}
++	wmb();
++}
++
+ static void sde_hw_uidle_fal10_override(struct sde_hw_uidle *uidle,
+ 		bool enable)
+ {
+diff --git a/msm/sde/sde_hw_uidle.h b/msm/sde/sde_hw_uidle.h
+index 5c51949..a3949c5 100644
+--- a/msm/sde/sde_hw_uidle.h
++++ b/msm/sde/sde_hw_uidle.h
+@@ -144,8 +144,12 @@ struct sde_hw_uidle {
+ 	struct mutex uidle_lock;
+ 
+ 	enum sde_uidle idx;
++	u32 houji_qactive_saved;
++	bool houji_qactive_owned;
+ };
+ 
++void sde_hw_uidle_houji_power(struct sde_hw_uidle *uidle, bool suspend);
++
+ struct sde_hw_uidle *sde_hw_uidle_init(enum sde_uidle idx,
+ 		void __iomem *addr, unsigned long len,
+ 		struct sde_mdss_cfg *m);
+diff --git a/msm/sde/sde_hw_vbif.c b/msm/sde/sde_hw_vbif.c
+index 82ae355..b4df0d8 100644
+--- a/msm/sde/sde_hw_vbif.c
++++ b/msm/sde/sde_hw_vbif.c
+@@ -205,6 +205,69 @@ static int sde_hw_get_axi_halt_status(struct sde_hw_vbif *vbif)
+ 			100, 4000, false, c, VBIF_AXI_HALT_CTRL1);
+ }
+ 
++/*
++ * The independent DSI PHY vote can keep MDSS powered while the KMS
++ * device runtime-suspends. Do not depend on collapse to drop AXI HALT.
++ * Caller serializes both directions with vbif->mutex, with clocks on.
++ */
++int sde_hw_vbif_houji_power(struct sde_hw_vbif *vbif, bool suspend)
++{
++	struct sde_hw_blk_reg_map *c = &vbif->hw;
++	u32 req, ack, clk, val, after;
++	int rc;
++
++	if (!suspend && !vbif->houji_halt_owned)
++		return 0;
++
++	req = SDE_REG_READ(c, VBIF_AXI_HALT_CTRL0);
++	ack = SDE_REG_READ(c, VBIF_AXI_HALT_CTRL1);
++	clk = SDE_REG_READ(c, VBIF_CLKON);
++	if (suspend) {
++		if (!vbif->houji_halt_owned) {
++			/* Do not take over somebody else's halt or transition. */
++			if ((req | ack) & BIT(0)) {
++				pr_err_ratelimited("HOUJI-VBIF: %d busy req=%#x ack=%#x clk=%#x\n",
++					vbif->idx, req, ack, clk);
++				return -EBUSY;
++			}
++			vbif->houji_clk_owned = !(clk & BIT(0));
++			vbif->houji_halt_owned = true;
++		}
++		SDE_REG_WRITE(c, VBIF_CLKON, clk | BIT(0));
++		SDE_REG_WRITE(c, VBIF_AXI_HALT_CTRL0, req | BIT(0));
++		wmb();
++	} else if (req & BIT(0)) {
++		SDE_REG_WRITE(c, VBIF_AXI_HALT_CTRL0, req & ~BIT(0));
++		wmb();
++	}
++
++	rc = read_poll_timeout(sde_reg_read, val, !!(val & BIT(0)) == suspend,
++			100, 4000, false, c, VBIF_AXI_HALT_CTRL1);
++	after = SDE_REG_READ(c, VBIF_AXI_HALT_CTRL0);
++	if (!rc && !!(after & BIT(0)) != suspend)
++		rc = -EIO;
++
++	if (!suspend && !rc) {
++		if (vbif->houji_clk_owned && (clk & BIT(0))) {
++			SDE_REG_WRITE(c, VBIF_CLKON, clk & ~BIT(0));
++			wmb();
++		}
++		vbif->houji_clk_owned = false;
++		vbif->houji_halt_owned = false;
++	}
++	if (!vbif->houji_traced) {
++		pr_info("HOUJI-VBIF: %d %s req=%#x ack=%#x clk=%#x -> req=%#x ack=%#x clk=%#x rc=%d\n",
++			vbif->idx, suspend ? "suspend" : "resume", req, ack, clk,
++			after, val, SDE_REG_READ(c, VBIF_CLKON), rc);
++		if (!suspend)
++			vbif->houji_traced = true;
++	}
++	if (rc)
++		pr_err_ratelimited("HOUJI-VBIF: %d suspend=%d req=%#x ack=%#x rc=%d\n",
++				vbif->idx, suspend, after, val, rc);
++	return rc;
++}
++
+ static void sde_hw_set_qos_remap(struct sde_hw_vbif *vbif,
+ 		u32 xin_id, u32 level, u32 rp_remap, u32 lvl_remap)
+ {
+diff --git a/msm/sde/sde_hw_vbif.h b/msm/sde/sde_hw_vbif.h
+index 2af8f1a..b80afa2 100644
+--- a/msm/sde/sde_hw_vbif.h
++++ b/msm/sde/sde_hw_vbif.h
+@@ -124,8 +124,14 @@ struct sde_hw_vbif {
+ 	 * must be take by client before using any ops
+ 	 */
+ 	struct mutex mutex;
++	/* Protected by mutex across the matching power events. */
++	bool houji_halt_owned;
++	bool houji_clk_owned;
++	bool houji_traced;
+ };
+ 
++int sde_hw_vbif_houji_power(struct sde_hw_vbif *vbif, bool suspend);
++
+ struct sde_vbif_clk_ops {
+ 	/**
+ 	 * setup_clk_force_ctrl - set clock force control
+diff --git a/msm/sde/sde_kms.c b/msm/sde/sde_kms.c
+index 304c470..01c0955 100644
+--- a/msm/sde/sde_kms.c
++++ b/msm/sde/sde_kms.c
+@@ -2384,12 +2384,21 @@ static int sde_kms_postinit(struct msm_kms *kms)
+ 	 * Handle (re)initializations during power enable, the sde power
+ 	 * event call has to be after drm_irq_install to handle irq update.
+ 	 */
+-	sde_kms_handle_power_event(SDE_POWER_EVENT_POST_ENABLE, sde_kms);
++	priv->phandle.houji_retention = of_machine_is_compatible("xiaomi,houji");
+ 	sde_kms->power_event = sde_power_handle_register_event(&priv->phandle,
+ 			SDE_POWER_EVENT_POST_ENABLE |
+ 			SDE_POWER_EVENT_PRE_DISABLE,
+ 			sde_kms_handle_power_event, sde_kms, "kms");
++	if (IS_ERR(sde_kms->power_event)) {
++		rc = PTR_ERR(sde_kms->power_event);
++		sde_kms->power_event = NULL;
++		if (!sde_kms->splash_data.num_splash_displays)
++			pm_runtime_put_sync(sde_kms->dev->dev);
++		return rc;
++	}
+ 
++	/* Keep IRQ_NOAUTOEN in effect until the matching suspend is installed. */
++	sde_kms_handle_power_event(SDE_POWER_EVENT_POST_ENABLE, sde_kms);
+ 	if (sde_kms->splash_data.num_splash_displays) {
+ 		SDE_DEBUG("Skipping MDP Resources disable\n");
+ 	} else {
+@@ -4627,16 +4636,31 @@ static void sde_kms_irq_affinity_release(struct kref *ref) {}
+ static void sde_kms_handle_power_event(u32 event_type, void *usr)
+ {
+ 	struct sde_kms *sde_kms = usr;
++	struct msm_drm_private *priv;
+ 	struct msm_kms *msm_kms;
++	int rc;
+ 
+-	msm_kms = &sde_kms->base;
+ 	if (!sde_kms)
+ 		return;
++	msm_kms = &sde_kms->base;
++	priv = sde_kms->dev->dev_private;
+ 
+ 	SDE_DEBUG("event_type:%d\n", event_type);
+ 	SDE_EVT32_VERBOSE(event_type);
+ 
+ 	if (event_type == SDE_POWER_EVENT_POST_ENABLE) {
++		if (sde_kms->houji_bus_suspended && !sde_in_trusted_vm(sde_kms)) {
++			rc = sde_vbif_houji_power(sde_kms, false);
++			if (rc) {
++				/* Keep the override and ownership for a later retry.
++				 * The IRQ disable depth must still be balanced.
++				 */
++				SDE_ERROR("houji VBIF resume failed: %d\n", rc);
++			} else {
++				sde_hw_uidle_houji_power(sde_kms->hw_uidle, false);
++				sde_kms->houji_bus_suspended = false;
++			}
++		}
+ 		sde_irq_update(msm_kms, true);
+ 		sde_kms->first_kickoff = true;
+ 
+@@ -4659,6 +4683,17 @@ static void sde_kms_handle_power_event(u32 event_type, void *usr)
+ 		if (sde_in_trusted_vm(sde_kms))
+ 			return;
+ 
++		if (priv->phandle.houji_retention) {
++			if (!sde_kms_is_vbif_operation_allowed(sde_kms) ||
++			    test_bit(SDE_FEATURE_EMULATED_ENV, sde_kms->catalog->features))
++				return;
++			sde_hw_uidle_houji_power(sde_kms->hw_uidle, true);
++			sde_kms->houji_bus_suspended = true;
++			rc = sde_vbif_houji_power(sde_kms, true);
++			if (rc)
++				SDE_ERROR("houji VBIF suspend failed: %d\n", rc);
++			return;
++		}
+ 		_sde_kms_active_override(sde_kms, true);
+ 		sde_vbif_axi_halt_request(sde_kms);
+ 	}
+diff --git a/msm/sde/sde_kms.h b/msm/sde/sde_kms.h
+index dd5a600..a01c7d9 100644
+--- a/msm/sde/sde_kms.h
++++ b/msm/sde/sde_kms.h
+@@ -308,6 +308,7 @@ struct sde_kms {
+ 	struct mutex secure_transition_lock;
+ 
+ 	bool first_kickoff;
++	bool houji_bus_suspended;
+ 	bool qdss_enabled;
+ 	bool pm_suspend_clk_dump;
+ 
+diff --git a/msm/sde/sde_vbif.c b/msm/sde/sde_vbif.c
+index 5a115db..f28742a 100644
+--- a/msm/sde/sde_vbif.c
++++ b/msm/sde/sde_vbif.c
+@@ -670,6 +670,28 @@ void sde_vbif_axi_halt_request(struct sde_kms *sde_kms)
+ 	}
+ }
+ 
++int sde_vbif_houji_power(struct sde_kms *sde_kms, bool suspend)
++{
++	struct sde_hw_vbif *vbif;
++	int i, rc, first_error = 0;
++
++	if (!sde_kms_is_vbif_operation_allowed(sde_kms) ||
++	    test_bit(SDE_FEATURE_EMULATED_ENV, sde_kms->catalog->features))
++		return -EACCES;
++
++	for (i = 0; i < ARRAY_SIZE(sde_kms->hw_vbif); i++) {
++		vbif = sde_kms->hw_vbif[i];
++		if (!vbif || !vbif->cap || !vbif->ops.set_axi_halt)
++			continue;
++		mutex_lock(&vbif->mutex);
++		rc = sde_hw_vbif_houji_power(vbif, suspend);
++		mutex_unlock(&vbif->mutex);
++		if (rc && !first_error)
++			first_error = rc;
++	}
++	return first_error;
++}
++
+ int sde_vbif_halt_xin_mask(struct sde_kms *sde_kms, u32 xin_id_mask,
+ 				bool halt)
+ {
+diff --git a/msm/sde/sde_vbif.h b/msm/sde/sde_vbif.h
+index 0fedd64..7bd8c7b 100644
+--- a/msm/sde/sde_vbif.h
++++ b/msm/sde/sde_vbif.h
+@@ -134,6 +134,7 @@ void sde_vbif_init_memtypes(struct sde_kms *sde_kms);
+  * @sde_kms:	SDE handler
+  */
+ void sde_vbif_axi_halt_request(struct sde_kms *sde_kms);
++int sde_vbif_houji_power(struct sde_kms *sde_kms, bool suspend);
+ 
+ /**
+  * sde_vbif_halt_xin_mask - halts/unhalts all the xin clients present in
+diff --git a/msm/sde_power_handle.c b/msm/sde_power_handle.c
+index 4e7cd3f..0fdfd8b 100644
+--- a/msm/sde_power_handle.c
++++ b/msm/sde_power_handle.c
+@@ -52,6 +52,18 @@ static int sde_power_event_trigger_locked(struct sde_power_handle *phandle,
+ 	int ret = -EPERM;
+ 
+ 	phandle->last_event_handled = event_type;
++	/* KMS registers before CRTCs, list_add puts it last. Restore the
++	 * bus before the CRTCs, keeping the inverse order for suspend.
++	 */
++	if (phandle->houji_retention && event_type == SDE_POWER_EVENT_POST_ENABLE) {
++		list_for_each_entry_reverse(event, &phandle->event_list, list) {
++			if (event->event_type & event_type) {
++				event->cb_fnc(event_type, event->usr);
++				ret = 0;
++			}
++		}
++		return ret;
++	}
+ 	list_for_each_entry(event, &phandle->event_list, list) {
+ 		if (event->event_type & event_type) {
+ 			event->cb_fnc(event_type, event->usr);
+diff --git a/msm/sde_power_handle.h b/msm/sde_power_handle.h
+index 260d00a..9654225 100644
+--- a/msm/sde_power_handle.h
++++ b/msm/sde_power_handle.h
+@@ -179,6 +179,7 @@ struct sde_power_handle {
+ 	struct sde_power_data_bus_handle data_bus_handle
+ 		[SDE_POWER_HANDLE_DBUS_ID_MAX];
+ 	struct list_head event_list;
++	bool houji_retention;
+ 	u32 last_event_handled;
+ 	struct sde_rsc_client *rsc_client;
+ 	bool rsc_client_init;

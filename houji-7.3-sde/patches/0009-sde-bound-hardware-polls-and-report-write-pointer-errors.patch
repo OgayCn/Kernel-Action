@@ -1,0 +1,99 @@
+Subject: [PATCH] drm/msm: bound SDE register polls and report autorefresh errors
+
+read_poll_timeout() expects timeout_us before sleep_before_read.
+Passing false in the timeout slot leaves a stalled register polling forever.
+Restore the existing per-site time budgets and the immediate first read.
+On a failed INTF or PP autorefresh poll, keep the event trace and propagate
+the error without requesting a debug panic.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/sde/sde_encoder_phys_cmd.c b/msm/sde/sde_encoder_phys_cmd.c
+index 5b9a381..a24e48c 100644
+--- a/msm/sde/sde_encoder_phys_cmd.c
++++ b/msm/sde/sde_encoder_phys_cmd.c
+@@ -990,7 +990,9 @@ static int _sde_encoder_phys_cmd_poll_write_pointer_started(
+ 	if (ret) {
+ 		SDE_EVT32(DRMID(phys_enc->parent), phys_enc->hw_pp->idx - PINGPONG_0,
+ 				phys_enc->hw_intf->idx - INTF_0, timeout_us, ret);
+-		SDE_DBG_DUMP(SDE_DBG_BUILT_IN_ALL, "panic");
++		SDE_ERROR_CMDENC(cmd_enc,
++				"%s autorefresh write pointer poll failed, timeout=%u us rc=%d\n",
++				phys_enc->has_intf_te ? "INTF" : "PP", timeout_us, ret);
+ 	}
+ 
+ end:
+diff --git a/msm/sde/sde_hw_intf.c b/msm/sde/sde_hw_intf.c
+index 4c9cfad..a69aa34 100644
+--- a/msm/sde/sde_hw_intf.c
++++ b/msm/sde/sde_hw_intf.c
+@@ -689,7 +689,7 @@ static int sde_hw_intf_collect_misr(struct sde_hw_intf *intf, bool nonblock,
+ 	if (!nonblock) {
+ 		if (ctrl & MISR_CTRL_ENABLE) {
+ 			rc = read_poll_timeout(sde_reg_read, ctrl, (ctrl & MISR_CTRL_STATUS) > 0,
+-					500, false, 84000, c, INTF_MISR_CTRL);
++					500, 84000, false, c, INTF_MISR_CTRL);
+ 			if (rc)
+ 				return rc;
+ 		} else {
+@@ -844,7 +844,7 @@ static int sde_hw_intf_poll_timeout_wr_ptr(struct sde_hw_intf *intf,
+ 		mask = 0xffff;
+ 
+ 	c = &intf->hw;
+-	return read_poll_timeout(sde_reg_read, val, (val & mask) >= 1, 10, false, timeout_us,
++	return read_poll_timeout(sde_reg_read, val, (val & mask) >= 1, 10, timeout_us, false,
+ 			c, INTF_TEAR_LINE_COUNT);
+ }
+ 
+diff --git a/msm/sde/sde_hw_lm.c b/msm/sde/sde_hw_lm.c
+index 84b4d0d..78b6868 100644
+--- a/msm/sde/sde_hw_lm.c
++++ b/msm/sde/sde_hw_lm.c
+@@ -267,7 +267,7 @@ static int sde_hw_lm_collect_misr(struct sde_hw_mixer *ctx, bool nonblock,
+ 	if (!nonblock) {
+ 		if (ctrl & MISR_CTRL_ENABLE) {
+ 			rc = read_poll_timeout(sde_reg_read, ctrl, (ctrl & MISR_CTRL_STATUS) > 0,
+-					500, false, 84000, c, LM_MISR_CTRL);
++					500, 84000, false, c, LM_MISR_CTRL);
+ 			if (rc)
+ 				return rc;
+ 		} else {
+diff --git a/msm/sde/sde_hw_pingpong.c b/msm/sde/sde_hw_pingpong.c
+index 2652050..daf6c1a 100644
+--- a/msm/sde/sde_hw_pingpong.c
++++ b/msm/sde/sde_hw_pingpong.c
+@@ -256,7 +256,7 @@ static int sde_hw_pp_poll_timeout_wr_ptr(struct sde_hw_pingpong *pp,
+ 
+ 	c = &pp->hw;
+ 	return read_poll_timeout(sde_reg_read, val, (val & 0xffff) >= 1,
+-					10, false, timeout_us, c, PP_LINE_COUNT);
++					10, timeout_us, false, c, PP_LINE_COUNT);
+ }
+ 
+ static void sde_hw_pp_dsc_enable(struct sde_hw_pingpong *pp)
+diff --git a/msm/sde/sde_hw_reg_dma_v1.c b/msm/sde/sde_hw_reg_dma_v1.c
+index 5fd1c69..d6bfc4b 100644
+--- a/msm/sde/sde_hw_reg_dma_v1.c
++++ b/msm/sde/sde_hw_reg_dma_v1.c
+@@ -1412,7 +1412,7 @@ static int last_cmd_v1(struct sde_hw_ctl *ctl, enum sde_reg_dma_queue q,
+ 			kick_off.dma_type, kick_off.op);
+ 	if (mode == REG_DMA_WAIT4_COMP) {
+ 		rc = read_poll_timeout(sde_reg_read, val,
+-				(val & ctl_trigger_done_mask[ctl->idx][q]), 10, false, 20000,
++				(val & ctl_trigger_done_mask[ctl->idx][q]), 10, 20000, false,
+ 				&hw, reg_dma_intr_0_status_offset[ctl->idx][q]);
+ 		if (rc)
+ 			DRM_ERROR("poll wait failed %d val %x mask %x\n",
+diff --git a/msm/sde/sde_hw_vbif.c b/msm/sde/sde_hw_vbif.c
+index 567e8d2..82ae355 100644
+--- a/msm/sde/sde_hw_vbif.c
++++ b/msm/sde/sde_hw_vbif.c
+@@ -202,7 +202,7 @@ static int sde_hw_get_axi_halt_status(struct sde_hw_vbif *vbif)
+ 	int ctrl = 0;
+ 
+ 	return read_poll_timeout(sde_reg_read, ctrl, (ctrl & BIT(0)),
+-			100, false, 4000, c, VBIF_AXI_HALT_CTRL1);
++			100, 4000, false, c, VBIF_AXI_HALT_CTRL1);
+ }
+ 
+ static void sde_hw_set_qos_remap(struct sde_hw_vbif *vbif,

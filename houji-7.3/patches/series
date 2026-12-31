@@ -86,3 +86,4 @@
 0086-drm-msm-mdss-stop-the-interrupt-before-its-domain.patch
 0087-drm-msm-balance-fbdev-and-DSI-TX-pins.patch
 0088-drm-mipi-dsi-avoid-double-managed-detach.patch
+0089-drm-msm-sample-the-first-houji-DSI-completion.patch

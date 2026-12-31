@@ -1,0 +1,70 @@
+Subject: [PATCH] drm/msm: sample the first upstream DSI transfer on houji
+
+Keep the working driver as a reference on the same boot. Sample once after
+the normal completion wait and before dropping clocks. No extra transfers.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index ac1da18..843dee3 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -143,6 +143,7 @@ struct msm_dsi_host {
+ 	const struct msm_dsi_cfg_handler *cfg_hnd;
+ 
+ 	struct completion dma_comp;
++	bool houji_sampled;
+ 	struct completion video_comp;
+ 	struct mutex dev_mutex;
+ 	struct mutex cmd_mutex;
+@@ -1449,6 +1450,42 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
+ 	return 0;
+ }
+ 
++/* Same register names as the SDE snapshot, after our first completion.
++ * Read the live host without sending extra packets or exposing IOVAs.
++ */
++static void houji_dsi_reference(struct msm_dsi_host *msm_host, u64 base, bool done)
++{
++	if (msm_host->houji_sampled || !of_machine_is_compatible("xiaomi,houji"))
++		return;
++
++	msm_host->houji_sampled = true;
++	pr_info("HOUJI-MSM: first-transfer done=%d int=%#x ctrl=%#x status=%#x fifo=%#x\n",
++		done, dsi_read(msm_host, REG_DSI_INTR_CTRL),
++		dsi_read(msm_host, REG_DSI_CTRL), dsi_read(msm_host, REG_DSI_STATUS0),
++		dsi_read(msm_host, REG_DSI_FIFO_STATUS));
++	pr_info("HOUJI-MSM: trig=%#x dma=%#x len=%u addr_matches=%d lane=%#x phy_err=%#x timeout=%#x clk=%#x\n",
++		dsi_read(msm_host, REG_DSI_TRIG_CTRL),
++		dsi_read(msm_host, REG_DSI_CMD_DMA_CTRL),
++		dsi_read(msm_host, REG_DSI_DMA_LEN),
++		dsi_read(msm_host, REG_DSI_DMA_BASE) == base,
++		dsi_read(msm_host, REG_DSI_LANE_STATUS),
++		dsi_read(msm_host, REG_DSI_DLN0_PHY_ERR),
++		dsi_read(msm_host, REG_DSI_TIMEOUT_STATUS),
++		dsi_read(msm_host, REG_DSI_CLK_CTRL));
++	/* The two 6G-only registers are specified relative to the start
++	 * of the physical block. ctrl_base already includes the shift.
++	 */
++	pr_info("HOUJI-MSM: path clk_status=%#x dma_fifo=%#x vbif=%#x\n",
++		dsi_read(msm_host, REG_DSI_CLK_STATUS),
++		dsi_read(msm_host, 0x0050 - DSI_6G_REG_SHIFT),
++		dsi_read(msm_host, 0x01cc - DSI_6G_REG_SHIFT));
++	pr_info("HOUJI-MSM: CCF Hz byte=%lu intf=%lu pixel=%lu esc=%lu\n",
++		clk_get_rate(msm_host->byte_clk),
++		clk_get_rate(msm_host->byte_intf_clk),
++		clk_get_rate(msm_host->pixel_clk),
++		clk_get_rate(msm_host->esc_clk));
++}
++
+ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+ {
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+@@ -1471,6 +1508,7 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+ 	if (triggered) {
+ 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
+ 					msecs_to_jiffies(200));
++		houji_dsi_reference(msm_host, dma_base, ret > 0);
+ 		DBG("ret=%d", ret);
+ 		if (ret == 0)
+ 			ret = -ETIMEDOUT;

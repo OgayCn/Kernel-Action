@@ -28,6 +28,8 @@ cp "$here/dts/$board"-{sde.dts,sde.dtsi,kgsl-sde.dts} "$q/"
 # Replay N3 command lists through the patched C before spending time on the module.
 HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dts "$q/sde"
 HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
+HOSTCC=clang python3 "$here/tests/test-vbif.py" "$s"
+HOSTCC=clang python3 "$here/tests/test-power.py" "$s"
 for dt in "$board"-{sde,kgsl-sde}.dtb; do
   grep -Fq "$dt" "$q/Makefile" || printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$dt" >> "$q/Makefile"
 done

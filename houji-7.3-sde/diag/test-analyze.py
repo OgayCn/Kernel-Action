@@ -36,6 +36,40 @@ UNCERTAIN = "kms_events_with_unresolved_checks"
 
 
 class TestDisplay(unittest.TestCase):
+    def test_retained_and_collapsed_bus(self):
+        evidence = """HOUJI-MSM: first-transfer done=1 int=2 ctrl=0x1f5 status=0 fifo=0
+HOUJI-MSM: trig=0x80001004 dma=0x14 len=8 addr_matches=1 lane=0 phy_err=0 timeout=0 clk=1
+HOUJI-MSM: path clk_status=1 dma_fifo=0 vbif=4
+HOUJI-MSM: CCF Hz byte=1 intf=2 pixel=3 esc=4
+HOUJI-VBIF: 0 suspend req=0 ack=0 clk=0 -> req=0x1 ack=0x1 clk=0x1 rc=0
+HOUJI-VBIF: 0 resume req=0x1 ack=0x1 clk=0x1 -> req=0 ack=0 clk=0 rc=0
+HOUJI-DSI: before-kick status=0 int=2 fifo=0
+HOUJI-DSI: path clk_status=1 dma_fifo=0x110000 vbif=7
+HOUJI-DSI: fetch dma_domain=1 sg_match=1 page_match=-1 mnoc_ib=123 ebi_ib=456 reg_vote=1
+HOUJI-DSI: first-complete irq=42 isr=1 done=1 mask=0 int=0 ctrl=3 status=0 fifo=4
+"""
+        for req in (0, 1):
+            sample = evidence.replace("resume req=0x1 ack=0x1 clk=0x1", f"resume req={req:#x} ack={req:#x} clk={req:#x}")
+            s = signals(REPORT + sample)
+            self.assertEqual(s["trace_checks"], [])
+            t = dict(s["trace"])
+            self.assertEqual(t["VBIF resume"]["pre_ack"], req)
+            self.assertEqual(t["VBIF resume"]["ack"], 0)
+            self.assertEqual(t["MSM trig"]["len"], 8)
+            self.assertEqual(t["fetch"]["page_match"], -1)
+        for old, new, flag in [("page_match=-1", "page_match=0", "page_match_zero"),
+                               ("done=1 int=2", "done=0 int=2", "upstream_not_completed"),
+                               ("-> req=0 ack=0", "-> req=0 ack=0x1", "vbif_state_mismatch")]:
+            self.assertIn(flag, signals(REPORT + evidence.replace(old, new))["trace_checks"])
+
+    def test_bus_faults_preclude_pass(self):
+        for fault in ("houji VBIF suspend failed: -16", "houji VBIF resume failed: -110",
+                      "HOUJI-VBIF: 0 busy req=0x1 ack=0 clk=0",
+                      "HOUJI-VBIF: 0 resume req=0x1 ack=0x1 clk=0x1 -> req=0 ack=0x1 clk=0x1 rc=-110"):
+            s = signals(REPORT + fault)
+            self.assertEqual(s["stage"], "command_or_link_error")
+            self.assertIn("vbif", s["errors"])
+
     def export(self, report=REPORT, state=DONE, extra=None):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

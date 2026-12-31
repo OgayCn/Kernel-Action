@@ -16,6 +16,14 @@ import sys
 # Only emit known tags, register fields and warning labels. Never copy a path,
 # arbitrary kernel text, task name, panel serial, address or packet payload.
 FIELDS = {
+    "before-kick": "status int fifo",
+    "first-complete": "irq isr done mask int ctrl status fifo",
+    "path": "clk_status dma_fifo vbif",
+    "fetch": "dma_domain sg_match page_match mnoc_ib ebi_ib reg_vote",
+    "MSM first-transfer": "done int ctrl status fifo",
+    "MSM CCF Hz": "byte intf pixel esc",
+    "MSM path": "clk_status dma_fifo vbif",
+    "MSM trig": "trig dma len addr_matches lane phy_err timeout clk",
     "first-kick": "irq isr done mask int ctrl status fifo",
     "first-timeout": "irq isr done mask int ctrl status fifo",
     "first ISR": "status errors",
@@ -28,6 +36,9 @@ FIELDS = {
 }
 WARNING_SITES = {"update_lru", "devm_mipi_dsi_detach", "__setup_irq"}
 FAULTS = {
+    "vbif": r"houji VBIF (?:resume|suspend) failed|HOUJI-VBIF: [0-9]+ (?:busy |.*\brc=-[1-9])",
+    "power_event": r"CRTC power callback registration failed|kms post init failed",
+    "autorefresh": r"autorefresh write pointer poll failed",
     "panic_or_oops": r"Kernel panic|Unable to handle kernel|\bOops:|\bBUG:|CFI failure",
     "reset_gpio": r"panel-xiaomi-n3: Failed to get reset GPIO",
     "iommu": r"(?i)(?:smmu|iommu).*?(?:translation fault|unhandled context fault|trigger dump|context fault|permission fault)",
@@ -40,7 +51,12 @@ FAULTS = {
     "panel_dead": r"esd check failed report PANEL_DEAD",
     "commit": r"wait for commit done failed",
 }
-LINK_ERRORS = {"dma_timeout", "mapping", "pll", "missed_irq", "iommu", "wait_timeout"}
+LINK_ERRORS = {"dma_timeout", "mapping", "pll", "missed_irq", "iommu", "wait_timeout", "vbif"}
+VBIF = re.compile(
+    r"HOUJI-VBIF: ([0-9]{1,3}) (suspend|resume) "
+    + r"req=(0x[\da-f]{1,8}|0) ack=(0x[\da-f]{1,8}|0) clk=(0x[\da-f]{1,8}|0) -> "
+    + r"req=(0x[\da-f]{1,8}|0) ack=(0x[\da-f]{1,8}|0) clk=(0x[\da-f]{1,8}|0) rc=(-?\d{1,6})\b"
+)
 FLIPS = re.compile(r"KMS-TEST: (\d{1,9}) flips in (\d{1,6}\.\d{1,3}) s, vblank counter moved by (-?\d{1,10})\b")
 CARD = re.compile(r"KMS-TEST: /dev/dri/card[0-9]+ is msm_drm\b")
 START = "display test START"
@@ -52,10 +68,25 @@ def trace_records(dmesg):
     records = []
     checks = set()
     for line in dmesg.splitlines():
-        if "HOUJI-DSI:" not in line:
+        if "HOUJI-VBIF:" in line:
+            sample = VBIF.search(line)
+            if sample and len(records) < 32:
+                before, after = ("pre_req", "pre_ack", "pre_clk"), ("req", "ack", "clk")
+                values = dict(zip(before + after + ("rc",), (int(x, 0) for x in sample.groups()[2:])))
+                values["port"] = int(sample[1])
+                records.append(["VBIF " + sample[2], values])
+                if any((values[key] & 1) != (sample[2] == "suspend") for key in ("req", "ack")):
+                    checks.add("vbif_state_mismatch")
+            elif not sample:
+                checks.add("unparsed_vbif")
             continue
-        record = line.split("HOUJI-DSI:", 1)[1].strip()
-        tag = next((name for name in FIELDS if record.startswith(name + ("=" if name == "trig" else " "))), None)
+        if "HOUJI-MSM:" in line:
+            record = "MSM " + line.split("HOUJI-MSM:", 1)[1].strip()
+        elif "HOUJI-DSI:" in line:
+            record = line.split("HOUJI-DSI:", 1)[1].strip()
+        else:
+            continue
+        tag = next((name for name in FIELDS if record.startswith(name + ("=" if name.endswith("trig") else " "))), None)
         if not tag:
             continue
         fields = FIELDS[tag].split()
@@ -65,6 +96,12 @@ def trace_records(dmesg):
                 data[key] = int(value, 16 if value.startswith("0x") else 10)
         if len(data) != len(fields):
             checks.add("incomplete_record")
+        if tag == "MSM first-transfer" and not data.get("done"):
+            checks.add("upstream_not_completed")
+        if tag == "fetch":
+            for key in ("dma_domain", "sg_match", "page_match"):
+                if data.get(key) == 0:
+                    checks.add(key + "_zero")
         if len(records) < 32:
             records.append([tag, data])
         else:
@@ -80,7 +117,9 @@ def trace_records(dmesg):
         if data.get("irq", 0) < 0:
             checks.add("invalid_irq")
     tags = {t for t, _ in records}
-    if records and not {"first packet", "first-kick", "trig", "CCF Hz", "first ISR", "parent routed DSI0"} <= tags:
+    if tags and not all(t.startswith("MSM ") for t in tags) and not {
+        "first packet", "first-kick", "trig", "CCF Hz", "first ISR", "parent routed DSI0"
+    } <= tags:
         checks.add("incomplete_trace")
     if len({d["irq"] for _, d in records if "irq" in d}) > 1:
         checks.add("irq_mismatch")

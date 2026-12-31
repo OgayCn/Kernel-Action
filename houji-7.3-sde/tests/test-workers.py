@@ -35,7 +35,7 @@ def run(name, items):
         code = "\n".join(fragment(path, fn) for path, fn in items)
         (Path(tmp) / f"{name}.inc").write_text(code, encoding="utf-8")
         subprocess.run([*shlex.split(os.getenv("HOSTCC", "cc")), "-std=gnu11", "-O1",
-                        "-Wall", "-Werror", "-Wno-unused-variable", "-I", tmp,
+                        "-Wall", "-Werror", "-UNDEBUG", "-Wno-unused-variable", "-I", tmp,
                         str(Path(__file__).with_name(name + ".c")), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 
