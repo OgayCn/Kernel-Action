@@ -45,7 +45,7 @@ report() {
     echo "=== wifi firmware files"; ls -l /modem/image/kiwi 2>/dev/null
     echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
     [ -n "$gpu" ] && { echo "=== gpu test"; cat /tmp/gpu.txt; }
-    echo "=== display drivers"; ls -l /dev/dri /sys/class/drm 2>&1; for d in msm-mdss msm_dpu msm_dsi msm_dsi_phy msm_drm msm-dsi-display; do [ -d /sys/bus/platform/drivers/$d ] && echo "$d: $(cd /sys/bus/platform/drivers/$d; for i in *; do [ -L "$i" ] && [ "$i" != module ] && echo "$i"; done | tr '\n' ' ')"; done
+    echo "=== display drivers"; ls -l /dev/dri /sys/class/drm 2>&1; for d in msm-mdss msm_dpu msm_dsi msm_dsi_phy msm_drm msm-dsi-display drm_dsi_ctrl dsi_phy msmdrm_smmu; do [ -d /sys/bus/platform/drivers/$d ] && echo "$d: $(cd /sys/bus/platform/drivers/$d; for i in *; do [ -L "$i" ] && [ "$i" != module ] && echo "$i"; done | tr '\n' ' ')"; done
     echo "=== iomem"; cat /proc/iomem
     echo "=== regulators"; cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
     echo "=== pstore"; ls -l /sys/fs/pstore 2>/dev/null

@@ -29,6 +29,7 @@ gpu_state() {
 }
 console_off() { echo 0 >$1/bind; [ "$(cat $1/bind)" = 0 ]; }
 release_display() { # 让自带驱动关屏并交出硬件
+    ls /dev/dri/card* >/dev/null 2>&1 || { mark "the upstream display driver did not start, not touching it"; return 1; }
     for v in /sys/class/vtconsole/vtcon*; do grep -q 'frame buffer' $v/name && { mark "unbinding the text console"; limited 10 console_off $v; case $? in 0) ;; 124) hang "the text console"; return 1;; *) mark "the text console is still bound"; return 1;; esac; }; done
     d=ae00000.display-subsystem; p=/sys/bus/platform/drivers/msm-mdss
     [ -e $p/$d ] || { mark "$d is not bound to msm-mdss"; ls /sys/bus/platform/drivers/msm-mdss >>$G 2>&1; return 1; }

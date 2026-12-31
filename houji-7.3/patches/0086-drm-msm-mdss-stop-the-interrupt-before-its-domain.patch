@@ -1,0 +1,44 @@
+Subject: [PATCH] drm/msm/mdss: stop the interrupt before what it uses goes away
+
+On removal the clocks were stopped and the irq domain was freed while the
+chained handler was still installed, and its data was cleared before a running
+handler had finished. Remove the handler first and wait. synchronize_irq()
+does not see chained handlers, a grace period covers every hardirq.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/gpu/drm/msm/msm_mdss.c b/drivers/gpu/drm/msm/msm_mdss.c
+index 9087c4b290dba55822dbbce3b14d868e9f5790a7..fd4bb1cf2020255053024fe72f48384356af52e1 100644
+--- a/drivers/gpu/drm/msm/msm_mdss.c
++++ b/drivers/gpu/drm/msm/msm_mdss.c
+@@ -14,6 +14,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/rcupdate.h>
+ #include <linux/reset.h>
+ 
+ #include <linux/soc/qcom/ubwc.h>
+@@ -298,12 +299,20 @@ static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
+ 	struct platform_device *pdev = to_platform_device(msm_mdss->dev);
+ 	int irq;
+ 
++	/*
++	 * The handler uses its data, the registers and the domain. Remove only
++	 * the handler, wait for a running one, then take the rest away. Chained
++	 * handlers are not marked in progress, but run in hardirq context.
++	 */
++	irq = platform_get_irq(pdev, 0);
++	irq_set_chained_handler(irq, NULL);
++	synchronize_rcu();
++	irq_set_handler_data(irq, NULL);
++
+ 	pm_runtime_suspend(msm_mdss->dev);
+ 	pm_runtime_disable(msm_mdss->dev);
+ 	irq_domain_remove(msm_mdss->irq_controller.domain);
+ 	msm_mdss->irq_controller.domain = NULL;
+-	irq = platform_get_irq(pdev, 0);
+-	irq_set_chained_handler_and_data(irq, NULL, NULL);
+ }
+ 
+ static int msm_mdss_reset(struct device *dev)

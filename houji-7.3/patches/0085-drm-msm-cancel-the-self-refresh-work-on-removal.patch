@@ -1,0 +1,48 @@
+Subject: [PATCH] drm/msm: cancel the self refresh work when the display goes away
+
+dpu_crtc_init() sets up the self refresh helper, but nothing ever cleans it
+up. Unbinding the driver turns the panel off with a commit, which may queue
+the helper's delayed work. It then runs on a freed device:
+
+  Unable to handle kernel NULL pointer dereference
+  pc : drm_atomic_commit_alloc
+  lr : drm_self_refresh_helper_entry_work
+
+rockchip cleans the helper up when it destroys a crtc. Here the crtcs are
+managed by DRM and outlive the kms, so do it before the kms is torn down.
+
+Seen on a Xiaomi 14 when the display was handed to another driver.
+
+Origin: new for android18-7.3-lts
+---
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+index e5d0ea62944847074c39eac9580914b55455a02e..90d0307b8592374e9fcd10d1ab8cf6dfc79a8861 100644
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -12,6 +12,7 @@
+ 
+ #include <drm/drm_drv.h>
+ #include <drm/drm_mode_config.h>
++#include <drm/drm_self_refresh_helper.h>
+ #include <drm/drm_vblank.h>
+ #include <drm/clients/drm_client_setup.h>
+ 
+@@ -231,10 +232,18 @@ void msm_drm_kms_uninit(struct device *dev)
+ 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+ 	struct drm_device *ddev = priv->dev;
+ 	struct msm_kms *kms = priv->kms;
++	struct drm_crtc *crtc;
+ 	int i;
+ 
+ 	BUG_ON(!kms);
+ 
++	/*
++	 * Nothing commits any more, but the last commit may have queued the
++	 * delayed self refresh work. Cancel it while the device still exists.
++	 */
++	drm_for_each_crtc(crtc, ddev)
++		drm_self_refresh_helper_cleanup(crtc);
++
+ 	/* We must cancel and cleanup any pending vblank enable/disable
+ 	 * work before msm_irq_uninstall() to avoid work re-enabling an
+ 	 * irq after uninstall has disabled it.
