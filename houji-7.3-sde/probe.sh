@@ -48,4 +48,9 @@ echo "== 不重复的错误 $(wc -l < "$out/errors.txt") 处。缺失的头文�
 cut -d: -f1 "$out/errors.txt" | sort | uniq -c | sort -rn > "$out/errors-by-file.txt"; sed -n '1,60p' "$out/errors-by-file.txt"
 sed -E 's/^[^:]+:[0-9]+:[0-9]+: (fatal )?error: //' "$out/errors.txt" | sort | uniq -c | sort -rn > "$out/errors-by-kind.txt"; sed -n '1,150p' "$out/errors-by-kind.txt"
 echo '== 其他失败（链接、modpost、make）'; grep -E 'ERROR: modpost|undefined!|ld\.lld: error|No rule to make' "$log" | sort -u > "$out/link-errors.txt" || true; wc -l < "$out/link-errors.txt"; sed -n '1,60p' "$out/link-errors.txt"
-if [ "$r" = 0 ] && [ ! -s "$out/link-errors.txt" ]; then echo '全部编译并链接通过'; elif [ "$r" = 0 ]; then echo '全部编译通过，但有未解决的符号，不能使用'; else echo "最后一轮 make 返回 $r。没有全部编译通过时不会进行链接，所以缺失的符号还看不到"; fi
+# 内核树只做了 modules_prepare，没有完整的符号表，所以 modpost 的结论不可靠；列出驱动需要的全部外部符号，另行与完整构建核对
+N=llvm-nm; find "$s" -name '*.o' ! -name '*.mod.o' ! -name 'msm_drm.o' > "$out/objects.txt"
+xargs -r $N -u < "$out/objects.txt" 2>/dev/null | sed -nE 's/^ +U //p' | sort -u > "$w/need"; xargs -r $N --extern-only --defined-only < "$out/objects.txt" 2>/dev/null | awk 'NF==3{print $3}' | sort -u > "$w/have"
+comm -23 "$w/need" "$w/have" > "$out/external-symbols.txt"; n=$(comm -23 <(sort -u "$out/attempted.txt") <(sort -u "$out/ok.txt") | wc -l)
+echo "== 需要内核或其他模块提供的符号 $(wc -l < "$out/external-symbols.txt") 个（见 external-symbols.txt）$([ "$n" = 0 ] || echo "，有 $n 个文件没有编译出来，这份清单不完整")"
+echo "最后一轮 make 返回 $r。链接未核验：这里没有完整内核的符号表，要用 external-symbols.txt 与主构建的 Module.symvers 核对，上面的 modpost 输出不作数"

@@ -1,3 +1,25 @@
+diff --git a/msm/dp/dp_drm.h b/msm/dp/dp_drm.h
+index 6ceb3ab..4cadb57 100644
+--- a/msm/dp/dp_drm.h
++++ b/msm/dp/dp_drm.h
+@@ -96,7 +96,7 @@ int dp_connector_get_modes(struct drm_connector *connector,
+  * Returns: Validity status for specified mode
+  */
+ enum drm_mode_status dp_connector_mode_valid(struct drm_connector *connector,
+-		struct drm_display_mode *mode,
++		const struct drm_display_mode *mode,
+ 		void *display, const struct msm_resource_caps_info *avail_res);
+ 
+ /**
+@@ -224,7 +224,7 @@ static inline int dp_connector_get_modes(struct drm_connector *connector,
+ 
+ static inline enum drm_mode_status dp_connector_mode_valid(
+ 		struct drm_connector *connector,
+-		struct drm_display_mode *mode,
++		const struct drm_display_mode *mode,
+ 		void *display, const struct msm_resource_caps_info *avail_res)
+ {
+ 	return MODE_OK;
 diff --git a/msm/dsi/dsi_ctrl.c b/msm/dsi/dsi_ctrl.c
 index 5274d4e..9c3e62b 100644
 --- a/msm/dsi/dsi_ctrl.c
@@ -32,7 +54,7 @@ index 5274d4e..9c3e62b 100644
  
  static struct platform_driver dsi_ctrl_driver = {
 diff --git a/msm/dsi/dsi_display.c b/msm/dsi/dsi_display.c
-index 6b86dec..298657b 100644
+index 6b86dec..8103bbd 100644
 --- a/msm/dsi/dsi_display.c
 +++ b/msm/dsi/dsi_display.c
 @@ -571,9 +571,10 @@ static int dsi_host_alloc_cmd_tx_buffer(struct dsi_display *display)
@@ -111,6 +133,15 @@ index 6b86dec..298657b 100644
  	}
  
  error:
+@@ -6467,7 +6475,7 @@ static int dsi_display_drm_ext_get_modes(
+ 
+ static enum drm_mode_status dsi_display_drm_ext_mode_valid(
+ 		struct drm_connector *connector,
+-		struct drm_display_mode *mode,
++		const struct drm_display_mode *mode,
+ 		void *disp, const struct msm_resource_caps_info *avail_res)
+ {
+ 	struct dsi_display *display = disp;
 @@ -6776,7 +6784,7 @@ int dsi_display_drm_ext_bridge_init(struct dsi_display *display,
  		struct drm_encoder *encoder, struct drm_connector *connector)
  {
@@ -134,7 +165,7 @@ index 8842ef7..15f4455 100644
  /**
   * dsi_display_get_num_of_displays() - returns number of display devices
 diff --git a/msm/dsi/dsi_drm.c b/msm/dsi/dsi_drm.c
-index 32809d7..09a29e9 100644
+index 32809d7..c2efeb9 100644
 --- a/msm/dsi/dsi_drm.c
 +++ b/msm/dsi/dsi_drm.c
 @@ -173,6 +173,7 @@ static void dsi_convert_to_msm_mode(const struct dsi_display_mode *dsi_mode,
@@ -205,6 +236,15 @@ index 32809d7..09a29e9 100644
  	.mode_set     = dsi_bridge_mode_set,
  };
  
+@@ -1263,7 +1271,7 @@ end:
+ }
+ 
+ enum drm_mode_status dsi_conn_mode_valid(struct drm_connector *connector,
+-		struct drm_display_mode *mode,
++		const struct drm_display_mode *mode,
+ 		void *display, const struct msm_resource_caps_info *avail_res)
+ {
+ 	struct dsi_display_mode dsi_mode;
 @@ -1339,7 +1347,7 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
  	struct msm_display_conn_params *params)
  {
@@ -258,6 +298,19 @@ index 32809d7..09a29e9 100644
  }
  
  static bool is_valid_poms_switch(struct dsi_display_mode *mode_a,
+diff --git a/msm/dsi/dsi_drm.h b/msm/dsi/dsi_drm.h
+index ac73d9b..f9364e9 100644
+--- a/msm/dsi/dsi_drm.h
++++ b/msm/dsi/dsi_drm.h
+@@ -90,7 +90,7 @@ int dsi_conn_get_mode_info(struct drm_connector *connector,
+  * Returns: Validity status for specified mode
+  */
+ enum drm_mode_status dsi_conn_mode_valid(struct drm_connector *connector,
+-		struct drm_display_mode *mode,
++		const struct drm_display_mode *mode,
+ 		void *display, const struct msm_resource_caps_info *avail_res);
+ 
+ /**
 diff --git a/msm/dsi/dsi_panel.c b/msm/dsi/dsi_panel.c
 index 9dbe21e..cac6d30 100755
 --- a/msm/dsi/dsi_panel.c
@@ -556,7 +609,7 @@ index c2cc26e..3c9a66b 100644
  				&sde_cdev_ops);
  	if (IS_ERR_OR_NULL(disp_cdev->cdev)) {
 diff --git a/msm/msm_drv.c b/msm/msm_drv.c
-index adc78e5..03a5038 100644
+index adc78e5..a7cd607 100644
 --- a/msm/msm_drv.c
 +++ b/msm/msm_drv.c
 @@ -74,6 +74,10 @@
@@ -637,6 +690,15 @@ index adc78e5..03a5038 100644
  
  	mutex_lock(&ctx->power_lock);
  	if (ctx->enable_refcnt) {
+@@ -1187,7 +1191,7 @@ static void msm_lastclose(struct drm_device *dev)
+ 	msm_atomic_flush_display_threads(priv);
+ 
+ 	if (priv->fbdev) {
+-		rc = drm_fb_helper_restore_fbdev_mode_unlocked(priv->fbdev);
++		rc = drm_fb_helper_restore_fbdev_mode_unlocked(priv->fbdev, true);
+ 		if (rc)
+ 			DRM_ERROR("restore FBDEV mode failed: %d\n", rc);
+ 	} else if (kms && kms->client.dev) {
 @@ -1207,6 +1211,35 @@ static void msm_lastclose(struct drm_device *dev)
  		kms->funcs->lastclose(kms);
  }
@@ -813,10 +875,18 @@ index ee6a475..7481452 100644
  	ret = drm_framebuffer_init(dev, fb, &msm_framebuffer_funcs);
  	if (ret) {
 diff --git a/msm/msm_gem.c b/msm/msm_gem.c
-index f32585f..58920b5 100644
+index f32585f..30caa6a 100644
 --- a/msm/msm_gem.c
 +++ b/msm/msm_gem.c
-@@ -310,7 +310,7 @@ vm_fault_t msm_gem_fault(struct vm_fault *vmf)
+@@ -21,7 +21,6 @@
+ #include <linux/spinlock.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/dma-buf.h>
+-#include <linux/pfn_t.h>
+ #include <linux/version.h>
+ #include <linux/module.h>
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0))
+@@ -310,7 +309,7 @@ vm_fault_t msm_gem_fault(struct vm_fault *vmf)
  	VERB("Inserting %pK pfn %lx, pa %lx", (void *)vmf->address,
  			pfn, pfn << PAGE_SHIFT);
  
@@ -825,7 +895,7 @@ index f32585f..58920b5 100644
  out_unlock:
  	mutex_unlock(&msm_obj->lock);
  out:
-@@ -788,7 +788,7 @@ int msm_gem_madvise(struct drm_gem_object *obj, unsigned madv)
+@@ -788,7 +787,7 @@ int msm_gem_madvise(struct drm_gem_object *obj, unsigned madv)
  
  	mutex_lock(&msm_obj->lock);
  
@@ -834,7 +904,7 @@ index f32585f..58920b5 100644
  
  	if (msm_obj->madv != __MSM_MADV_PURGED)
  		msm_obj->madv = madv;
-@@ -1385,5 +1385,5 @@ exit:
+@@ -1385,5 +1384,5 @@ exit:
  }
  
  #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
@@ -899,6 +969,32 @@ index a4d87f6..68ba5f8 100644
 -MODULE_IMPORT_NS(DMA_BUF);
 +MODULE_IMPORT_NS("DMA_BUF");
  #endif
+diff --git a/msm/sde/sde_connector.c b/msm/sde/sde_connector.c
+index 3a9cf2e..8b277f9 100644
+--- a/msm/sde/sde_connector.c
++++ b/msm/sde/sde_connector.c
+@@ -2825,7 +2825,7 @@ static int sde_connector_get_modes(struct drm_connector *connector)
+ 
+ static enum drm_mode_status
+ sde_connector_mode_valid(struct drm_connector *connector,
+-		struct drm_display_mode *mode)
++		const struct drm_display_mode *mode)
+ {
+ 	struct sde_connector *c_conn;
+ 	struct msm_resource_caps_info avail_res;
+diff --git a/msm/sde/sde_connector.h b/msm/sde/sde_connector.h
+index a07c13c..c236f05 100644
+--- a/msm/sde/sde_connector.h
++++ b/msm/sde/sde_connector.h
+@@ -108,7 +108,7 @@ struct sde_connector_ops {
+ 	 * Returns: Validity status for specified mode
+ 	 */
+ 	enum drm_mode_status (*mode_valid)(struct drm_connector *connector,
+-			struct drm_display_mode *mode,
++			const struct drm_display_mode *mode,
+ 			void *display,
+ 			const struct msm_resource_caps_info *avail_res);
+ 
 diff --git a/msm/sde/sde_core_irq.c b/msm/sde/sde_core_irq.c
 index cb17596..3bc3484 100644
 --- a/msm/sde/sde_core_irq.c
@@ -1248,6 +1344,19 @@ index 2d88248..3d5dbe8 100644
 +		}
  		cur_crtc = crtc;
  	}
+ 
+diff --git a/msm/sde/sde_rm.c b/msm/sde/sde_rm.c
+index 840443f..608ab13 100644
+--- a/msm/sde/sde_rm.c
++++ b/msm/sde/sde_rm.c
+@@ -1201,7 +1201,7 @@ static bool _sde_rm_check_lm_and_get_connected_blks(
+ 		u32 conn_lm_mask)
+ {
+ 	const struct sde_lm_cfg *lm_cfg = to_sde_hw_mixer(lm->hw)->cap;
+-	const struct sde_pingpong_cfg *pp_cfg;
++	const struct sde_pingpong_cfg *pp_cfg = NULL;
+ 	bool ret, is_conn_primary, is_conn_secondary;
+ 	u32 lm_primary_pref, lm_secondary_pref, cwb_pref, dcwb_pref;
  
 diff --git a/msm/sde/sde_trace.h b/msm/sde/sde_trace.h
 index 6de27a1..42091cb 100644
