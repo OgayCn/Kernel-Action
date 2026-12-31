@@ -84,13 +84,38 @@ display_prepare() {
     state "vendor driver loaded"; [ -z "$hung" ] || return 1
     bound_card "$mdp" >/dev/null || { mark "no vendor display device appeared"; cat /sys/kernel/debug/devices_deferred >>$G; return 1; }
 }
+display_rd_ok() {
+    # Only the current invocation. A rate-limited timeout is also visible in
+    # subsequent cumulative samples. Never infer success from missing dmesg.
+    awk '
+        /HOUJI-SDE: starting kmstest RD_PTR v1$/ { start++ }
+        start && /HOUJI-RD: timeout|HOUJI-FLIP: vblank get failed|HOUJI-RD: .* timeouts=[1-9]/ { bad++ }
+        start && /HOUJI-RD: enc=[0-9]+ n=240 base=[0-9]+ wr=[0-9]+ end=[0-9]+ us=[0-9]+ waits=[0-9]+ max_us=[0-9]+ timeouts=0$/ { done++ }
+        END { exit (start != 1 || done != 1 || bad) }
+    '
+}
+display_wait_kms() {
+    local k="$1" i=0
+    while kill -0 "$k" 2>/dev/null && [ "$i" -lt 60 ]; do
+        if grep -Eq '^KMS-TEST: (PASSED:|HOLD after cadence FAILED$)' /tmp/kms.txt; then
+            # The holder never exits normally. Check once more before success.
+            if grep -q 'FAILED' /tmp/kms.txt || ! kill -0 "$k" 2>/dev/null; then return 1; fi
+            if ! dmesg | display_rd_ok; then
+                mark "RD_PTR evidence missing or timeout FAILED"; return 1
+            fi
+            return 0
+        fi
+        sleep 1; i=$((i+1))
+    done
+    if kill -0 "$k" 2>/dev/null; then kill -9 "$k" 2>/dev/null; hang kmstest; fi
+    return 1
+}
 display_test() {
     display_prepare || return 1
-    mark "starting kmstest"; $H/kmstest >/tmp/kms.txt 2>&1 & k=$!; i=0
-    # 通过后程序会一直保持画面，失败则退出
-    while kill -0 $k 2>/dev/null && ! grep -q 'KMS-TEST: PASSED' /tmp/kms.txt && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
-    # 只判定一次：没有按时通过就先终止、定为失败，再收集日志，迟到的“通过”不算数
-    ok=1; if grep -q 'KMS-TEST: PASSED' /tmp/kms.txt; then ok=0; elif kill -0 $k 2>/dev/null; then kill -9 $k; hang kmstest; fi
+    local ok=0
+    mark "starting kmstest RD_PTR v1"
+    "$H/kmstest" --hold-on-cadence-failure >/tmp/kms.txt 2>&1 &
+    display_wait_kms "$!" || ok=$?
     cat /tmp/kms.txt >>$G
     state "after the test"; [ -z "$hung" ] && return $ok; return 1
 }

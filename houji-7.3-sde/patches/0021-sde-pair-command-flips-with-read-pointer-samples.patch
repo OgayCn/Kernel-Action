@@ -1,0 +1,165 @@
+Subject: [PATCH] drm/sde: pair command page flips with real read-pointer progress
+
+On N3, WR_PTR wakes the commit thread before RD_PTR publishes the
+timestamp and counter on some refreshes. Sampling the encoder again
+at send then still yields the previous pair. B28 repeated 43 pairs
+and crossed two refreshes 44 times over 239 event intervals.
+
+Snapshot the actual master count before CTL_START for DSI page flip
+events. After a successful WR wait, use the existing RD wait queue
+only if the counter has not moved. Bound the wait to 3 ms and report
+a timeout without manufacturing progress or skipping event delivery.
+Keep both WR retire fences and the normal DRM accounting unchanged.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/sde/sde_encoder_phys.h b/msm/sde/sde_encoder_phys.h
+index 26a4fb2..773c168 100644
+--- a/msm/sde/sde_encoder_phys.h
++++ b/msm/sde/sde_encoder_phys.h
+@@ -488,6 +488,10 @@ struct sde_encoder_phys_cmd {
+ 	atomic_t pending_vblank_cnt;
+ 	wait_queue_head_t pending_vblank_wq;
+ 	bool wr_ptr_wait_success;
++	/* Commit-thread state. IRQ paths only publish the existing vsync_cnt. */
++	bool flip_rd_pending;
++	u32 flip_rd_start;
++	u32 flip_rd_samples, flip_rd_waits, flip_rd_timeouts, flip_rd_max_us;
+ 	struct list_head te_timestamp_list;
+ 	struct sde_encoder_phys_cmd_te_timestamp
+ 			te_timestamp[MAX_TE_PROFILE_COUNT];
+diff --git a/msm/sde/sde_encoder_phys_cmd.c b/msm/sde/sde_encoder_phys_cmd.c
+index a24e48c..6332cfb 100644
+--- a/msm/sde/sde_encoder_phys_cmd.c
++++ b/msm/sde/sde_encoder_phys_cmd.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
++#include <drm/drm_vblank.h>
+ #include "sde_encoder_phys.h"
+ #include "sde_hw_interrupts.h"
+ #include "sde_core_irq.h"
+@@ -2141,6 +2142,96 @@ static int _sde_encoder_phys_cmd_handle_wr_ptr_timeout(
+ 	return ret;
+ }
+ 
++/*
++ * The RD callback writes the timestamp and increments vsync_cnt under
++ * enc_spinlock. Take the same lock for the sample, not for any wait or
++ * DRM call. Neither the IRQ callback nor the delayed DRM worker changes.
++ */
++static u32 sde_cmd_rd_sample(struct sde_encoder_phys *phys)
++{
++	unsigned long flags;
++	u32 count;
++
++	spin_lock_irqsave(phys->enc_spinlock, flags);
++	count = atomic_read(&phys->vsync_cnt);
++	spin_unlock_irqrestore(phys->enc_spinlock, flags);
++	return count;
++}
++
++static void sde_cmd_flip_arm(struct sde_encoder_phys_cmd *cmd, u32 auto_frames)
++{
++	struct sde_encoder_phys *phys = &cmd->base;
++	struct drm_crtc *crtc = phys->parent->crtc;
++	struct drm_pending_vblank_event *event;
++	unsigned long flags;
++
++	cmd->flip_rd_pending = false;
++	if (auto_frames || phys->in_clone_mode || !sde_encoder_phys_cmd_is_master(phys) ||
++			!phys->connector || phys->connector->connector_type != DRM_MODE_CONNECTOR_DSI ||
++			!crtc || !crtc->state || !crtc->state->active ||
++			!crtc->dev->vblank_disable_immediate)
++		return;
++
++	/* Event ownership moves out of crtc->state just after kickoff. Do
++	 * not retain the pointer, or pair a fence-only commit with RD_PTR.
++	 */
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	event = crtc->state->event;
++	cmd->flip_rd_pending = event && event->base.file_priv &&
++			event->event.base.type == DRM_EVENT_FLIP_COMPLETE;
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++	if (cmd->flip_rd_pending)
++		cmd->flip_rd_start = sde_cmd_rd_sample(phys);
++}
++
++/*
++ * WR_PTR may wake this thread before RD_PTR from the same tear interrupt
++ * has published the new sample. Wait only for progress past CTL_START's
++ * snapshot. Waiting unconditionally for the next IRQ misses a refresh
++ * whenever RD_PTR is already visible. Do not touch pending_vblank_cnt.
++ */
++static void sde_cmd_flip_pair(struct sde_encoder_phys_cmd *cmd, int rc)
++{
++	struct sde_encoder_phys *phys = &cmd->base;
++	u32 start = cmd->flip_rd_start, wr, end, us = 0, n;
++	ktime_t t;
++	int ret = 0;
++
++	if (!cmd->flip_rd_pending)
++		return;
++	cmd->flip_rd_pending = false;
++	if (rc || !cmd->wr_ptr_wait_success || cmd->autorefresh.cfg.enable)
++		return;
++
++	wr = end = sde_cmd_rd_sample(phys);
++	if (wr == start) {
++		cmd->flip_rd_waits++;
++		t = ktime_get();
++		ret = wait_event_hrtimeout(cmd->pending_vblank_wq,
++				(u32)atomic_read(&phys->vsync_cnt) != start,
++				ms_to_ktime(3));
++		end = sde_cmd_rd_sample(phys);
++		us = ktime_us_delta(ktime_get(), t);
++		if (us > cmd->flip_rd_max_us)
++			cmd->flip_rd_max_us = us;
++	}
++
++	/* The commit already retired. Leave the event and the true sample
++	 * for normal completion even on timeout. An encoder error here
++	 * would reset the display and strand the event.
++	 */
++	n = ++cmd->flip_rd_samples;
++	if (ret || end == start) {
++		cmd->flip_rd_timeouts++;
++		pr_err_ratelimited("HOUJI-RD: timeout enc=%u n=%u base=%u wr=%u end=%u us=%u rc=%d\n",
++				DRMID(phys->parent), n, start, wr, end, us, ret);
++	}
++	if (n && (n <= 4 || (n <= 480 && !(n % 60))))
++		pr_info("HOUJI-RD: enc=%u n=%u base=%u wr=%u end=%u us=%u waits=%u max_us=%u timeouts=%u\n",
++			DRMID(phys->parent), n, start, wr, end, us,
++			cmd->flip_rd_waits, cmd->flip_rd_max_us, cmd->flip_rd_timeouts);
++}
++
+ static int sde_encoder_phys_cmd_wait_for_commit_done(
+ 		struct sde_encoder_phys *phys_enc)
+ {
+@@ -2191,7 +2282,7 @@ static int sde_encoder_phys_cmd_wait_for_commit_done(
+ 	    (!rc && phys_enc->frame_trigger_mode == FRAME_DONE_WAIT_SERIALIZE))
+ 		goto wait_for_idle;
+ 
+-	return rc;
++	goto pair_flip;
+ 
+ wait_for_idle:
+ 	pending_cnt = atomic_read(&phys_enc->pending_kickoff_cnt);
+@@ -2211,6 +2302,8 @@ wait_for_idle:
+ 			sde_encoder_needs_hw_reset(phys_enc->parent);
+ 	}
+ 
++pair_flip:
++	sde_cmd_flip_pair(cmd_enc, rc);
+ 	return rc;
+ }
+ 
+@@ -2429,6 +2522,7 @@ static void sde_encoder_phys_cmd_trigger_start(
+ 
+ 	/* we don't issue CTL_START when using autorefresh */
+ 	frame_cnt = _sde_encoder_phys_cmd_get_autorefresh_property(phys_enc);
++	sde_cmd_flip_arm(cmd_enc, frame_cnt);
+ 	if (frame_cnt) {
+ 		_sde_encoder_phys_cmd_config_autorefresh(phys_enc, frame_cnt);
+ 		atomic_inc(&cmd_enc->autorefresh.kickoff_cnt);

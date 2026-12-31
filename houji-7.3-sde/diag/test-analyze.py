@@ -92,6 +92,25 @@ def combined(rows=BOTH, off=OFF, boot=BOOT):
 
 
 class TestDisplay(unittest.TestCase):
+    def test_command_read_pointer(self):
+        start = "HOUJI-SDE: starting kmstest RD_PTR v1\n"
+        rows = "".join(f"HOUJI-RD: enc=23 n={n} base={n-1} wr={n-1} end={n} us=7 "
+                       f"waits={n} max_us=3566 timeouts=0\n" for n in (1, 2, 3, 4, 60, 120, 180, 240))
+        template = PROTECTION + "=== dmesg\nHOUJI-RD: timeout older\n" + ROUND.replace(
+            "KMS-TEST: 240 flips", start + "INSERT" + "KMS-TEST: 240 flips")
+        result = signals(template.replace("INSERT", rows))
+        self.assertEqual(result["stage"], "kms_events_only", result)
+        self.assertEqual(result["read_pointer"]["waits"], 240)
+        for bad in ("", rows + rows, rows + "HOUJI-RD: timeout\n", rows + start,
+                    rows.replace("timeouts=0", "timeouts=1", 1),
+                    rows.replace("n=240 ", "n=241 "), rows.replace("enc=23", "enc=24", 1),
+                    rows.replace("end=1 ", "end=0 "), rows.replace("waits=2 ", "waits=3 "),
+                    rows.replace("max_us=3566", "max_us=5"),
+                    rows.replace("wr=0 ", "wr=1 "), rows.replace("waits=240", "waits=3")):
+            self.assertNotEqual(signals(template.replace("INSERT", bad))["stage"], "kms_events_only")
+        good = rows.replace("base=0 wr=0", "base=4294967295 wr=4294967295")
+        self.assertEqual(signals(template.replace("INSERT", good))["stage"], "kms_events_only")
+
     def test_combined_prime(self):
         prefix = """KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384
 KMS-TEST: 5 DMABUF allocate

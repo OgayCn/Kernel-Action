@@ -6,6 +6,8 @@
 
 编译时对照 Google 的 `gki_defconfig` 与 [机型配置](houji.config)。日志会列出显式差异，包括把 `CFG80211`、`MAC80211` 和 `RFKILL` 从模块改为内建。配置检查无法验证真机功能。6.1 的厂商模块需要逐项核对接口，并针对当前内核重新编译。
 
+[B28 真机报告](https://github.com/OgayCn/Kernel-Action/issues/9#issuecomment-8255996651)确认白线已连续、颜色正常，但 239 个相邻间隔中仍有 43 个序号和时间戳重复。程序检查失败后退出，随后关屏。B30 在命令屏触发前记录编码器计数。WR 等待返回时若计数没有变化，就等待读指针中断更新，定时器设为 3 毫秒。`HOUJI-RD` 日志的 `wr` 是提交线程在等待返回后读到的值，`us` 含调度时间。保留超时和实际计数，缺少第 240 次采样时不会判为通过。
+
 CI 还用同一套工具链在未打补丁的 Google 源码上运行 `make gki_defconfig`。`houji-kernel` 产物中的 `ci-only/gki.config` 是展开的基线，`ci-only/gki-diff.tsv` 列出它与 `kernel.config` 的差异及其是否来自机型配置。新增 `lost`（功能关闭或缺失）或 `modularized`（内建改为模块）会停止构建。`value` 列出参数变化。唯一例外是 [FONT_AUTOSELECT](https://android.googlesource.com/kernel/common/+/eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7/lib/fonts/Kconfig) 这个默认字体选择条件，它在指定 TER16x32 后自动关闭。CI 要求原有 8×16 字体和新增 16×32 字体同时内建。
 
 同一构建包含多种测试包。只使用 [#9](https://github.com/OgayCn/Kernel-Action/issues/9) 中明确指定的 ZIP，先核对文件名和 SHA-256。几种包的按键功能不同。
@@ -18,6 +20,8 @@ CI 还用同一套工具链在未打补丁的 Google 源码上运行 `make gki_d
 * `state-review.txt` 表示上次测试留有记录。复制所有文件后直接恢复，不要按键。误按一次会解锁并重新出盘，原记录保留在盘上。不要再按。
 * `state-done.txt` 表示测试已结束。即使只有简化报告、缺少状态文件、重启后显示 `review` 或开机就黑屏，也请先复制全部文件到另一个目录，随后恢复。不要再次按键。
 * 独立点屏测试按键后 5 分钟还没有重新出盘，请按下方说明恢复。先检查日志和照片中的隐私信息，原始日志只通过私有渠道提供。
+
+从 B30 开始，独立点屏完成 240 次翻页后即使时序检查失败也会尝试保持最终画面，方便观察残影。最后仍亮屏不代表事件检查通过，需同时核对 `state-done.txt` 和两份报告。
 
 ### 显示与 GPU 联合测试
 

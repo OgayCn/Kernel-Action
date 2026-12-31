@@ -295,6 +295,10 @@ static int wait_command(const sigset_t *set, const struct timespec *ts)
 static void held(void)
 {
 	assert(opened == 1 && allocated == 2 && modeset == 1);
+	if (is("b26") || is("b26-jitter")) {
+		assert(flips == 240 && snapshots == 2 && !waiting);
+		exit(43);
+	}
 	if (dma_case()) {
 		int rounds = prime_case() ? 2 : 1;
 		assert(flips == 240 * rounds && snapshots == 2 * rounds && !pending_flip);

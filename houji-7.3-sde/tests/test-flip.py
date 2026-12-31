@@ -36,11 +36,22 @@ funcs = [(drm, name) for name in ("drm_update_vblank_count", "drm_crtc_vblank_co
 funcs += [(crtc.with_suffix(".h"), "sde_crtc_has_flip_vblank"),
           (kms, "sde_kms_flip_vblank_get"), (kms, "sde_kms_flip_vblank_put"),
           (crtc, "sde_crtc_complete_flip")]
+cmd = msm / "sde/sde_encoder_phys_cmd.c"
+start = function(cmd, "sde_encoder_phys_cmd_trigger_start")
+assert start.index("sde_cmd_flip_arm(") < start.index("sde_encoder_helper_trigger_start(")
+done = function(cmd, "sde_encoder_phys_cmd_wait_for_commit_done")
+assert done.index("_sde_encoder_phys_cmd_wait_for_wr_ptr(") < done.index("goto pair_flip;")
+assert done.index("wait_for_idle:") < done.index("pair_flip:") < done.index("sde_cmd_flip_pair(")
+assert done.count("return rc;") == 1
+rd = function(cmd, "sde_encoder_phys_cmd_te_rd_ptr_irq")
+assert rd.index("handle_vblank_virt(") < rd.index("wake_up_all(&cmd_enc->pending_vblank_wq)")
+pair = [(cmd, name) for name in ("sde_cmd_rd_sample", "sde_cmd_flip_arm", "sde_cmd_flip_pair")]
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
-    (out / "flip.inc").write_text("".join(function(*item) for item in funcs), encoding="utf-8")
-    exe = out / ("flip.exe" if os.name == "nt" else "flip")
-    subprocess.run([*shlex.split(os.getenv("HOSTCC", "cc")), "-std=gnu11", "-O1", "-Wall",
-                    "-Werror", "-UNDEBUG", "-I", tmp, str(Path(__file__).with_name("flip.c")),
-                    "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True, timeout=10)
+    for inc, unit, items in (("flip.inc", "flip", funcs), ("pair.inc", "rd-pair", pair)):
+        (out / inc).write_text("".join(function(*item) for item in items), encoding="utf-8")
+        exe = out / (unit + (".exe" if os.name == "nt" else ""))
+        subprocess.run([*shlex.split(os.getenv("HOSTCC", "cc")), "-std=gnu11", "-O1", "-Wall",
+                        "-Werror", "-UNDEBUG", "-I", tmp, str(Path(__file__).with_name(unit + ".c")),
+                        "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True, timeout=10)

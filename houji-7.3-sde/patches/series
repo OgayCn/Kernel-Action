@@ -18,3 +18,4 @@
 0018-sde-balance-scanout-mappings.patch
 0019-msm-use-write-combining-for-dumb-scanout.patch
 0020-sde-hold-vblank-accounting-until-flip-completion.patch
+0021-sde-pair-command-flips-with-read-pointer-samples.patch

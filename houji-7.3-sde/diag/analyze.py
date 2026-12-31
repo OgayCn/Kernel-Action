@@ -339,6 +339,37 @@ def coexist(pre, dmesg, checks, counts):
     return data, complete, duplicate
 
 
+RD_MARK = "starting kmstest RD_PTR v1"
+RD_SAMPLE = re.compile(r"HOUJI-RD: enc=(\d{1,10}) n=(\d{1,10}) base=(\d{1,10}) wr=(\d{1,10}) "
+                       r"end=(\d{1,10}) us=(\d{1,10}) waits=(\d{1,10}) max_us=(\d{1,10}) "
+                       r"timeouts=(\d{1,10})$", re.M)
+
+
+def read_pointer(dmesg, checks, counts):
+    """Only count this invocation. The WR field is sampled after the wait returns."""
+    start = "HOUJI-SDE: " + RD_MARK + "\n"
+    section = dmesg.partition(start)[2]
+    samples = [tuple(map(int, match.groups())) for match in RD_SAMPLE.finditer(section)]
+    if "HOUJI-RD: timeout" in section or any(row[-1] for row in samples):
+        counts["read_pointer_timeout"] = 1
+    if (dmesg.count(start) != 1 or section.count("HOUJI-RD: enc=") != len(samples)
+            or [row[1] for row in samples] != [1, 2, 3, 4, 60, 120, 180, 240]
+            or len({row[0] for row in samples}) != 1):
+        checks.append("missing_read_pointer_samples")
+        return None
+    last_n = last_waits = last_max = 0
+    for enc, n, base, wr, end, us, waits, max_us, timeouts in samples:
+        delta, span = waits - last_waits, n - last_n
+        if (max(enc, base, wr, end, us, max_us) >= 2**32 or not 0 <= delta <= span
+                or max_us < max(last_max, us) or (not waits and max_us)
+                or (wr == base and not delta) or (wr != base and (delta == span or us or end != wr))
+                or not 0 < (end - base) % 2**32 < 2**31):
+            checks.append("inconsistent_read_pointer_samples")
+            return None
+        last_n, last_waits, last_max = n, waits, max_us
+    return dict(samples=len(samples), events=n, waits=waits, max_us=max_us, timeouts=timeouts)
+
+
 def signals(log):
     # Use the kernel copy of fault counters only. The first part of report.txt
     # also contains kmstest stdout and, on older builds, a deferred-probe list.
@@ -361,6 +392,10 @@ def signals(log):
 
     combined = COEXIST in log or "coexist KMS start" in log or OPEN in log or COMBINED in log
     extra = {}
+    if RD_MARK in log:
+        extra["read_pointer"] = read_pointer(dmesg, checks, counts)
+    elif re.search(r"HOUJI-RD: (?:timeout|enc=.* timeouts=[1-9])", dmesg):
+        counts["read_pointer_timeout"] = 1
     if combined:
         info, finished, duplicate = coexist(pre, dmesg, checks, counts)
         extra["coexist"] = info

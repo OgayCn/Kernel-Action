@@ -129,6 +129,12 @@ with tempfile.TemporaryDirectory() as tmp:
     signals = runpy.run_path(str(tests.parent / "diag/analyze.py"))["signals"]
     for name, low, high in (("b26", 8333, 8333), ("b26-jitter", 1333, 15333)):
         log = run(name, 1, [])
+        kept = subprocess.run([str(exe), "--hold-on-cadence-failure"], timeout=10,
+                              env=dict(os.environ, SCENARIO=name, HOUJI_QEMU_STDOUT_ONLY="1"),
+                              text=True, capture_output=True)
+        assert kept.returncode == 43 and not kept.stderr, kept
+        assert kept.stdout == log + "KMS-TEST: HOLD after cadence FAILED\n"
+        assert "PASSED" not in kept.stdout
         assert "240 flips in 2.00 s, vblank counter moved by 241" in log
         assert ("event counters start=364 end=605 first_change_flip=2 last_change_flip=2 "
                 f"same_seq_time=238 receipt_us n=239 min={low} p50=8333 p95=8333 max={high}") in log

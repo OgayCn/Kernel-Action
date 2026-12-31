@@ -64,6 +64,40 @@ def check(name, script, expected, files=None):
         print("PASS", name)
 
 
+check("RD_PTR completion, telemetry loss, failure hold and timeout", r'''
+begin="HOUJI-SDE: starting kmstest RD_PTR v1"
+last="HOUJI-RD: enc=33 n=240 base=239 wr=239 end=240 us=77 waits=95 max_us=4300 timeouts=0"
+dmesg() { cat tmp/current; }
+mark() { echo "$*"; }
+hang() { echo "hung $*"; stuck=1; }
+kill() {
+    test "$2" = 17 || exit 2
+    case "$1" in -0) test "$alive" = yes;; -9) alive=no;; *) exit 3;; esac
+}
+alive=yes; stuck=
+echo "KMS-TEST: PASSED: DRM events only." > tmp/kms.txt
+printf '%s\n' "HOUJI-RD: timeout previous" "$begin" "$last" > tmp/current
+display_wait_kms 17 || exit 4
+for extra in "HOUJI-RD: timeout" "HOUJI-FLIP: vblank get failed" "$last" "$begin" \
+             "HOUJI-RD: enc=33 n=180 base=0 wr=0 end=0 us=0 waits=2 max_us=3300 timeouts=1"; do
+    printf '%s\n' "$begin" "$extra" "$last" > tmp/current
+    display_wait_kms 17 && exit 5
+done
+for missing in "$last" "$begin" ""; do
+    echo "$missing" >tmp/current; display_wait_kms 17 && exit 6
+done
+printf '%s\n' "$begin" "$last" > tmp/current
+alive=no
+display_wait_kms 17 && exit 7
+alive=yes
+echo "KMS-TEST: HOLD after cadence FAILED" > tmp/kms.txt
+display_wait_kms 17 && exit 8
+test -z "$stuck" && test "$alive" = yes || exit 9
+: > tmp/kms.txt
+display_wait_kms 17 && exit 10
+test "$stuck" = 1 && test "$alive" = no
+''', ["RD_PTR evidence missing or timeout FAILED", "hung kmstest"])
+
 for fault in (0, 1):
     check(f"queued-key-{fault}", '''
 usb_start() {

@@ -45,6 +45,7 @@
 
 #define FLIPS 240
 #define LINE_HEIGHT 24U
+#define CADENCE_FAILED 3
 
 static int kmsg = -1, step;
 
@@ -514,12 +515,12 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 	receipts(events, received, v0.reply.sequence, v1.reply.sequence);
 	if (!cadence(events, v0.reply.sequence, v1.reply.sequence)) {
 		say("DRM sequence or timestamp check FAILED");
-		return 1;
+		return CADENCE_FAILED;
 	}
 	/* One vblank per flip at least, and no more than the fastest mode allows */
 	if (moved < FLIPS || moved > (t + 1) * 150) {
 		say("the vblank counter does not fit FAILED");
-		return 1;
+		return CADENCE_FAILED;
 	}
 	if (reverse && (events[0].sequence == last->sequence ||
 			events[0].tv_sec < last->tv_sec ||
@@ -584,6 +585,9 @@ int main(int argc, char **argv)
 	struct drm_event_vblank last = { 0 };
 	sigset_t command;
 	int coexist_prime = argc == 2 && !strcmp(argv[1], "--coexist-prime");
+#ifndef HOUJI_TEST_VKMS
+	int hold = argc == 2 && !strcmp(argv[1], "--hold-on-cadence-failure");
+#endif
 	int coexist = coexist_prime || (argc == 2 && !strcmp(argv[1], "--coexist"));
 	int dmabuf = coexist_prime || (argc == 2 && !strcmp(argv[1], "--dmabuf"));
 	int fd = -1, n, rc;
@@ -595,8 +599,8 @@ int main(int argc, char **argv)
 		return 2;
 	}
 #else
-	if (argc != 1 && !coexist && !dmabuf) {
-		say("usage: kmstest [--coexist|--dmabuf|--coexist-prime]");
+	if (argc != 1 && !coexist && !dmabuf && !hold) {
+		say("usage: kmstest [--coexist|--dmabuf|--coexist-prime|--hold-on-cadence-failure]");
 		return 2;
 	}
 #endif
@@ -769,9 +773,19 @@ int main(int argc, char **argv)
 		say("COEXIST FORWARD");
 	rc = flip_round(fd, i, &set, b, rows, 0, &last);
 	if (rc) {
+#ifndef HOUJI_TEST_VKMS
+		/* Only after 240 completed events. Keep DRM open for inspection
+		 * without declaring success or letting the supervisor start KGSL.
+		 */
+		if (rc == CADENCE_FAILED && hold) {
+			say("HOLD after cadence FAILED");
+			for (;;)
+				pause();
+		}
+#endif
 		if (coexist)
 			say("COEXIST FORWARD %s", rc == 124 ? "TIMEOUT" : "FAILED");
-		return coexist || dmabuf ? rc : 1;
+		return rc == 124 && (coexist || dmabuf) ? 124 : 1;
 	}
 	if (coexist) {
 		rc = wait_for_gpu(&command);
@@ -781,7 +795,7 @@ int main(int argc, char **argv)
 		rc = flip_round(fd, i, &set, b, rows, 1, &last);
 		if (rc) {
 			say("COEXIST REVERSE %s", rc == 124 ? "TIMEOUT" : "FAILED");
-			return rc;
+			return rc == CADENCE_FAILED ? 1 : rc;
 		}
 	}
 	free(rows);
