@@ -51,7 +51,7 @@ index 743e471..27538e7 100644
  
  	/* Bring GMU out of reset */
 diff --git a/adreno_gen7_hwsched.c b/adreno_gen7_hwsched.c
-index 3e3afdf..090aa90 100644
+index b7da45f..3c3843c 100644
 --- a/adreno_gen7_hwsched.c
 +++ b/adreno_gen7_hwsched.c
 @@ -153,7 +153,9 @@ void gen7_hwsched_snapshot(struct adreno_device *adreno_dev,
@@ -64,7 +64,7 @@ index 3e3afdf..090aa90 100644
  	adreno_hwsched_reset_hfi_mem(adreno_dev);
  }
  
-@@ -166,12 +168,15 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -167,12 +169,15 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  
  	kgsl_pwrctrl_request_state(device, KGSL_STATE_AWARE);
  
@@ -80,7 +80,7 @@ index 3e3afdf..090aa90 100644
  	ret = gmu_core_enable_clks(device, device->gmu_core.num_freqs - 1);
  	if (ret)
  		goto gdsc_off;
-@@ -181,15 +186,19 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -182,15 +187,19 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  	 * time before NOC timeout gets detected. Enable this logic before any
  	 * register access which happens to be just after enabling clocks.
  	 */
@@ -100,7 +100,7 @@ index 3e3afdf..090aa90 100644
  	ret = gen7_gmu_itcm_shadow(adreno_dev);
  	if (ret)
  		goto clks_gdsc_off;
-@@ -203,12 +212,15 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -204,12 +213,15 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  		set_bit(GMU_PRIV_PDC_RSC_LOADED, &gmu->flags);
  	}
  
@@ -116,7 +116,7 @@ index 3e3afdf..090aa90 100644
  	ret = gen7_gmu_version_info(adreno_dev);
  	if (ret)
  		goto clks_gdsc_off;
-@@ -216,6 +228,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -217,6 +229,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  	if (GMU_VER_MINOR(device->gmu_core.ver.hfi) < 2)
  		set_bit(ADRENO_HWSCHED_CTX_BAD_LEGACY, &adreno_dev->hwsched.flags);
  
@@ -124,7 +124,7 @@ index 3e3afdf..090aa90 100644
  	gen7_gmu_irq_enable(adreno_dev);
  
  	/* Vote for minimal DDR BW for GMU to init */
-@@ -230,21 +243,27 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -231,21 +244,27 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  		FAC_FORCE_RETIRE_COMMAND))
  		set_bit(ADRENO_HWSCHED_FORCE_RETIRE_GMU, &adreno_dev->hwsched.flags);
  
@@ -152,7 +152,7 @@ index 3e3afdf..090aa90 100644
  	ret = gmu_core_clock_set_rate(device, 0);
  	if (ret) {
  		gen7_hwsched_hfi_stop(adreno_dev);
-@@ -261,6 +280,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -269,6 +288,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  		adreno_dev->gmu_ab = false;
  	}
  
@@ -160,7 +160,7 @@ index 3e3afdf..090aa90 100644
  	icc_set_bw(pwr->icc_path, 0, 0);
  
  	device->gmu_fault = false;
-@@ -270,6 +290,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -278,6 +298,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  	return 0;
  
  err:
@@ -168,7 +168,7 @@ index 3e3afdf..090aa90 100644
  	gen7_gmu_irq_disable(adreno_dev);
  
  	/*
-@@ -277,14 +298,18 @@ err:
+@@ -285,14 +306,18 @@ err:
  	 * before its memory is cleared and the power is cut, not only when a
  	 * fault was flagged.
  	 */
@@ -187,7 +187,7 @@ index 3e3afdf..090aa90 100644
  	kgsl_pwrctrl_disable_cx_gdsc(device);
  
  	gmu_core_rdpm_cx_freq_update(device, 0);
-@@ -409,46 +434,59 @@ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
+@@ -417,46 +442,59 @@ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
  	}
  
  	/* Wait for the lowest idle level we requested */
@@ -247,20 +247,20 @@ index 3e3afdf..090aa90 100644
  	gen7_hwsched_gmu_suspend(adreno_dev, false);
  
  	return ret;
-@@ -489,10 +527,12 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+@@ -497,10 +535,12 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
  	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
  	int ret;
  
 +	houji_step("kgsl_mmu_start");
  	ret = kgsl_mmu_start(device);
  	if (ret)
- 		goto err;
+ 		goto err_power;
  
 +	houji_step("gen7_gmu_oob_set");
  	ret = gen7_gmu_oob_set(device, oob_gpu);
  	if (ret)
  		goto err;
-@@ -500,6 +540,7 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+@@ -508,6 +548,7 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
  	/* Clear the busy_data stats - we're starting over from scratch */
  	memset(&adreno_dev->busy_data, 0, sizeof(adreno_dev->busy_data));
  
@@ -268,7 +268,7 @@ index 3e3afdf..090aa90 100644
  	gen7_start(adreno_dev);
  
  	/* Re-initialize the coresight registers if applicable */
-@@ -508,12 +549,16 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+@@ -516,12 +557,16 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
  	adreno_perfcounter_start(adreno_dev);
  
  	/* Clear FSR here in case it is set from a previous pagefault */
@@ -285,15 +285,15 @@ index 3e3afdf..090aa90 100644
  	ret = gen7_hwsched_boot_gpu(adreno_dev);
  	if (ret) {
  		adreno_llcc_slice_deactivate(adreno_dev);
-@@ -537,6 +582,7 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+@@ -545,6 +590,7 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
  	 */
  	clear_bit(GMU_FORCE_COLDBOOT, &device->gmu_core.flags);
  err:
 +	houji_step("gen7_gmu_oob_clear");
  	gen7_gmu_oob_clear(device, oob_gpu);
  
- 	if (ret && !test_bit(GMU_PRIV_FIRST_BOOT_DONE, &to_gen7_gmu(adreno_dev)->flags)) {
-@@ -728,30 +774,37 @@ static int gen7_hwsched_first_boot(struct adreno_device *adreno_dev)
+ err_power:
+@@ -737,30 +783,37 @@ static int gen7_hwsched_first_boot(struct adreno_device *adreno_dev)
  	if (test_bit(GMU_PRIV_FIRST_BOOT_DONE, &gmu->flags))
  		return gen7_hwsched_boot(adreno_dev);
  
@@ -331,7 +331,7 @@ index 3e3afdf..090aa90 100644
  	ret = gen7_hwsched_gpu_boot(adreno_dev);
  	if (ret)
  		return ret;
-@@ -865,7 +918,7 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
+@@ -874,7 +927,7 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
  {
  	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
  	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
@@ -340,7 +340,7 @@ index 3e3afdf..090aa90 100644
  
  	if (!test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags))
  		return 0;
-@@ -890,7 +943,8 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
+@@ -899,7 +952,8 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
  no_gx_power:
  	kgsl_pwrctrl_irq(device, false);
  
@@ -351,10 +351,10 @@ index 3e3afdf..090aa90 100644
  	/*
  	 *  Check if GMU has sent all hw fences to TxQueue and drain any un-sent hw fences via cpu
 diff --git a/adreno_gen7_hwsched_hfi.c b/adreno_gen7_hwsched_hfi.c
-index 44f99a1..748abb7 100644
+index e841656..47ec05d 100644
 --- a/adreno_gen7_hwsched_hfi.c
 +++ b/adreno_gen7_hwsched_hfi.c
-@@ -2024,19 +2024,23 @@ static int gen7_hwsched_coldboot_gpu(struct adreno_device *adreno_dev)
+@@ -2052,19 +2052,23 @@ static int gen7_hwsched_coldboot_gpu(struct adreno_device *adreno_dev)
  	struct pending_cmd ack = {0};
  	int ret = 0;
  
@@ -378,7 +378,7 @@ index 44f99a1..748abb7 100644
  	ret = gen7_hwsched_hfi_send_warmboot_cmd(adreno_dev, gmu->gpu_boot_scratch,
  		HFI_WARMBOOT_QUERY_SCRATCH, true, &ack);
  	if (ret)
-@@ -2119,8 +2123,10 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2147,8 +2151,10 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  	struct pending_cmd ack = {0};
  	int ret;
  
@@ -389,7 +389,7 @@ index 44f99a1..748abb7 100644
  	ret = gen7_gmu_hfi_start(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2134,45 +2140,55 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2162,45 +2168,55 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  			gmu_core->warmboot_enabled = true;
  	}
  
@@ -445,7 +445,7 @@ index 44f99a1..748abb7 100644
  	ret = gen7_hfi_send_feature_ctrl(adreno_dev, HFI_FEATURE_KPROF, 1, 0);
  	if (ret)
  		goto err;
-@@ -2184,10 +2200,12 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2212,10 +2228,12 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  			goto err;
  	}
  
@@ -458,7 +458,7 @@ index 44f99a1..748abb7 100644
  	ret = gen7_hfi_send_dms_feature_ctrl(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2200,6 +2218,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2228,6 +2246,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  			goto err;
  	}
  
@@ -466,7 +466,7 @@ index 44f99a1..748abb7 100644
  	enable_gmu_stats(adreno_dev);
  
  	if (gmu->log_stream_enable)
-@@ -2210,6 +2229,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2238,6 +2257,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  		gen7_hfi_send_set_value(adreno_dev,
  			HFI_VALUE_LOG_GROUP, 0, gmu->log_group_mask);
  
@@ -474,7 +474,7 @@ index 44f99a1..748abb7 100644
  	ret = gen7_hfi_send_core_fw_start(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2221,14 +2241,17 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2249,14 +2269,17 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  	if (!test_bit(GMU_PRIV_FIRST_BOOT_DONE, &gmu->flags))
  		_context_queue_hw_fence_enable(adreno_dev);
  
@@ -492,7 +492,7 @@ index 44f99a1..748abb7 100644
  	ret = gen7_hfi_send_lpac_feature_ctrl(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2239,6 +2262,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2267,6 +2290,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  			goto err;
  	}
  
@@ -500,7 +500,7 @@ index 44f99a1..748abb7 100644
  	ret = send_start_msg(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2248,15 +2272,18 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2276,15 +2300,18 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  	 * This message will be recorded and on a warmboot this will trigger the
  	 * sequence to replay memory allocation requests and ECP task setup
  	 */
@@ -519,7 +519,7 @@ index 44f99a1..748abb7 100644
  	ret = gen7_hwsched_hfi_send_warmboot_cmd(adreno_dev, gmu->gmu_init_scratch,
  		HFI_WARMBOOT_QUERY_SCRATCH, true, &ack);
  	if (ret)
-@@ -2265,6 +2292,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2293,6 +2320,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  	if (gmu_core->warmboot_enabled)
  		set_bit(GMU_PRIV_WARMBOOT_GMU_INIT_DONE, &gmu->flags);
  
@@ -527,7 +527,7 @@ index 44f99a1..748abb7 100644
  	ret = kgsl_pwrctrl_setup_default_votes(KGSL_DEVICE(adreno_dev));
  
  err:
-@@ -2352,10 +2380,12 @@ int gen7_hwsched_cp_init(struct adreno_device *adreno_dev)
+@@ -2380,10 +2408,12 @@ int gen7_hwsched_cp_init(struct adreno_device *adreno_dev)
  	const struct adreno_gen7_core *gen7_core = to_gen7_core(adreno_dev);
  	int ret;
  

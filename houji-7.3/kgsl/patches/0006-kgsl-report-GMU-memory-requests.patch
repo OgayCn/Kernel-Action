@@ -2,6 +2,10 @@ Subject: [PATCH] kgsl: report GMU memory requests
 
 A request for protected memory, which 7.3 cannot provide, used to end in a
 silent -ENODEV. Refuse it with a message and log every request.
+
+The exception is the save record for secure contexts. The phone's firmware
+asks for it (kind 5, flags 0x1007) even with preemption off. It is never used
+here, so reserve a normal buffer for it.
 ---
 diff --git a/adreno_gen7_hwsched.c b/adreno_gen7_hwsched.c
 index 6108fad..1be2000 100644
@@ -19,28 +23,78 @@ index 6108fad..1be2000 100644
  				entry->md);
  
 diff --git a/adreno_hwsched.c b/adreno_hwsched.c
-index edb37fd..d070613 100644
+index edb37fd..aea0546 100644
 --- a/adreno_hwsched.c
 +++ b/adreno_hwsched.c
-@@ -214,6 +214,17 @@ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
+@@ -201,6 +201,25 @@ static struct hfi_mem_alloc_entry *lookup_mem_alloc_table(
+ 	return NULL;
+ }
+ 
++/*
++ * The GMU firmware insists on a save record for secure contexts even with
++ * preemption off, and does not start without it. The record is for the CP
++ * alone: neither the GMU nor the host may access it. It is only written when
++ * a secure context is preempted. With preemption off and secure contexts
++ * refused that cannot happen, so a normal buffer is enough to reserve the
++ * address. No protected content ever gets there, and the GPU may not write
++ * to it, so that a wrong assumption shows up as a page fault.
++ */
++static bool unused_secure_record(struct adreno_device *adreno_dev,
++	const struct hfi_mem_alloc_desc *desc)
++{
++	return desc->mem_kind == HFI_MEMKIND_CSW_PRIV_SECURE &&
++		desc->flags == (HFI_MEMFLAG_GFX_ACC | HFI_MEMFLAG_GFX_PRIV |
++			HFI_MEMFLAG_GFX_WRITEABLE | HFI_MEMFLAG_GFX_SECURE) &&
++		!adreno_is_preemption_enabled(adreno_dev) &&
++		!ADRENO_FEATURE(adreno_dev, ADRENO_CONTENT_PROTECTION);
++}
++
+ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
+ 	struct adreno_device *adreno_dev, struct hfi_mem_alloc_desc *desc)
+ {
+@@ -214,6 +233,26 @@ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
  	const char *memkind_string = desc->mem_kind < HFI_MEMKIND_MAX ?
  			hfi_memkind_strings[desc->mem_kind] : "UNKNOWN";
  
 +	/*
 +	 * Without protected memory a request for it cannot be met. Say so
-+	 * instead of failing silently or handing out normal memory.
++	 * instead of failing silently. The one exception is handled below.
 +	 */
 +	if (!kgsl_mmu_is_secured(&device->mmu) &&
 +	    ((desc->flags & HFI_MEMFLAG_GFX_SECURE) ||
-+	     desc->mem_kind == HFI_MEMKIND_CSW_PRIV_SECURE)) {
++	     desc->mem_kind == HFI_MEMKIND_CSW_PRIV_SECURE) &&
++	    !unused_secure_record(adreno_dev, desc)) {
 +		dev_err(gmu_pdev_dev, "GMU wants protected memory: %s\n", memkind_string);
 +		return ERR_PTR(-EOPNOTSUPP);
++	}
++
++	/* The placeholder only fits the request it was made for */
++	if (entry && desc->mem_kind == HFI_MEMKIND_CSW_PRIV_SECURE &&
++	    !kgsl_mmu_is_secured(&device->mmu) &&
++	    (desc->flags != entry->desc.flags || desc->size > entry->md->size)) {
++		dev_err(gmu_pdev_dev, "%s: request changed\n", memkind_string);
++		return ERR_PTR(-EINVAL);
 +	}
 +
  	if (entry)
  		return entry;
  
-@@ -341,6 +352,10 @@ int adreno_hwsched_process_mem_alloc(struct adreno_device *adreno_dev,
+@@ -235,6 +274,14 @@ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
+ 
+ 	setup_gfx_flags_priv(desc->flags, &flags, &priv);
+ 
++	if (!kgsl_mmu_is_secured(&device->mmu) &&
++	    unused_secure_record(adreno_dev, desc)) {
++		dev_info(gmu_pdev_dev, "%s: unused, reserving a normal buffer\n",
++			memkind_string);
++		flags &= ~((u64) KGSL_MEMFLAGS_SECURE);
++		flags |= KGSL_MEMFLAGS_GPUREADONLY;
++	}
++
+ 	if (!(desc->flags & HFI_MEMFLAG_GFX_ACC) &&
+ 		(desc->mem_kind != HFI_MEMKIND_HW_FENCE)) {
+ 		if (desc->mem_kind == HFI_MEMKIND_MMIO_IPC_CORE)
+@@ -341,6 +388,10 @@ int adreno_hwsched_process_mem_alloc(struct adreno_device *adreno_dev,
  	struct hfi_mem_alloc_entry *entry;
  
  	entry = get_mem_alloc_entry(adreno_dev, mad);

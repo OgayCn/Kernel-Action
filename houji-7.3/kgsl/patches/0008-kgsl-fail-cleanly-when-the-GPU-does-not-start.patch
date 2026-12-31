@@ -47,10 +47,36 @@ index 0b8aaf0..743e471 100644
  
  static int gen7_gmu_power_off(struct adreno_device *adreno_dev)
 diff --git a/adreno_gen7_hwsched.c b/adreno_gen7_hwsched.c
-index 1be2000..3e3afdf 100644
+index 1be2000..b7da45f 100644
 --- a/adreno_gen7_hwsched.c
 +++ b/adreno_gen7_hwsched.c
-@@ -272,12 +272,14 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -163,6 +163,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+ 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
+ 	int level, ret = 0;
++	u32 ab_vote = 0;
+ 
+ 	kgsl_pwrctrl_request_state(device, KGSL_STATE_AWARE);
+ 
+@@ -251,8 +252,15 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 		goto err;
+ 	}
+ 
+-	if (adreno_dev->gmu_ab &&
+-		gen7_hwsched_hfi_get_value(adreno_dev, HFI_VALUE_GMU_AB_VOTE) == 1 &&
++	if (adreno_dev->gmu_ab) {
++		ret = gen7_hwsched_hfi_query_value(adreno_dev, HFI_VALUE_GMU_AB_VOTE, &ab_vote);
++		if (ret) {
++			gen7_hwsched_hfi_stop(adreno_dev);
++			goto err;
++		}
++	}
++
++	if (adreno_dev->gmu_ab && ab_vote == 1 &&
+ 		!WARN_ONCE(!adreno_dev->gpucore->num_ddr_channels,
+ 			"Number of DDR channel is not specified in gpu core")) {
+ 		set_bit(ADRENO_DEVICE_GMU_AB, &adreno_dev->priv);
+@@ -272,12 +280,14 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  err:
  	gen7_gmu_irq_disable(adreno_dev);
  
@@ -71,7 +97,7 @@ index 1be2000..3e3afdf 100644
  
  clks_gdsc_off:
  	gmu_core_disable_clks(device);
-@@ -352,12 +354,9 @@ static int gen7_hwsched_gmu_boot(struct adreno_device *adreno_dev)
+@@ -352,12 +362,9 @@ static int gen7_hwsched_gmu_boot(struct adreno_device *adreno_dev)
  err:
  	gen7_gmu_irq_disable(adreno_dev);
  
@@ -87,7 +113,7 @@ index 1be2000..3e3afdf 100644
  
  clks_gdsc_off:
  	gmu_core_disable_clks(device);
-@@ -402,10 +401,12 @@ static int gen7_hwsched_notify_slumber(struct adreno_device *adreno_dev)
+@@ -402,10 +409,12 @@ static int gen7_hwsched_notify_slumber(struct adreno_device *adreno_dev)
  static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
  {
  	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -102,7 +128,7 @@ index 1be2000..3e3afdf 100644
  
  	/* Wait for the lowest idle level we requested */
  	ret = gen7_gmu_wait_for_lowest_idle(adreno_dev);
-@@ -425,7 +426,9 @@ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
+@@ -425,7 +434,9 @@ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
  	gmu_core_rdpm_mx_freq_update(device, 0);
  
  	/* Now that we are done with GMU and GPU, Clear the GBIF */
@@ -113,11 +139,21 @@ index 1be2000..3e3afdf 100644
  
  	gen7_gmu_irq_disable(adreno_dev);
  
-@@ -536,8 +539,14 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+@@ -488,7 +499,7 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+ 
+ 	ret = kgsl_mmu_start(device);
+ 	if (ret)
+-		goto err;
++		goto err_power;
+ 
+ 	ret = gen7_gmu_oob_set(device, oob_gpu);
+ 	if (ret)
+@@ -536,8 +547,15 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
  err:
  	gen7_gmu_oob_clear(device, oob_gpu);
  
 -	if (ret)
++err_power:
 +	if (ret && !test_bit(GMU_PRIV_FIRST_BOOT_DONE, &to_gen7_gmu(adreno_dev)->flags)) {
 +		/* The regular sequence does not halt the GMU before the first boot is done */
 +		gen7_gmu_irq_disable(adreno_dev);
@@ -129,6 +165,89 @@ index 1be2000..3e3afdf 100644
  
  	return ret;
  }
+diff --git a/adreno_gen7_hwsched_hfi.c b/adreno_gen7_hwsched_hfi.c
+index 44f99a1..e841656 100644
+--- a/adreno_gen7_hwsched_hfi.c
++++ b/adreno_gen7_hwsched_hfi.c
+@@ -1748,19 +1748,21 @@ static int gen7_hfi_send_perfcounter_feature_ctrl(struct adreno_device *adreno_d
+ 	return 0;
+ }
+ 
+-u32 gen7_hwsched_hfi_get_value(struct adreno_device *adreno_dev, u32 prop)
++int gen7_hwsched_hfi_query_value(struct adreno_device *adreno_dev, u32 prop, u32 *val)
+ {
+ 	struct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
+ 	struct hfi_get_value_cmd cmd;
+ 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
+ 	struct gen7_hwsched_hfi *hfi = to_gen7_hwsched_hfi(adreno_dev);
+-	struct pending_cmd pending_ack;
++	struct pending_cmd pending_ack = {0};
+ 	int rc;
+ 	u32 seqnum;
+ 
++	*val = 0;
++
+ 	rc = CMD_MSG_HDR(cmd, H2F_MSG_GET_VALUE);
+ 	if (rc)
+-		return 0;
++		return rc;
+ 
+ 	seqnum = atomic_inc_return(&gmu->hfi.seqnum);
+ 	cmd.hdr = MSG_HDR_SET_SEQNUM_SIZE(cmd.hdr, seqnum, sizeof(cmd) >> 2);
+@@ -1779,10 +1781,36 @@ u32 gen7_hwsched_hfi_get_value(struct adreno_device *adreno_dev, u32 prop)
+ done:
+ 	del_waiter(hfi, &pending_ack);
+ 
+-	if (rc || (pending_ack.results[2] == UINT_MAX))
+-		return 0;
++	if (rc)
++		return rc;
++
++	/* From HFI minor version 5 on the firmware reports errors separately */
++	if (GMU_VER_MINOR(KGSL_DEVICE(adreno_dev)->gmu_core.ver.hfi) >= 5) {
++		switch (pending_ack.results[3]) {
++		case GMU_SUCCESS:
++			break;
++		case GMU_ERROR_NO_ENTRY:
++		case GMU_ERROR_NOT_SUPPORTED:
++			return 0;
++		default:
++			dev_err(gmu_pdev_dev, "HFI value %u: firmware error 0x%x\n",
++				prop, pending_ack.results[3]);
++			return -EINVAL;
++		}
++	}
++
++	/* UINT_MAX: the firmware does not know this property */
++	if (pending_ack.results[2] != UINT_MAX)
++		*val = pending_ack.results[2];
++
++	return 0;
++}
++
++u32 gen7_hwsched_hfi_get_value(struct adreno_device *adreno_dev, u32 prop)
++{
++	u32 val;
+ 
+-	return pending_ack.results[2];
++	return gen7_hwsched_hfi_query_value(adreno_dev, prop, &val) ? 0 : val;
+ }
+ 
+ static void _context_queue_hw_fence_enable(struct adreno_device *adreno_dev)
+diff --git a/adreno_gen7_hwsched_hfi.h b/adreno_gen7_hwsched_hfi.h
+index 1903e3d..f6d9d5a 100644
+--- a/adreno_gen7_hwsched_hfi.h
++++ b/adreno_gen7_hwsched_hfi.h
+@@ -244,6 +244,9 @@ void gen7_hwsched_context_destroy(struct adreno_device *adreno_dev,
+  */
+ u32 gen7_hwsched_hfi_get_value(struct adreno_device *adreno_dev, u32 prop);
+ 
++/* As above, but tells a failed query (negative error) from a value of 0 */
++int gen7_hwsched_hfi_query_value(struct adreno_device *adreno_dev, u32 prop, u32 *val);
++
+ /**
+  * gen7_send_hw_fence_hfi_wait_ack - Send hardware fence info to GMU
+  * @adreno_dev: Pointer to adreno device
 diff --git a/kgsl.c b/kgsl.c
 index 42c25a6..c035ceb 100644
 --- a/kgsl.c
