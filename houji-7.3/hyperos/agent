@@ -133,6 +133,8 @@ frame() { # 截一张并搬到屏幕；失败时写明是哪一步、什么原�
 }
 rebooting() { [ "$(dmesg | grep -c "init asked to reboot")" -gt "$asked" ]; }
 moving() { [ "$(sort -u /tmp/sums 2>/dev/null | wc -l)" -ge 2 ]; } # 画面确实在变，不是同一张静止图
+# 最近一张截图不是黑屏：去掉 0 和 255（纯黑、纯白、不透明度）后仍有足够的内容。开头 16 字节是尺寸等信息
+lit() { local n; n=$(tail -c +17 /tmp/shot.raw | tr -d '\000\377' | head -c 20000 | wc -c); stage "last picture: $n bytes of content"; [ $n -ge 20000 ]; }
 # 显示服务正在用高通驱动绘制。每次都重新取证：
 # 正面证据是驱动自己的记录，显示服务经它分配了至少 1 MB 显存；渲染器名称若有打印，必须是 Adreno
 on_adreno() {
@@ -146,6 +148,20 @@ on_adreno() {
 # 桌面真的起来了：窗口管理器有获得焦点的窗口（首次启动时是开机向导）
 desktop() { local w; w=$(in1 /system/bin/timeout 15 /system/bin/dumpsys window displays 2>/dev/null | grep -aoE 'mCurrentFocus=Window\{[^}]*\}' | head -n 1); stage "focused window: ${w:-none}"; [ -n "$w" ]; }
 png() { in1 /system/bin/timeout 40 /system/bin/screencap -p >/tmp/o/screen-$1.png 2>/dev/null; }
+# 分配画布的服务和显示合成服务开机时还没有 GPU 驱动，一直按没有 GPU 计算画布大小，
+# 与之后启动的程序不一致，画布会被显示服务拒收（validateBufferSize failed）。
+# 按依赖顺序停下再启动；先停显示服务，免得它因为对方消失而崩溃。
+svcpid() { in1 /system/bin/getprop init.svc_debug_pid.$1; }
+regralloc() {
+    local g=vendor.qti.hardware.display a c i=0; a=$(svcpid $g.allocator); c=$(svcpid $g.composer)
+    setp ctl.stop bootanim; setp ctl.stop surfaceflinger; sleep 1; setp ctl.stop $g.composer; setp ctl.stop $g.allocator; sleep 2
+    setp ctl.start $g.allocator; sleep 1; setp ctl.start $g.composer
+    while [ $i -lt 20 ]; do
+        sleep 1; i=$((i+1)); a2=$(svcpid $g.allocator); c2=$(svcpid $g.composer)
+        [ -n "$a2" ] && [ -n "$c2" ] && [ "$a2" != "$a" ] && [ "$c2" != "$c" ] && [ $i -ge 3 ] && { stage "buffer services restarted: allocator $a -> $a2, composer $c -> $c2"; return 0; }
+    done
+    stage "buffer services did not restart: allocator $a -> $a2, composer $c -> $c2"; return 1
+}
 # 名称 渲染后端 EGL 模糊算法（空为小米默认）。应用框架此时是停止的，只有图形服务和开机动画
 try() {
     rec $1 6000000; ok=0; : >/tmp/sums
@@ -157,6 +173,7 @@ try() {
     done
     { echo "== method $1: backend=$2 egl=$3 blur=${4:-default} frames=$ok tombstones=$before->$(ls /proc/1/root/data/tombstones 2>/dev/null | grep -cv pb) sf=$(in1 /system/bin/getprop init.svc.surfaceflinger)"
       n1=$(ls -t /proc/1/root/data/tombstones 2>/dev/null | grep -v pb | head -n 1); [ -n "$n1" ] && head -c 40000 /proc/1/root/data/tombstones/$n1; } >>/tmp/gpu.txt 2>&1
+    stage "$(grep -ac 'validateBufferSize.*failed' /tmp/pic-$1.raw) buffers refused, allocator uses the GPU library: $(grep -c libadreno_utils /proc/$(svcpid vendor.qti.hardware.display.allocator)/maps 2>/dev/null)"
     log "GPU test: $1: $ok frames"; setp ctl.stop bootanim; [ $ok -ge 3 ] || return 1
     [ "$1" != gpu ] || { moving && on_adreno; } || { stage "frames arrive, but are still or not drawn by the Adreno driver"; return 1; }
 }
@@ -176,7 +193,7 @@ gpu_run() { # 逐步推进，任何一步失败就返回，由 gpu_test 统一�
     in1 /system/bin/killall gpuservice; sleep 3; in1 /system/bin/timeout 40 /system/bin/cmd gpu vkjson >/tmp/vk.txt 2>&1; r=$?
     head -c 60000 /tmp/vk.txt >>/tmp/gpu.txt; stage "vkjson returned $r, $(grep -o '"deviceName" : "[^"]*"' /tmp/vk.txt | head -n 1)"
     [ $r = 0 ] && grep -q '"deviceName" : "Adreno' /tmp/vk.txt || return 1
-    tell "Step 4 of 4: HyperOS draws with the GPU"; try gpu "" "" "" || return 1
+    tell "Step 4 of 4: HyperOS draws with the GPU"; regralloc && try gpu "" "" "" || return 1
     tell "The GPU works. Starting HyperOS, please wait"; rec system 12000000; setp ctl.start zygote; in1 /system/bin/svc power stayon true 2>/dev/null
     t1=$(since); frames=0; shots=0; bad=; : >/tmp/sums
     while t=$(($(since)-t1)); [ $t -lt 300 ]; do
@@ -184,7 +201,7 @@ gpu_run() { # 逐步推进，任何一步失败就返回，由 gpu_test 统一�
         [ $((frames % 40)) -eq 39 ] && in1 /system/bin/timeout 10 /system/bin/input keyevent 224
         rebooting && { stage "HyperOS asked to reboot"; bad=1; break; }
     done
-    stage "$frames system frames, $(sort -u /tmp/sums | wc -l) different"; [ -z "$bad" ] && [ $frames -ge 3 ] && moving && on_adreno && desktop && ! rebooting
+    stage "$frames system frames, $(sort -u /tmp/sums | wc -l) different"; [ -z "$bad" ] && [ $frames -ge 3 ] && moving && on_adreno && desktop && frame system && lit && ! rebooting
 }
 gpu_test() {
     gpu=1; echo "5 4 1 5" >/proc/sys/kernel/printk; echo "<0>HOUJI-ATTEMPT: GPU test starts" >/dev/kmsg; : >/tmp/gpu.txt; t0=$(cut -d. -f1 /proc/uptime)
@@ -195,6 +212,7 @@ gpu_test() {
     # 出过故障时驱动会留下现场，最多取 12 MB
     timeout 20 head -c 12000000 /sys/class/kgsl/kgsl-3d0/snapshot/dump >/tmp/o/kgsl-snapshot.bin 2>/dev/null; [ -s /tmp/o/kgsl-snapshot.bin ] || rm -f /tmp/o/kgsl-snapshot.bin
     rm -f /tmp/shot.raw; for f in /tmp/pic-*.raw; do [ -f $f ] && { redact <$f >/tmp/o/$(basename $f .raw).txt; rm -f $f; }; done
+    in1 /system/bin/logcat -d -b all -v threadtime 2>&1 | redact | tail -c 12000000 >/tmp/o/logcat-gpu.txt
     dmesg | tail -n 8000 | redact >/tmp/o/dmesg-gpu.txt; redact </tmp/gpu.txt >/tmp/o/gpu.txt
     echo "" >/config/usb_gadget/houjilog/UDC; echo "" >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file
     mkdisk; echo /tmp/disk.img >/config/usb_gadget/houjilog/functions/mass_storage.0/lun.0/file; ls /sys/class/udc | head -1 >/config/usb_gadget/houjilog/UDC; gpu=done
