@@ -58,7 +58,7 @@ static int sample(int fd, struct sensor *s, struct touch_pair *pair, int phase, 
 	unsigned char packet[RECORD];
 	struct pollfd p = { .fd = fd, .events = POLLIN };
 	int64_t start = clock_ns();
-	if (start < 0)
+	if (start < 0 || phase < -1 || phase > PERIODS)
 		return -1;
 	for (;;) {
 		int64_t t = clock_ns();
@@ -81,14 +81,22 @@ static int sample(int fd, struct sensor *s, struct touch_pair *pair, int phase, 
 		int64_t at = clock_ns();
 		if (at < start)
 			return -1;
-		observe(s, packet, n, phase);
-		if (before == s->verified)
+		observe(s, packet, n, (uint64_t)at);
+		if (before == s->verified || s->timing || phase == PERIODS)
 			continue;
+		/* houji_tcm records ktime_get_ns() at enqueue. Compare that
+		 * CLOCK_MONOTONIC timestamp to the cue even if userspace had
+		 * to wait for the scheduler. Check packets in gaps and on the
+		 * closing boundary for continuity, but do not reassign them. */
+		uint64_t stamp = s->previous_ns;
+		if (stamp < (uint64_t)start || stamp - start >= (uint64_t)duration * NS_MS)
+			continue;
+		int64_t ms = (stamp - start) / NS_MS;
+		const unsigned char *data = packet + HTRF + 64;
+		measure(s, data, phase);
 		/* P and R use the last second before the next cue. H1 and H2
 		 * share no frames. A lift cannot be inferred by subtracting the
 		 * very same noisy H estimate in two opposite directions. */
-		int64_t ms = (at - start) / NS_MS;
-		const unsigned char *data = packet + HTRF + 64;
 		if (phase == 0 && ms >= 1000 && ms < 2000)
 			touch_pair_add(pair, TP_PRE, data);
 		if (phase == 1 || phase == 3) {

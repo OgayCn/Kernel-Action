@@ -485,6 +485,14 @@ def touch_summary(pre):
     return dict(status=status, windows=windows, user_actions="unverified", evdev="unverified")
 
 
+# Match complete record labels. Deduplicate even malformed, indented copies
+# and copies after printk prefixes. Do not mistake THERMAL_SENSOR: or
+# VOLTAGE_LEVEL: diagnostics for pieces of a second trial.
+SENSOR_RECORD = re.compile(
+    r"^[ \t]*(?:<[0-9]+>[ \t]*)?(?:\[[^\]\r\n]{1,40}\][ \t]*){0,3}"
+    r"(SENSOR|QP|QL|QT|PAIR|LEVEL|TOUCH-TEST):", re.M)
+
+
 def touch_preflight(pre, dmesg):
     # Coexist writes one block just before the display handover. Keep this
     # evidence even if that handover fails, but never join different reports.
@@ -492,17 +500,24 @@ def touch_preflight(pre, dmesg):
     marker = "TOUCH-TEST: coexist preflight v1"
     starts = [i for i, row in enumerate(rows) if START in row]
     if (rows.count(marker) != 1 or len(starts) != 1 or "=== dmesg" in dmesg
-            or "TOUCH-TEST:" in dmesg or dmesg.count(START) > 1
+            or "TOUCH-TEST" in SENSOR_RECORD.findall(dmesg) or dmesg.count(START) > 1
             or not re.fullmatch(r"== \d+\.\d\d display test START \S+", rows[starts[0]])):
         return {"status": "incomplete"}
     first, end = rows.index(marker), starts[0]
-    if (end - first not in (2, 4) or pre.count("TOUCH-TEST:") != end - first
+    if (end - first not in (2, 4) or SENSOR_RECORD.findall(pre).count("TOUCH-TEST") != end - first
             or not all(row.startswith("TOUCH-TEST: ") for row in rows[first+1:end])):
         return {"status": "incomplete"}
     return touch_summary("\n".join(rows[first+1:end]))
 
 
-def touch_levels(pre, touch):
+def sparse_change(table, field):
+    def rate(k):
+        return table[k][field] / table[k]["frames"]
+
+    return min(rate("single"), rate("double")) >= max(rate("idle"), rate("rest1"), rate("rest2")) + 0.01
+
+
+def touch_levels(pre, touch, dmesg=""):
     """Accept aggregate evidence only for the matching three prompted windows."""
     invalid = {"status": "incomplete"}
     if not touch or touch["status"] not in ("raw_without_native", "unavailable"):
@@ -510,7 +525,8 @@ def touch_levels(pre, touch):
     rows = pre.splitlines()
     positions = [i for i, line in enumerate(rows) if line.startswith("LEVEL:")]
     marker = "TOUCH-TEST: coexist preflight v1"
-    if rows.count(marker) != 1:
+    if (rows.count(marker) != 1 or "LEVEL" in SENSOR_RECORD.findall(dmesg)
+            or SENSOR_RECORD.findall(pre).count("LEVEL") != len(positions)):
         return invalid
     stop = rows.index(marker)
     if positions == [stop-1] and rows[stop-1] == "LEVEL: unavailable":
@@ -543,7 +559,8 @@ def touch_levels(pre, touch):
         if not w or not 9 * tenths <= w["frames"] <= 15 * tenths or w["peak"] > 15:
             return invalid
         if (max(w["pos"], w["neg"]) + w["broad"] > w["frames"] or
-                w["common"] > w["frames"] or ((w["pos"] or w["neg"]) and w["peak"] < 2)):
+                w["common"] > w["frames"] or ((w["pos"] or w["neg"]) and w["peak"] < 2) or
+                (w["broad"] and w["peak"] < 1)):
             return invalid
         table[k] = w
     if abs(table["idle"]["frames"] + head["train"] - windows["idle"]["irq"]) > 8:
@@ -561,8 +578,7 @@ def touch_levels(pre, touch):
         verdict = "broad_or_common_change"
     elif any(rate(k, field) > 0.005 for k in controls for field in ("pos", "neg")):
         verdict = "unstable_rest"
-    elif any(min(rate(k, field) for k in ("single", "double")) >=
-             max(rate(k, field) for k in controls) + 0.01 for field in ("pos", "neg")):
+    elif any(sparse_change(table, field) for field in ("pos", "neg")):
         verdict = "sparse_change_in_both_windows"
     else:
         verdict = "inconclusive"
@@ -578,7 +594,7 @@ def touch_comparison(pre, dmesg, levels):
     tags = ("SENSOR:", "QP:", "QL:", "QT:", "PAIR:", "LEVEL:", "TOUCH-TEST:")
     starts = [i for i, row in enumerate(rows) if START in row]
     if (len(starts) != 1 or rows.count(marker) != 1 or not levels or
-            any(tag in dmesg for tag in tags)):
+            SENSOR_RECORD.search(dmesg) or len(SENSOR_RECORD.findall(pre)) != 25):
         return invalid
     a, b = rows.index(marker), starts[0]
     if ([i for i, line in enumerate(rows) if line.startswith(tags)] != list(range(a, b))
@@ -628,7 +644,12 @@ def touch_comparison(pre, dmesg, levels):
           parsed["press"]["single"]["on"] == parsed["press"]["double"]["on"] and
           all(g["pair"] == 4 and not (g["pre"] or g["tail"] or g["common"])
               and (g["on"], g["off"]) in ((1, 2), (2, 1)) for g in parsed["press"].values())):
-        status = "reversible_change_in_both_windows"
+        # PAIR compares against the immediate pre-hold mean while LEVEL
+        # compares individual frames against the initial baseline. In case
+        # of disagreement, keep both observations but do not infer recovery.
+        direction = "neg" if parsed["press"]["single"]["on"] == 1 else "pos"
+        if sparse_change(levels["windows"], direction):
+            status = "reversible_change_in_both_windows"
     return dict(status=status, control=control, groups=parsed, contacts="unverified")
 
 
@@ -655,11 +676,12 @@ def signals(log):
     early = "HOUJI-SDE-EARLY:" in log or "coexist handoff " in log
     combined = early or COEXIST in log or "coexist KMS start" in log or OPEN in log or COMBINED in log
     extra = {}
-    if "TOUCH-TEST:" in pre:
+    sensor_tags = set(SENSOR_RECORD.findall(pre))
+    if "TOUCH-TEST" in sensor_tags:
         extra["touch"] = touch_preflight(pre, dmesg)
-    if "LEVEL:" in pre:
-        extra["touch_levels"] = touch_levels(pre, extra.get("touch"))
-    if any(tag in pre for tag in ("SENSOR:", "QP:", "QL:", "QT:", "PAIR:")):
+    if "LEVEL" in sensor_tags:
+        extra["touch_levels"] = touch_levels(pre, extra.get("touch"), dmesg)
+    if sensor_tags - {"LEVEL", "TOUCH-TEST"}:
         extra["touch_comparison"] = touch_comparison(pre, dmesg, extra.get("touch_levels"))
     atomic = combined and (ATOMIC_START in log or "KMS-TEST: ATOMIC" in log)
     if atomic or RD_MARK in log or "HOUJI-RD:" in log:

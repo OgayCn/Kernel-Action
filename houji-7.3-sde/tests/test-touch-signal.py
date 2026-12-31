@@ -26,6 +26,9 @@ cases = {
     "stuck": "unstable_rest", "idle": "unstable_rest",
     "dimensions": "stream_unverified", "damaged": "stream_unverified",
     "skip": "stream_unverified", "late": "stream_unverified", "truncated": "stream_unverified",
+    "future": "stream_unverified", "old": "stream_unverified", "queued": "stream_unverified",
+    "aligned": "sparse_change_in_both_windows", "small-queue": "sparse_change_in_both_windows",
+    "boundary": "inconclusive",
     "silent": "incomplete", "absent": None, "disconnected": None, "overflow": None,
 }
 with tempfile.TemporaryDirectory() as tmp:
@@ -59,16 +62,23 @@ with tempfile.TemporaryDirectory() as tmp:
         result = module["signals"](log)["touch_levels"]
         assert result["status"] == expected, (name, result)
         trials[name] = pairs + log.partition("== 90.00")[0]
+        if name in ("queued", "future", "old"):
+            assert pairs.strip() == "PAIR: unavailable" and result["totals"]["timing"] > 0
+        if name in ("aligned", "small-queue"):
+            assert pairs.count(" on=0 off=0 tail=0 pair=0 ") == 2
+        if name == "boundary":
+            assert not any(w["pos"] for w in result["windows"].values())
         (root / (name + ".counts")).write_text(counters, newline="\n")
         (root / (name + ".sums")).write_text(mark + evidence, newline="\n")
         if name == "positive":
             assert result["contacts"] == "unverified"
             for bad in (log + log, log.replace("LEVEL: rest2", "LEVEL: rest3"),
                         log.replace("peak=", "pos=", 1), log.replace("read=", "read=99"),
-                        log.replace("frames=250", "frames=10"), log.replace("peak=", "peak=99"),
+                        re.sub(r"frames=\d+", "frames=10", log, count=1), log.replace("peak=", "peak=99"),
                         log.replace("LEVEL: v1", "arbitrary words\nLEVEL: v1\nLEVEL: v1"),
-                        "LEVEL: unavailable\n" + log, log.replace("train=250", "train=1")):
+                        "LEVEL: unavailable\n" + log, re.sub(r"train=\d+", "train=1", log)):
                 assert bad != log and module["signals"](bad)["touch_levels"]["status"] == "incomplete"
+    assert trials["small-queue"] == trials["aligned"]
     # Reuse the production shell, including the separation of the two output
     # descriptors. A failed first trial must not start an active trial.
     mock = r"""
@@ -113,6 +123,16 @@ touch_signal
         assert status(log) == outcome, (quiet, active, status(log), log)
         if active == "positive" and quiet == "noise":
             assert log.endswith(trials[active] + end)
+            for prefix in ("", "  ", "[ 1.23] ", "<6>[ 0.4][ T32] "):
+                assert status(log + prefix + "THERMAL_SENSOR: normal\n") == outcome
+                for tag in ("QP", "SENSOR", "LEVEL", "TOUCH-TEST", "PAIR", "QT", "QL"):
+                    duplicate = prefix + tag + ": duplicate\n"
+                    assert status(duplicate + log) == status(log + duplicate) == "incomplete"
+            conflict = log.replace("on=2 off=1", "on=1 off=2")
+            assert conflict != log and status(conflict) == "inconclusive"
+            bad_peak = re.sub(r"(QL: idle .*?)broad=0 common=0 peak=\d+",
+                              r"\1broad=1 common=0 peak=0", log)
+            assert bad_peak != log and status(bad_peak) == "incomplete"
             for bad in (log + log, log.replace("QL: idle", "QL: shifted"),
                         log.replace("QP: single", "QP: double"), log.replace("pair=4", "pair=5"),
                         log.replace("pre=0", "pre=16", 1), log.replace("SENSOR:", "SENSOR:\nSENSOR:"),

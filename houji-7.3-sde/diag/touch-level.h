@@ -114,7 +114,7 @@ static void measure(struct sensor *s, const unsigned char *data, int phase)
 	}
 }
 
-static void observe(struct sensor *s, const unsigned char *raw, size_t bytes, int phase)
+static void observe(struct sensor *s, const unsigned char *raw, size_t bytes, uint64_t dequeued)
 {
 	const unsigned char zero[6] = { 0 };
 	const unsigned char *p;
@@ -122,7 +122,7 @@ static void observe(struct sensor *s, const unsigned char *raw, size_t bytes, in
 	uint64_t stamp;
 
 	s->received++;
-	if (bytes != RECORD || phase < -1 || phase > PERIODS ||
+	if (bytes != RECORD ||
 	    memcmp(raw, "HTRF", 4) || word16(raw + 16) != PAYLOAD ||
 	    memcmp(raw + 18, zero, sizeof(zero))) {
 		s->shape++;
@@ -132,7 +132,8 @@ static void observe(struct sensor *s, const unsigned char *raw, size_t bytes, in
 	stamp = word32(raw + 8) | (uint64_t)word32(raw + 12) << 32;
 	if (s->previous_ns && seq != s->seq + 1u)
 		s->lost++;
-	if (!stamp || (s->previous_ns && (stamp <= s->previous_ns ||
+	if (!stamp || stamp > dequeued || dequeued - stamp > 50000000 ||
+	    (s->previous_ns && (stamp <= s->previous_ns ||
 	    stamp - s->previous_ns > 50000000)))
 		s->timing++;
 	s->seq = seq;
@@ -154,6 +155,4 @@ static void observe(struct sensor *s, const unsigned char *raw, size_t bytes, in
 		return;
 	}
 	s->verified++;
-	if (phase != PERIODS)
-		measure(s, p + 64, phase);
 }
