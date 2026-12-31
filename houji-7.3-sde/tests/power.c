@@ -22,6 +22,7 @@ typedef uint32_t u32;
 #define pr_err(...) ((void)0)
 #define SDE_ERROR(...) (++errors)
 #define wmb() ((void)0)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define strlcpy(dst, src, size) snprintf(dst, size, "%s", src)
 #define mutex_lock(l) do { assert(!*(l)); *(l) = true; } while (0)
 #define mutex_unlock(l) do { assert(*(l)); *(l) = false; } while (0)
@@ -39,6 +40,7 @@ struct sde_power_handle {
 	struct link event_list;
 	u32 last_event_handled;
 	bool houji_retention, phandle_lock;
+	int houji_bus_error;
 };
 struct msm_drm_private { struct sde_power_handle phandle; };
 struct drm_device { struct msm_drm_private *dev_private; void *dev; };
@@ -247,11 +249,13 @@ static void failures(void)
 	release_rc = -ETIMEDOUT;
 	fire(UP, 0, "R+ifmslAB");
 	assert(errors == 2 && kms.houji_bus_suspended && uidle.houji_qactive_owned);
+	assert(priv.phandle.houji_bus_error == -ETIMEDOUT);
 	assert((uidle.hw.reg & QACTIVE) == QACTIVE);
 	halt_rc = release_rc = 0;
 	fire(DOWN, 0, "ba-QH");
 	fire(UP, 0, "Rq+ifmslAB");
 	assert(errors == 2 && !kms.houji_bus_suspended && !uidle.houji_qactive_owned);
+	assert(!priv.phandle.houji_bus_error);
 	assert(uidle.hw.reg == BIT(9));
 }
 

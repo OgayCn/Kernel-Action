@@ -1,0 +1,224 @@
+Subject: [PATCH] drm/msm: reject work before swapping state on a halted bus
+
+A clocked register interface need not imply that the bus is usable.
+Propagate VBIF errors to KMS and DSI without powering down registers
+under their callers. Hold a vote across asynchronous commits and
+return it on both interrupted setup and normal completion. Recheck
+foreign requests without releasing them.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/dsi/dsi_ctrl.c b/msm/dsi/dsi_ctrl.c
+index 73fcacb..1ec022d 100644
+--- a/msm/dsi/dsi_ctrl.c
++++ b/msm/dsi/dsi_ctrl.c
+@@ -1217,7 +1217,7 @@ static int dsi_ctrl_enable_supplies(struct dsi_ctrl *dsi_ctrl, bool enable)
+ 	int rc = 0;
+ 
+ 	if (enable) {
+-		rc = pm_runtime_resume_and_get(dsi_ctrl->drm_dev->dev);
++		rc = msm_display_resume_and_get(dsi_ctrl->drm_dev);
+ 		if (rc < 0) {
+ 			DSI_CTRL_ERR(dsi_ctrl, "failed to enable power resource %d\n", rc);
+ 			SDE_EVT32(rc, SDE_EVTLOG_ERROR);
+@@ -3555,7 +3555,7 @@ int dsi_ctrl_transfer_prepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
+ 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, flags);
+ 
+ 	/* Vote for clocks, gdsc, enable command engine, mask overflow */
+-	rc = pm_runtime_resume_and_get(dsi_ctrl->drm_dev->dev);
++	rc = msm_display_resume_and_get(dsi_ctrl->drm_dev);
+ 	if (rc < 0) {
+ 		DSI_CTRL_ERR(dsi_ctrl, "failed to enable power resource %d\n", rc);
+ 		SDE_EVT32(rc, SDE_EVTLOG_ERROR);
+diff --git a/msm/msm_atomic.c b/msm/msm_atomic.c
+index 824668f..253f127 100644
+--- a/msm/msm_atomic.c
++++ b/msm/msm_atomic.c
+@@ -38,9 +38,32 @@ struct msm_commit {
+ 	uint32_t crtc_mask;
+ 	uint32_t plane_mask;
+ 	bool nonblock;
++	bool power_ref;
+ 	struct kthread_work commit_work;
+ };
+ 
++static int msm_commit_get_power(struct msm_commit *c)
++{
++	struct msm_drm_private *priv = c->dev->dev_private;
++	int ret;
++
++	if (!priv->phandle.houji_retention)
++		return 0;
++
++	ret = msm_display_resume_and_get(c->dev);
++	if (!ret)
++		c->power_ref = true;
++	return ret;
++}
++
++static void msm_commit_put_power(struct msm_commit *c)
++{
++	if (c->power_ref) {
++		c->power_ref = false;
++		pm_runtime_put_sync(c->dev->dev);
++	}
++}
++
+ static struct drm_connector_state *_msm_get_conn_state(struct drm_crtc_state *crtc_state)
+ {
+ 	struct drm_connector *conn;
+@@ -654,6 +677,7 @@ static void complete_commit(struct msm_commit *c)
+ 
+ 	kms->funcs->complete_commit(kms, state);
+ 
++	msm_commit_put_power(c);
+ 	drm_atomic_state_put(state);
+ 
+ 	commit_destroy(c);
+@@ -840,15 +864,25 @@ int msm_atomic_commit(struct drm_device *dev,
+ 		c->plane_mask |= (1 << drm_plane_index(plane));
+ 	}
+ 
++	/* Fail before marking CRTCs pending or swapping the DRM state.
++	 * A nonblocking commit keeps this vote through complete_commit().
++	 */
++	ret = msm_commit_get_power(c);
++	if (ret)
++		goto err_free;
++
+ 	/* Protection for prepare_fence callback */
+ retry:
+ 	ret = drm_modeset_lock(&state->dev->mode_config.connection_mutex,
+ 		state->acquire_ctx);
+ 
+ 	if (ret == -EDEADLK) {
+-		drm_modeset_backoff(state->acquire_ctx);
+-		goto retry;
++		ret = drm_modeset_backoff(state->acquire_ctx);
++		if (!ret)
++			goto retry;
+ 	}
++	if (ret)
++		goto err_free;
+ 
+ 	/*
+ 	 * Wait for pending updates on any of the same crtc's and then
+@@ -905,6 +939,7 @@ retry:
+ 
+ 	return 0;
+ err_free:
++	msm_commit_put_power(c);
+ 	kfree(c);
+ error:
+ 	drm_atomic_helper_cleanup_planes(dev, state);
+diff --git a/msm/msm_drv.h b/msm/msm_drv.h
+index 9c405ba..6a18ed2 100644
+--- a/msm/msm_drv.h
++++ b/msm/msm_drv.h
+@@ -42,6 +42,7 @@
+ #include <linux/delay.h>
+ 
+ #include <drm/drm_atomic.h>
++#include <drm/drm_device.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_plane_helper.h>
+ #include <drm/drm_fb_helper.h>
+@@ -1164,6 +1165,29 @@ struct msm_drm_private {
+ 	struct list_head fence_error_client_list;
+ };
+ 
++/*
++ * A successful PM resume means the register interface is accessible.
++ * The display bus may still be halted. Only submit work with a vote
++ * covering both the check and the hardware operation.
++ */
++static inline int msm_display_resume_and_get(struct drm_device *dev)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	int rc;
++
++	rc = pm_runtime_resume_and_get(dev->dev);
++	if (rc < 0)
++		return rc;
++	if (priv && priv->phandle.houji_retention) {
++		rc = READ_ONCE(priv->phandle.houji_bus_error);
++		if (rc) {
++			pm_runtime_put_sync(dev->dev);
++			return rc;
++		}
++	}
++	return 0;
++}
++
+ /* get struct msm_kms * from drm_device * */
+ #define ddev_to_msm_kms(D) ((D) && (D)->dev_private ? \
+ 		((struct msm_drm_private *)((D)->dev_private))->kms : NULL)
+diff --git a/msm/sde/sde_hw_vbif.c b/msm/sde/sde_hw_vbif.c
+index b4df0d8..bec81b6 100644
+--- a/msm/sde/sde_hw_vbif.c
++++ b/msm/sde/sde_hw_vbif.c
+@@ -216,20 +216,27 @@ int sde_hw_vbif_houji_power(struct sde_hw_vbif *vbif, bool suspend)
+ 	u32 req, ack, clk, val, after;
+ 	int rc;
+ 
+-	if (!suspend && !vbif->houji_halt_owned)
++	if (!suspend && !vbif->houji_halt_owned && !vbif->houji_check_busy)
+ 		return 0;
+ 
+ 	req = SDE_REG_READ(c, VBIF_AXI_HALT_CTRL0);
+ 	ack = SDE_REG_READ(c, VBIF_AXI_HALT_CTRL1);
++	if (!suspend && !vbif->houji_halt_owned) {
++		/* Observe foreign requests without trying to release them. */
++		vbif->houji_check_busy = (req | ack) & BIT(0);
++		return vbif->houji_check_busy ? -EBUSY : 0;
++	}
+ 	clk = SDE_REG_READ(c, VBIF_CLKON);
+ 	if (suspend) {
+ 		if (!vbif->houji_halt_owned) {
+ 			/* Do not take over somebody else's halt or transition. */
+ 			if ((req | ack) & BIT(0)) {
++				vbif->houji_check_busy = true;
+ 				pr_err_ratelimited("HOUJI-VBIF: %d busy req=%#x ack=%#x clk=%#x\n",
+ 					vbif->idx, req, ack, clk);
+ 				return -EBUSY;
+ 			}
++			vbif->houji_check_busy = false;
+ 			vbif->houji_clk_owned = !(clk & BIT(0));
+ 			vbif->houji_halt_owned = true;
+ 		}
+diff --git a/msm/sde/sde_hw_vbif.h b/msm/sde/sde_hw_vbif.h
+index b80afa2..6d39edc 100644
+--- a/msm/sde/sde_hw_vbif.h
++++ b/msm/sde/sde_hw_vbif.h
+@@ -126,6 +126,7 @@ struct sde_hw_vbif {
+ 	struct mutex mutex;
+ 	/* Protected by mutex across the matching power events. */
+ 	bool houji_halt_owned;
++	bool houji_check_busy;
+ 	bool houji_clk_owned;
+ 	bool houji_traced;
+ };
+diff --git a/msm/sde/sde_kms.c b/msm/sde/sde_kms.c
+index 01c0955..c6a1449 100644
+--- a/msm/sde/sde_kms.c
++++ b/msm/sde/sde_kms.c
+@@ -4651,6 +4651,7 @@ static void sde_kms_handle_power_event(u32 event_type, void *usr)
+ 	if (event_type == SDE_POWER_EVENT_POST_ENABLE) {
+ 		if (sde_kms->houji_bus_suspended && !sde_in_trusted_vm(sde_kms)) {
+ 			rc = sde_vbif_houji_power(sde_kms, false);
++			WRITE_ONCE(priv->phandle.houji_bus_error, rc);
+ 			if (rc) {
+ 				/* Keep the override and ownership for a later retry.
+ 				 * The IRQ disable depth must still be balanced.
+diff --git a/msm/sde_power_handle.h b/msm/sde_power_handle.h
+index 9654225..4ee7eae 100644
+--- a/msm/sde_power_handle.h
++++ b/msm/sde_power_handle.h
+@@ -180,6 +180,7 @@ struct sde_power_handle {
+ 		[SDE_POWER_HANDLE_DBUS_ID_MAX];
+ 	struct list_head event_list;
+ 	bool houji_retention;
++	int houji_bus_error;
+ 	u32 last_event_handled;
+ 	struct sde_rsc_client *rsc_client;
+ 	bool rsc_client_init;

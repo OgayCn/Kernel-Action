@@ -41,7 +41,10 @@ static unsigned int fail_at, allocations;
 enum { DMA_BIDIRECTIONAL, MSM_BO_WC = 0x20000, MSM_BO_UNCACHED = 0x40000 };
 struct page { int unused; };
 struct device { int unused; };
-struct drm_device { struct device *dev; };
+#define READ_ONCE(x) (x)
+struct msm_drm_private { struct { bool houji_retention; int houji_bus_error; } phandle; };
+struct drm_device { struct device *dev; void *dev_private; };
+struct msm_commit { struct drm_device *dev; bool power_ref; };
 struct drm_gem_object { struct drm_device *dev; size_t size; bool import_attach; };
 struct scatterlist { u64 addr; u32 len; };
 struct sg_table { struct scatterlist *sgl; unsigned int nents, orig_nents; };
@@ -62,7 +65,8 @@ struct msm_gem_object {
 #define put_pages_vram(o) abort()
 
 static struct device owner;
-static struct drm_device drm = { .dev = &owner };
+static struct msm_drm_private display_priv;
+static struct drm_device drm = { .dev = &owner, .dev_private = &display_priv };
 static struct page *pages[3];
 static struct scatterlist segments[3];
 static int mapped, page_gets, page_puts, frees, maps, unmaps, orig;
@@ -227,8 +231,11 @@ enum { DSI_FIFO_OVERFLOW, DSI_CLK_REQ_DSI_CLIENT, DSI_ALL_CLKS,
 #define queue_work(...) abort()
 #define usleep_range(...) abort()
 static unsigned int votes, clocks, engines, pm_gets, pm_puts, waits, fail_engine;
+static int pm_error;
 static int pm_runtime_resume_and_get(struct device *d)
 {
+    if (pm_error)
+        return pm_error;
     CHECK(d == &owner);
     ++votes;
     ++pm_gets;
@@ -429,6 +436,27 @@ static void synthetic_tests(void)
     for (unsigned int i = 0; i < sizeof(data); ++i)
         data[i] = (u8)(i + 0x51);
     u8 first[] = { 0x51, 0x52, 0x15, 0x80 };
+    struct msm_commit a = { .dev = &drm }, b = { .dev = &drm };
+    clear_tx();
+    CHECK(!msm_commit_get_power(&a) && !a.power_ref && !pm_gets);
+    display_priv.phandle.houji_retention = true;
+    pm_error = -EIO;
+    CHECK(msm_commit_get_power(&a) == -EIO && !a.power_ref && !pm_puts);
+    pm_error = 0;
+    display_priv.phandle.houji_bus_error = -ETIMEDOUT;
+    CHECK(msm_commit_get_power(&a) == -ETIMEDOUT && !a.power_ref);
+    msm_commit_put_power(&a);
+    CHECK(pm_gets == 1 && pm_puts == 1 && !votes);
+    CHECK(send_cmd(0x15, data, 2, 0) == -ETIMEDOUT);
+    CHECK(pm_gets == 2 && pm_puts == 2 && !kicks && !clocks && !engines && !cpu_syncs);
+    display_priv.phandle.houji_bus_error = 0;
+    CHECK(!msm_commit_get_power(&a) && !msm_commit_get_power(&b) && votes == 2);
+    msm_commit_put_power(&a);
+    msm_commit_put_power(&a);
+    CHECK(votes == 1 && !a.power_ref && b.power_ref);
+    msm_commit_put_power(&b);
+    CHECK(pm_gets == 4 && pm_puts == 4 && !votes);
+    puts("PASS blocked commit and DSI on bus error, overlapping votes and retry");
     clear_tx();
     CHECK(!send_cmd(0x15, data, 2, 0));
     verify(1, 0, first, sizeof(first));

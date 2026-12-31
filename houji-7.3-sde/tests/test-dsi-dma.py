@@ -55,6 +55,8 @@ def definitions():
 def functions():
     # Driver bodies are used verbatim. Keep only host API stubs in the harness.
     for path, names in [
+        (msm / "msm_drv.h", ["msm_display_resume_and_get"]),
+        (msm / "msm_atomic.c", ["msm_commit_get_power", "msm_commit_put_power"]),
         (msm / "msm_gem.c", ["use_pages", "msm_local_dma_map", "get_pages",
                              "put_pages", "msm_gem_begin_cmd_write", "msm_gem_sync"]),
         (drm / "drm_mipi_dsi.c", ["mipi_dsi_create_packet"]),

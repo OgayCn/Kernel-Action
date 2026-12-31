@@ -9,3 +9,4 @@
 0009-sde-bound-hardware-polls-and-report-write-pointer-errors.patch
 0010-sde-release-retained-AXI-halts-on-houji.patch
 0011-sde-compare-first-DSI-trigger-and-DMA-completion.patch
+0012-sde-refuse-new-work-on-AXI-resume-failure.patch

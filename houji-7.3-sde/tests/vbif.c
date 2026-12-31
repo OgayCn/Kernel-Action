@@ -24,7 +24,7 @@ struct sde_hw_blk_reg_map {
 struct sde_hw_vbif {
 	struct sde_hw_blk_reg_map hw;
 	int idx;
-	bool houji_halt_owned, houji_clk_owned, houji_traced;
+	bool houji_halt_owned, houji_clk_owned, houji_traced, houji_check_busy;
 };
 
 static bool pending;
@@ -139,8 +139,12 @@ static void external(bool forced)
 		step(&v, false, 0);
 		step(&v, true, -EBUSY);
 		assert(!v.houji_halt_owned && !v.houji_clk_owned);
+		step(&v, false, -EBUSY);
+		assert(v.houji_check_busy && !v.hw.writes);
+		v.hw.req &= ~BIT(0);
+		v.hw.ack &= ~BIT(0);
 		step(&v, false, 0);
-		assert(!v.hw.writes);
+		assert(!v.hw.writes && !v.houji_check_busy);
 	}
 }
 
