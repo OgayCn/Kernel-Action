@@ -66,3 +66,8 @@ gpu_help() {
     done) echo " Finished. Copy all files to the PC, then restore the phone";;
     esac
 }
+gpu_selftest() { # 只在 QEMU 中运行
+    echo "HOUJI-INIT: gpu firmware $fw state $gpu"; echo -n /houji/fw >/sys/module/firmware_class/parameters/path
+    insmod /houji/msm_kgsl.ko && echo "HOUJI-INIT: gpu driver loads"; /houji/kgsltest open; echo "HOUJI-INIT: gpu test without a GPU returns $?"
+    cat /tmp/gpu.txt; gpu_state test >/dev/null 2>&1; gpu_help; mark "self test"; grep -q 'self test' /tmp/gpu.txt && echo "HOUJI-INIT: gpu marks ok"
+}

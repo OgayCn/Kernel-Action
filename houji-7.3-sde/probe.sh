@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 把小米公开的高通显示驱动（SDE）移植补丁针对 7.3 编译，列出还差什么。移植完成前不产出可用的模块。
-# 用法：probe.sh <已配置的内核源码树> <输出目录>
+# 用法：probe.sh <内核源码树> <输出目录>。内核已完整编译（有 Module.symvers）时要求全部通过，并输出 msm_drm.ko 和设备树；否则只产出清单
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); k=$(realpath "$1"); out=$(realpath -m "$2"); mkdir -p "$out"; compat="$here/../houji-7.3/kgsl/compat"
 # 小米 14 与 14 Pro 共用的官方源码：vendor_opensource_display-drivers 的 shennong-u-oss
@@ -27,10 +27,10 @@ grep -q houji-sde.dtb "$q/Makefile" || echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-x
 make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS=-@ qcom/sm8650-xiaomi-houji-sde.dtb > "$out/dtb.log" 2>&1 || { tail -n 60 "$out/dtb.log"; echo '::error::设备树编译失败'; exit 1; }
 grep -E 'Warning|warning' "$out/dtb.log" | sort | uniq -c | sort -rn | sed -n '1,30p' || true; cp "$q/sm8650-xiaomi-houji-sde.dtb" "$out/"; echo '设备树编译通过'
 # 缺失的头文件以实际编译的报错为准：每轮把新发现的用空文件代替，再编译，直到没有新的
-: > "$out/missing-headers.txt"; : > "$out/attempted.txt"
+: > "$out/missing-headers.txt"; : > "$out/attempted.txt"; full=; [ -s "$k/Module.symvers" ] && full=1
 for round in $(seq 1 30); do
   log="$out/build-$round.log"; r=0
-  make -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -k -j"$(nproc)" M="$s/msm" KERNEL_SRC="$k" DISPLAY_ROOT="$s" CONFIG_ARCH_PINEAPPLE=y KBUILD_MODPOST_WARN=1 CONFIG_DRM_MSM_DP= CONFIG_DRM_MSM_DP_MST= \
+  make -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -k -j"$(nproc)" M="$s/msm" KERNEL_SRC="$k" DISPLAY_ROOT="$s" CONFIG_ARCH_PINEAPPLE=y KBUILD_MODPOST_WARN="$([ "$full" ] || echo 1)" CONFIG_DRM_MSM_DP= CONFIG_DRM_MSM_DP_MST= \
     KCFLAGS="-I$here/compat -I$w/mi -I$compat -I$k/drivers/iommu/arm/arm-smmu -I$stub -include $here/compat/sde-compat.h -Wno-error -ferror-limit=0" modules > "$log" 2>&1 || r=$?
   sed -nE 's/^ +CC \[M\] +([^ ]+\.o)$/\1/p' "$log" | sort -u - "$out/attempted.txt" -o "$out/attempted.txt"
   new=$(sed -nE "s/.*fatal error: '([^']+)' file not found.*/\1/p" "$log" | sort -u)
@@ -58,4 +58,8 @@ N=llvm-nm; find "$s" -name '*.o' ! -name '*.mod.o' ! -name 'msm_drm.o' > "$out/o
 xargs -r $N -u < "$out/objects.txt" 2>/dev/null | sed -nE 's/^ +U //p' | sort -u > "$w/need"; xargs -r $N --extern-only --defined-only < "$out/objects.txt" 2>/dev/null | awk 'NF==3{print $3}' | sort -u > "$w/have"
 comm -23 "$w/need" "$w/have" > "$out/external-symbols.txt"; n=$(comm -23 <(sort -u "$out/attempted.txt") <(sort -u "$out/ok.txt") | wc -l)
 echo "== 需要内核或其他模块提供的符号 $(wc -l < "$out/external-symbols.txt") 个（见 external-symbols.txt）$([ "$n" = 0 ] || echo "，有 $n 个文件没有编译出来，这份清单不完整")"
+if [ "$full" ]; then
+  [ "$r" = 0 ] && [ "$n" = 0 ] && [ ! -s "$out/link-errors.txt" ] && [ ! -s "$out/missing-headers.txt" ] || { echo "::error::显示驱动没有完整通过（make 返回 $r）"; exit 1; }
+  cp "$s/msm/msm_drm.ko" "$out/"; modinfo "$out/msm_drm.ko" | grep -E 'vermagic|depends|import_ns'; echo '显示驱动编译并链接通过'; exit 0
+fi
 echo "最后一轮 make 返回 $r。链接未核验：这里没有完整内核的符号表，要用 external-symbols.txt 与主构建的 Module.symvers 核对，上面的 modpost 输出不作数"

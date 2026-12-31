@@ -3,7 +3,7 @@ name: 小米 14 / android18-7.3 测试构建
 on:
   push:
     branches: [port/houji-android18-7.3, 'port/houji-android18-7.3-*']
-    paths: ['houji-7.3/**', '!houji-7.3/kgsl/**', '.github/workflows/houji-7.3.yml']
+    paths: ['houji-7.3/**', '!houji-7.3/kgsl/**', 'houji-7.3-sde/**', '.github/workflows/houji-7.3.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -93,6 +93,8 @@ jobs:
           grep -nE 'warning:' build.log | sort -u | head -40 || true
           O="$GITHUB_WORKSPACE/out"; mkdir -p "$O"
           CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3/kgsl/build.sh" . "$O/kgsl"; mv "$O/kgsl"/msm_kgsl.{ko,h} "$O/"; llvm-strip --strip-debug "$O/msm_kgsl.ko"; rm -rf "$O/kgsl"; modinfo "$O/msm_kgsl.ko" | grep -E "vermagic|depends|import_ns"
+          CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3-sde/probe.sh" . "$RUNNER_TEMP/sde"
+          cp "$RUNNER_TEMP/sde"/{msm_drm.ko,sm8650-xiaomi-houji-sde.dtb} "$O/"; llvm-strip --strip-debug "$O/msm_drm.ko"
           ccache -s | head -12
           make -s INSTALL_MOD_PATH="$RUNNER_TEMP/m" INSTALL_MOD_STRIP=1 modules_install
           cp arch/arm64/boot/Image "$O/"; cp .config "$O/kernel.config"; cp System.map Module.symvers "$O/"
@@ -184,10 +186,20 @@ jobs:
           for want in 'gpu firmware BAD state done' 'gpu driver loads' 'gpu test without a GPU returns 1' 'gpu marks ok'; do grep -q "HOUJI-INIT: $want" gpu-diag.log || { echo "::error::GPU 诊断缺少: $want"; exit 1; }; done
           for f in gen70900_sqe.fw gmu_gen70900.bin gen70900_zap.mbn; do grep -q "^$f: FAILED" gpu-diag.log || { echo "::error::固件没有解包: $f"; exit 1; }; done
           cp -r kp/AnyKernel3 ak3; cp houji-7.3/anykernel/anykernel.sh gp/* ak3/
+          # 点屏诊断包：同一内核，换成带高通显示节点的设备树；QEMU 中没有显示硬件，驱动应能加载到查找设备那一步
+          cp -r in in2; cp in/sm8650-xiaomi-houji-sde.dtb in2/sm8650-xiaomi-houji.dtb
+          python3 houji-7.3/ci/check-reserved.py in2/sm8650-xiaomi-houji.dtb houji-7.3/ci/reserved-OS4.0.2.0.XNCCN.txt
+          python3 armada/ports/houji/pack-images.py in2 armada/ports/houji/firmware/stock
+          bash houji-7.3-sde/diag/pack.sh in2 armada/build_files/vendor/mkbootimg/mkbootimg.py sd; mv sd/display.rd .; cp in2/{vendor_boot,dtbo}.img sd/
+          bash houji-7.3/ci/test-ak3.sh sd busybox sh
+          bash houji-7.3/ci/qemu.sh in/Image display.rd cortex-a76 display.log > display.txt || { cat display.txt; exit 1; }
+          grep 'HOUJI-INIT: sde' display.log; grep -q "HOUJI-INIT: sde module: .*No such device" display.log; grep -q 'KMS-TEST: no msm_drm device FAILED' display.log; grep -qE 'HOUJI-INIT: sde kmstest without a display returns 1[[:space:]]*$' display.log; grep -q 'HOUJI-INIT: gpu marks ok' display.log
+          cp -r kp/AnyKernel3 ak4; cp houji-7.3/anykernel/anykernel.sh sd/* ak4/
           V="$(cat in/release.txt)-${GITHUB_SHA::8}"; mkdir dist
           (cd ak && zip -qr9 "../dist/houji-$V-AK3-TEST.zip" .)
           (cd ak2 && zip -qr9 "../dist/houji-$V-HYPEROS-ATTEMPT.zip" .)
           (cd ak3 && zip -qr9 "../dist/houji-$V-GPU-DIAG.zip" .)
+          (cd ak4 && zip -qr9 "../dist/houji-$V-DISPLAY-DIAG.zip" .)
           cp hy/sm8650-xiaomi-houji-kgsl-final.dtb dist/
           cp in/{modules.tar.zst,kernel.config,images.json,sm8650-xiaomi-houji.dtb} houji-7.3/README.md dist/
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
