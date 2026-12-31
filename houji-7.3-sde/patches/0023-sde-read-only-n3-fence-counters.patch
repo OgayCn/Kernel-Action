@@ -1,0 +1,153 @@
+Subject: [PATCH] drm/sde: sample paired timeline counters without enumerating fences
+
+Both an error signal and a reset can advance done_count. Track both
+attempts, even when no work is pending. For the N3 single-connector
+trial expose a read-only pair of aggregate snapshots with the current
+assignment locked. Do not traverse outstanding fences or plane state.
+Release the two existing single_open views at close as well.
+
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index 4ae2a56..5608476 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -24,6 +24,7 @@
+ #include <drm/sde_drm.h>
+ #include <drm/drm_mode.h>
+ #include <drm/drm_crtc.h>
++#include <drm/drm_modeset_lock.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_flip_work.h>
+ #include <soc/qcom/of_common.h>
+@@ -7841,6 +7842,73 @@ static int _sde_debugfs_fence_status(struct inode *inode, struct file *file)
+ 				inode->i_private);
+ }
+ 
++struct sde_cmd_counts {
++	u32 id, commit, done, error, reset;
++};
++
++static int sde_cmd_copy_counts(struct sde_fence_context *ctx, u32 id,
++		struct sde_cmd_counts *counts)
++{
++	unsigned long flags;
++
++	if (IS_ERR_OR_NULL(ctx) || !id || ctx->drm_id != id)
++		return -ENODEV;
++	spin_lock_irqsave(&ctx->lock, flags);
++	counts->id = id;
++	counts->commit = ctx->commit_count;
++	counts->done = ctx->done_count;
++	counts->error = ctx->signal_error_count;
++	counts->reset = ctx->reset_count;
++	spin_unlock_irqrestore(&ctx->lock, flags);
++	return 0;
++}
++
++/* For the single-panel N3 trial only. connection_mutex protects the live
++ * connector assignment. Each timeline is sampled under its own spinlock.
++ * Do not visit input fences, list outstanding work or inspect any buffer.
++ */
++static int sde_cmd_timelines_show(struct seq_file *s, void *unused)
++{
++	struct sde_crtc *sc = s->private;
++	struct drm_crtc *crtc = &sc->base;
++	struct drm_device *dev = crtc->dev;
++	struct drm_connector_list_iter iter;
++	struct drm_connector *conn;
++	struct sde_cmd_counts release, retire = { 0 };
++	int rc;
++
++	rc = drm_modeset_lock_single_interruptible(&dev->mode_config.connection_mutex);
++	if (rc)
++		return rc;
++	rc = sde_cmd_copy_counts(sc->output_fence, crtc->base.id, &release);
++	if (rc)
++		goto unlock;
++	drm_connector_list_iter_begin(dev, &iter);
++	drm_for_each_connector_iter(conn, &iter) {
++		if (!conn->state || conn->state->crtc != crtc)
++			continue;
++		if (retire.id || conn->connector_type != DRM_MODE_CONNECTOR_DSI) {
++			rc = -ENODEV;
++			break;
++		}
++		rc = sde_cmd_copy_counts(to_sde_connector(conn)->retire_fence,
++				conn->base.id, &retire);
++		if (rc)
++			break;
++	}
++	drm_connector_list_iter_end(&iter);
++unlock:
++	drm_modeset_unlock(&dev->mode_config.connection_mutex);
++	if (rc || !retire.id)
++		return rc ? rc : -ENODEV;
++	seq_printf(s, "release_id=%u release_commit=%u release_done=%u release_error=%u release_reset=%u\n",
++		   release.id, release.commit, release.done, release.error, release.reset);
++	seq_printf(s, "retire_id=%u retire_commit=%u retire_done=%u retire_error=%u retire_reset=%u\n",
++		   retire.id, retire.commit, retire.done, retire.error, retire.reset);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(sde_cmd_timelines);
++
+ static int _sde_crtc_init_debugfs(struct drm_crtc *crtc)
+ {
+ 	struct sde_crtc *sde_crtc;
+@@ -7860,10 +7928,12 @@ static int _sde_crtc_init_debugfs(struct drm_crtc *crtc)
+ 	static const struct file_operations debugfs_fps_fops = {
+ 		.open =		_sde_debugfs_fps_status,
+ 		.read =		seq_read,
++		.release =	single_release,
+ 	};
+ 	static const struct file_operations debugfs_fence_fops = {
+ 		.open =		_sde_debugfs_fence_status,
+ 		.read =		seq_read,
++		.release =	single_release,
+ 	};
+ 
+ 	static const struct file_operations debugfs_hw_fence_features_fops = {
+@@ -7899,6 +7969,8 @@ static int _sde_crtc_init_debugfs(struct drm_crtc *crtc)
+ 					sde_crtc, &debugfs_fps_fops);
+ 	debugfs_create_file("fence_status", 0400, sde_crtc->debugfs_root,
+ 					sde_crtc, &debugfs_fence_fops);
++	debugfs_create_file("cmd_timelines", 0400, sde_crtc->debugfs_root,
++			    sde_crtc, &sde_cmd_timelines_fops);
+ 
+ 	if (sde_kms->catalog->hw_fence_rev) {
+ 		debugfs_create_file("hwfence_features_mask", 0600, sde_crtc->debugfs_root,
+diff --git a/msm/sde/sde_fence.c b/msm/sde/sde_fence.c
+index 7c98aec..4b93b74 100644
+--- a/msm/sde/sde_fence.c
++++ b/msm/sde/sde_fence.c
+@@ -1141,7 +1141,10 @@ void sde_fence_signal(struct sde_fence_context *ctx, ktime_t ts,
+ 	}
+ 
+ 	spin_lock_irqsave(&ctx->lock, flags);
++	if (fence_event == SDE_FENCE_SIGNAL_ERROR)
++		ctx->signal_error_count++;
+ 	if (fence_event == SDE_FENCE_RESET_TIMELINE) {
++		ctx->reset_count++;
+ 		/* reset hw-fences without error */
+ 		if (hw_ctl)
+ 			_reset_hw_fence_timeline(hw_ctl, MSM_HW_FENCE_RESET_WITHOUT_ERROR |
+diff --git a/msm/sde/sde_fence.h b/msm/sde/sde_fence.h
+index 858cea4..2b865df 100644
+--- a/msm/sde/sde_fence.h
++++ b/msm/sde/sde_fence.h
+@@ -61,6 +61,8 @@ struct sde_fence_error_ctx {
+  * struct sde_fence_context - release/retire fence context/timeline structure
+  * @commit_count: Number of detected commits since bootup
+  * @done_count: Number of completed commits since bootup
++ * @signal_error_count: Error signal attempts, including ones with no pending work
++ * @reset_count: Timeline reset attempts, including ones with no pending work
+  * @drm_id: ID number of owning DRM Object
+  * @ref: kref counter on timeline
+  * @lock: spinlock for fence counter protection
+@@ -73,6 +75,8 @@ struct sde_fence_error_ctx {
+ struct sde_fence_context {
+ 	unsigned int commit_count;
+ 	unsigned int done_count;
++	unsigned int signal_error_count;
++	unsigned int reset_count;
+ 	uint32_t drm_id;
+ 	struct kref kref;
+ 	spinlock_t lock;
