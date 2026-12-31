@@ -14,3 +14,4 @@
 0014-sde-prime-fix.patch
 0015-sde-prime-vmap.patch
 0016-sde-balance-direct-CPU-mapping-of-imports.patch
+0017-drm-msm-collect-plane-dependencies-before-swap.patch
