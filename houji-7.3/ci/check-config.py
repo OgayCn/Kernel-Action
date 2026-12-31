@@ -1,12 +1,39 @@
-"""片段里的每一项都必须在最终 .config 中生效；一次列出全部丢失项。"""
-import re, sys
-def load(p):
-    d = {}
-    for l in open(p, encoding='utf-8'):
-        if m := re.match(r'(CONFIG_\w+)=(.*)', l.strip()): d[m[1]] = m[2]
-        elif m := re.match(r'# (CONFIG_\w+) is not set', l.strip()): d[m[1]] = 'n'
-    return d
-want, have = load(sys.argv[1]), load(sys.argv[2])
-bad = [(k, v, have.get(k, 'n')) for k, v in want.items() if have.get(k, 'n') != v and not (v == 'm' and have.get(k) == 'y')]
-for k, v, h in bad: print(f'::error::{k}: 需要 {v}，实际 {h}')
-print(f'检查 {len(want)} 项，{len(bad)} 项未生效'); sys.exit(bool(bad))
+"""Check the board fragment and the explicit GKI built-ins and modules."""
+from pathlib import Path
+import re
+import sys
+
+
+def load(path):
+    result = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if match := re.fullmatch(r"(CONFIG_\w+)=(.*)", line.strip()):
+            result[match[1]] = match[2]
+        elif match := re.fullmatch(r"# (CONFIG_\w+) is not set", line.strip()):
+            result[match[1]] = "n"
+    if not result:
+        raise ValueError(f"empty configuration: {path}")
+    return result
+
+
+def check(source, wanted, actual):
+    bad = []
+    for name, value in wanted.items():
+        present = actual.get(name, "n")
+        if value != present and not (value == "m" and present == "y"):
+            bad.append(name)
+            print(f"::error::{source} {name} requires {value}, found {present}")
+    print(f"{source} checked {len(wanted)} entries, {len(bad)} mismatches")
+    return bad
+
+
+if __name__ == "__main__":
+    board, config = map(Path, sys.argv[1:])
+    gki = load(config.parent / "arch/arm64/configs/gki_defconfig")
+    requested = {k: v for k, v in gki.items() if v in ("y", "m")}
+    if not requested:
+        sys.exit("No enabled GKI symbols to check")
+    actual = load(config)
+    failures = check("houji", load(board), actual)
+    failures += check("GKI", requested, actual)
+    sys.exit(bool(failures))
