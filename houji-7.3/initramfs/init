@@ -93,8 +93,13 @@ volume_up() { # 从标准输入读按键事件，直到音量上键按下（EV_K
 }
 if [ "$model" != "Xiaomi 14" ]; then
     # QEMU 自检
-    modprobe pci-pwrctrl-pwrseq; modprobe qcom_battmgr; modprobe qcom_q6v5_pas; modprobe ath12k_wifi7
-    [ "$(grep -cE '^(pci_pwrctrl_pwrseq|qcom_battmgr|qcom_q6v5_pas|ath12k_wifi7) ' /proc/modules)" = 4 ] && echo "HOUJI-INIT: modules ok"
+    if modprobe pci-pwrctrl-pwrseq && modprobe qcom_battmgr &&
+        modprobe qcom_q6v5_pas && modprobe ath12k_wifi7 &&
+        [ "$(grep -cE '^(pci_pwrctrl_pwrseq|qcom_battmgr|qcom_q6v5_pas|ath12k_wifi7) ' /proc/modules)" = 4 ]; then
+        echo "HOUJI-INIT: modules ok"
+    else
+        echo "HOUJI-INIT: module loading FAILED"
+    fi
     summary
     # 再以只读方式挂载，实际读回 FAT 文件名和内容
     mkdir -p /tmp/records; echo 'test record' >/tmp/records/console-ramoops-test.txt

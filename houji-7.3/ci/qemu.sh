@@ -8,4 +8,4 @@ tail -60 "$log"
 for want in READY 'modules ok' 'report disk ok' 'redact ok' 'tty1 ok' 'driver ufshcd-qcom ok' 'driver msm_dsi ok' 'driver sm8650-tlmm ok' 'key check ok'; do
   grep -q "HOUJI-INIT: $want" "$log" || { echo "::error::$cpu 缺少检查项: $want"; exit 1; }
 done
-if grep -nE 'Kernel panic|Oops|BUG:|WARNING: |CFI failure|Unable to handle' "$log"; then echo "::error::$cpu 启动日志中有内核错误"; exit 1; fi
+if grep -nE 'Kernel panic|Oops|BUG:|WARNING: |CFI failure|Unable to handle|Unknown symbol |disagrees about version of symbol |version magic .* should be ' "$log"; then echo "::error::$cpu 启动日志中有内核错误"; exit 1; fi
