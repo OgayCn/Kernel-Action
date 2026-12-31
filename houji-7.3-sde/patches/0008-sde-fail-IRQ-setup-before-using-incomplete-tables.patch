@@ -1,0 +1,200 @@
+Subject: [PATCH] drm/msm: propagate SDE IRQ setup errors
+
+Do not request the interrupt or run the full uninstall path when the power
+vote failed or only a subset of the interrupt tables could be allocated.
+Preserve the requested enable state without poking an unowned IRQ line.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/msm_drv.c b/msm/msm_drv.c
+index df97565..fa6285f 100644
+--- a/msm/msm_drv.c
++++ b/msm/msm_drv.c
+@@ -379,14 +379,14 @@ static irqreturn_t msm_irq(int irq, void *arg)
+ 	return kms->funcs->irq(kms);
+ }
+ 
+-static void msm_irq_preinstall(struct drm_device *dev)
++static int msm_irq_preinstall(struct drm_device *dev)
+ {
+ 	struct msm_drm_private *priv = dev->dev_private;
+ 	struct msm_kms *kms = priv->kms;
+ 
+ 	BUG_ON(!kms);
+ 
+-	kms->funcs->irq_preinstall(kms);
++	return kms->funcs->irq_preinstall(kms);
+ }
+ 
+ static int msm_irq_postinstall(struct drm_device *dev)
+@@ -414,7 +414,9 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
+ 	if (irq == IRQ_NOTCONNECTED)
+ 		return -ENOTCONN;
+ 
+-	msm_irq_preinstall(dev);
++	ret = msm_irq_preinstall(dev);
++	if (ret)
++		return ret;
+ 	priv->kms->irq_prepared = true;
+ 
+ 	ret = request_irq(irq, msm_irq, 0, dev->driver->name, dev);
+diff --git a/msm/msm_kms.h b/msm/msm_kms.h
+index 5230e27..acfce5e 100644
+--- a/msm/msm_kms.h
++++ b/msm/msm_kms.h
+@@ -60,7 +60,7 @@ struct msm_kms_funcs {
+ 	int (*hw_init)(struct msm_kms *kms);
+ 	int (*postinit)(struct msm_kms *kms);
+ 	/* irq handling: */
+-	void (*irq_preinstall)(struct msm_kms *kms);
++	int (*irq_preinstall)(struct msm_kms *kms);
+ 	int (*irq_postinstall)(struct msm_kms *kms);
+ 	void (*irq_uninstall)(struct msm_kms *kms);
+ 	irqreturn_t (*irq)(struct msm_kms *kms);
+diff --git a/msm/sde/sde_core_irq.c b/msm/sde/sde_core_irq.c
+index 3bc3484..d14c365 100644
+--- a/msm/sde/sde_core_irq.c
++++ b/msm/sde/sde_core_irq.c
+@@ -426,14 +426,14 @@ void sde_debugfs_core_irq_destroy(struct sde_kms *sde_kms)
+ }
+ #endif /* CONFIG_DEBUG_FS */
+ 
+-void sde_core_irq_preinstall(struct sde_kms *sde_kms)
++int sde_core_irq_preinstall(struct sde_kms *sde_kms)
+ {
+ 	int i;
+ 	int rc;
+ 
+ 	if (!sde_kms || !sde_kms->dev) {
+ 		SDE_ERROR("invalid sde_kms or dev\n");
+-		return;
++		return -EINVAL;
+ 	}
+ 
+ 	if (!sde_in_trusted_vm(sde_kms)) {
+@@ -441,7 +441,7 @@ void sde_core_irq_preinstall(struct sde_kms *sde_kms)
+ 		if (rc < 0) {
+ 			SDE_ERROR("failed to enable power resource %d\n", rc);
+ 			SDE_EVT32(rc, SDE_EVTLOG_ERROR);
+-			return;
++			return rc;
+ 		}
+ 
+ 		sde_clear_all_irqs(sde_kms);
+@@ -461,8 +461,16 @@ void sde_core_irq_preinstall(struct sde_kms *sde_kms)
+ 	sde_kms->irq_obj.irq_counts = kcalloc(sde_kms->irq_obj.total_irqs,
+ 			sizeof(atomic_t), GFP_KERNEL);
+ 	if (!sde_kms->irq_obj.irq_cb_tbl || !sde_kms->irq_obj.enable_counts
+-			|| !sde_kms->irq_obj.irq_counts)
+-		return;
++			|| !sde_kms->irq_obj.irq_counts) {
++		kfree(sde_kms->irq_obj.irq_cb_tbl);
++		kfree(sde_kms->irq_obj.enable_counts);
++		kfree(sde_kms->irq_obj.irq_counts);
++		sde_kms->irq_obj.irq_cb_tbl = NULL;
++		sde_kms->irq_obj.enable_counts = NULL;
++		sde_kms->irq_obj.irq_counts = NULL;
++		sde_kms->irq_obj.total_irqs = 0;
++		return -ENOMEM;
++	}
+ 
+ 	for (i = 0; i < sde_kms->irq_obj.total_irqs; i++) {
+ 		if (sde_kms->irq_obj.irq_cb_tbl)
+@@ -472,6 +480,8 @@ void sde_core_irq_preinstall(struct sde_kms *sde_kms)
+ 		if (sde_kms->irq_obj.irq_counts)
+ 			atomic_set(&sde_kms->irq_obj.irq_counts[i], 0);
+ 	}
++
++	return 0;
+ }
+ 
+ int sde_core_irq_postinstall(struct sde_kms *sde_kms)
+diff --git a/msm/sde/sde_core_irq.h b/msm/sde/sde_core_irq.h
+index 7459f83..3fa7ce7 100644
+--- a/msm/sde/sde_core_irq.h
++++ b/msm/sde/sde_core_irq.h
+@@ -12,9 +12,9 @@
+ /**
+  * sde_core_irq_preinstall - perform pre-installation of core IRQ handler
+  * @sde_kms:		SDE handle
+- * @return:		none
++ * @return:		zero on success, negative errno on failure
+  */
+-void sde_core_irq_preinstall(struct sde_kms *sde_kms);
++int sde_core_irq_preinstall(struct sde_kms *sde_kms);
+ 
+ /**
+  * sde_core_irq_postinstall - perform post-installation of core IRQ handler
+diff --git a/msm/sde/sde_irq.c b/msm/sde/sde_irq.c
+index a5c9c91..ef29ea7 100644
+--- a/msm/sde/sde_irq.c
++++ b/msm/sde/sde_irq.c
+@@ -26,6 +26,11 @@ void sde_irq_update(struct msm_kms *msm_kms, bool enable)
+ 	}
+ 
+ 	sde_kms->irq_enabled = enable;
++	/* Keep the requested state for preinstall, but only operate on an
++	 * IRQ whose action has actually been installed by this driver.
++	 */
++	if (msm_kms->irq <= 0)
++		return;
+ 
+ 	if (enable)
+ 		enable_irq(sde_kms->irq_num);
+@@ -85,28 +90,29 @@ error:
+ 	return IRQ_NONE;
+ }
+ 
+-void sde_irq_preinstall(struct msm_kms *kms)
++int sde_irq_preinstall(struct msm_kms *kms)
+ {
+ 	struct sde_kms *sde_kms = to_sde_kms(kms);
++	int rc;
+ 
+-	if (!sde_kms->dev || !sde_kms->dev->dev) {
+-		pr_err("invalid device handles\n");
+-		return;
+-	}
+-
+-	sde_core_irq_preinstall(sde_kms);
++	if (!sde_kms->dev || !sde_kms->dev->dev)
++		return -EINVAL;
+ 
+ 	sde_kms->irq_num = platform_get_irq(
+ 				to_platform_device(sde_kms->dev->dev),
+ 				0);
+-	if (sde_kms->irq_num < 0) {
+-		SDE_ERROR("invalid irq number %d\n", sde_kms->irq_num);
+-		return;
+-	}
++	if (sde_kms->irq_num <= 0)
++		return sde_kms->irq_num ?: -EINVAL;
++
++	rc = sde_core_irq_preinstall(sde_kms);
++	if (rc)
++		return rc;
+ 
+ 	/* disable irq until power event enables it */
+ 	if (!sde_kms->irq_enabled)
+ 		irq_set_status_flags(sde_kms->irq_num, IRQ_NOAUTOEN);
++
++	return 0;
+ }
+ 
+ int sde_irq_postinstall(struct msm_kms *kms)
+diff --git a/msm/sde/sde_irq.h b/msm/sde/sde_irq.h
+index 9a23873..73db99f 100644
+--- a/msm/sde/sde_irq.h
++++ b/msm/sde/sde_irq.h
+@@ -24,9 +24,9 @@ struct sde_irq_controller {
+ /**
+  * sde_irq_preinstall - perform pre-installation of MDSS IRQ handler
+  * @kms:		pointer to kms context
+- * @return:		none
++ * @return:		zero on success, negative errno on failure
+  */
+-void sde_irq_preinstall(struct msm_kms *kms);
++int sde_irq_preinstall(struct msm_kms *kms);
+ 
+ /**
+  * sde_irq_postinstall - perform post-installation of MDSS IRQ handler

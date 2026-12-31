@@ -1,0 +1,241 @@
+Subject: [PATCH] drm/msm: discard incomplete DSI batches on errors
+
+A buffered write already owns a command buffer and a clock/power vote.
+Reject mode changes which would overwrite the batch, release it on error
+and do not wait for DMA completion if no submission was made. Propagate
+failures when unwinding multi-controller setup and ESD reads.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/dsi/dsi_ctrl.c b/msm/dsi/dsi_ctrl.c
+index 3796bff..8224277 100644
+--- a/msm/dsi/dsi_ctrl.c
++++ b/msm/dsi/dsi_ctrl.c
+@@ -1293,6 +1293,11 @@ int dsi_message_validate_tx_mode(struct dsi_ctrl *dsi_ctrl,
+ {
+ 	int rc = 0;
+ 
++	/* FIFO and raw DMA always start a new transfer, never append. */
++	if (dsi_ctrl->cmd_len && (*flags & (DSI_CTRL_CMD_FIFO_STORE |
++					   DSI_CTRL_CMD_NON_EMBEDDED_MODE)))
++		return -ENOTSUPP;
++
+ 	if (*flags & DSI_CTRL_CMD_FIFO_STORE) {
+ 		/* if command size plus header is greater than fifo size */
+ 		if ((cmd_len + 4) > DSI_CTRL_MAX_CMD_FIFO_STORE_SIZE) {
+@@ -1520,6 +1525,16 @@ static void dsi_kickoff_msg_tx(struct dsi_ctrl *dsi_ctrl,
+ 	}
+ }
+ 
++/* Called with ctrl_lock held. End CPU access without triggering DMA. */
++static void dsi_discard_cmd_batch(struct dsi_ctrl *dsi_ctrl)
++{
++	if (!dsi_ctrl->cmd_len)
++		return;
++
++	msm_gem_sync(dsi_ctrl->tx_cmd_buf);
++	dsi_ctrl->cmd_len = 0;
++}
++
+ static int dsi_message_tx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_desc)
+ {
+ 	int rc = 0;
+@@ -1650,6 +1665,8 @@ kickoff:
+ 		houji_dsi_snapshot(dsi_ctrl, "first-kick");
+ 	}
+ error:
++	if (rc)
++		dsi_discard_cmd_batch(dsi_ctrl);
+ 	if (buffer)
+ 		devm_kfree(&dsi_ctrl->pdev->dev, buffer);
+ 	return rc;
+@@ -3468,8 +3485,19 @@ int dsi_ctrl_transfer_prepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
+ 	if (!dsi_ctrl)
+ 		return -EINVAL;
+ 
+-	if ((flags & DSI_CTRL_CMD_FETCH_MEMORY) && (dsi_ctrl->cmd_len != 0))
+-		return rc;
++	/* A queued batch already holds one power and clock vote. Reads add
++	 * their own maximum-return-size prefix and cannot finish a write batch.
++	 */
++	if (dsi_ctrl->cmd_len) {
++		if (flags & DSI_CTRL_CMD_READ) {
++			dsi_ctrl_transfer_cleanup(dsi_ctrl);
++			return -ENOTSUPP;
++		}
++		return 0;
++	}
++
++	if ((flags & DSI_CTRL_CMD_READ) && !(flags & DSI_CTRL_CMD_LAST_COMMAND))
++		return -ENOTSUPP;
+ 
+ 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, flags);
+ 
+@@ -3503,6 +3531,8 @@ int dsi_ctrl_transfer_prepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
+ 	rc = dsi_ctrl_set_cmd_engine_state(dsi_ctrl, DSI_CTRL_ENGINE_ON, false);
+ 	if (rc) {
+ 		DSI_CTRL_ERR(dsi_ctrl, "failed to enable command engine: %d\n", rc);
++		if (!(flags & DSI_CTRL_CMD_READ))
++			dsi_ctrl_mask_error_status_interrupts(dsi_ctrl, mask, false);
+ 		mutex_unlock(&dsi_ctrl->ctrl_lock);
+ 		goto error_disable_clks;
+ 	}
+@@ -3557,8 +3587,10 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd)
+ 					rc);
+ 	}
+ 
+-	cmd->ts = dsi_ctrl->cmd_success_ts;
+-	dsi_ctrl_update_state(dsi_ctrl, DSI_CTRL_OP_CMD_TX, 0x0);
++	if (rc >= 0) {
++		cmd->ts = dsi_ctrl->cmd_success_ts;
++		dsi_ctrl_update_state(dsi_ctrl, DSI_CTRL_OP_CMD_TX, 0x0);
++	}
+ 
+ 	mutex_unlock(&dsi_ctrl->ctrl_lock);
+ 	return rc;
+@@ -3574,6 +3606,8 @@ void dsi_ctrl_transfer_cleanup(struct dsi_ctrl *dsi_ctrl)
+ 
+ 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, dsi_ctrl->pending_cmd_flags);
+ 
++	dsi_discard_cmd_batch(dsi_ctrl);
++
+ 	/* Command engine disable, unmask overflow, remove vote on clocks and gdsc */
+ 	rc = dsi_ctrl_set_cmd_engine_state(dsi_ctrl, DSI_CTRL_ENGINE_OFF, false);
+ 	if (rc)
+@@ -3599,6 +3633,7 @@ void dsi_ctrl_transfer_cleanup(struct dsi_ctrl *dsi_ctrl)
+  * dsi_ctrl_transfer_unprepare() - Clean up post a command transfer
+  * @dsi_ctrl:                 DSI controller handle.
+  * @flags:                    Controller flags of the command
++ * @rc:                       Negative on failure before trigger
+  *
+  * After the DSI controller has been programmed to trigger a DCS command
+  * the post transfer API is used to check for success and clean up the
+@@ -3606,13 +3641,21 @@ void dsi_ctrl_transfer_cleanup(struct dsi_ctrl *dsi_ctrl)
+  * scheduled on the same thread or queued.
+  *
+  */
+-void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
++void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags, int rc)
+ {
+ 	if (!dsi_ctrl)
+ 		return;
+ 
+ 	dsi_ctrl->pending_cmd_flags = flags;
+ 
++	/* Nothing was triggered. Drop even non-final batches, without waiting
++	 * for an interrupt or scheduling asynchronous completion.
++	 */
++	if (rc < 0) {
++		dsi_ctrl_transfer_cleanup(dsi_ctrl);
++		return;
++	}
++
+ 	if (!(flags & DSI_CTRL_CMD_LAST_COMMAND))
+ 		return;
+ 
+diff --git a/msm/dsi/dsi_ctrl.h b/msm/dsi/dsi_ctrl.h
+index 7b6e0bf..dd7c121 100644
+--- a/msm/dsi/dsi_ctrl.h
++++ b/msm/dsi/dsi_ctrl.h
+@@ -637,6 +637,7 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd);
+  * dsi_ctrl_transfer_unprepare() - Clean up post a command transfer
+  * @dsi_ctrl:                 DSI controller handle.
+  * @flags:                    Controller flags of the command
++ * @rc:                       Negative on failure before trigger
+  *
+  * After the DSI controller has been programmed to trigger a DCS command
+  * the post transfer API is used to check for success and clean up the
+@@ -644,7 +645,7 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd);
+  * scheduled on the same thread or queued.
+  *
+  */
+-void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags);
++void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags, int rc);
+ 
+ /**
+  * dsi_ctrl_cmd_tx_trigger() - Trigger a deferred command.
+diff --git a/msm/dsi/dsi_display.c b/msm/dsi/dsi_display.c
+index 88c0539..a655522 100644
+--- a/msm/dsi/dsi_display.c
++++ b/msm/dsi/dsi_display.c
+@@ -796,7 +796,9 @@ static int dsi_display_read_status(struct dsi_display_ctrl *ctrl,
+ 			start += lenp[i];
+ 		}
+ 
+-		dsi_ctrl_transfer_unprepare(ctrl->ctrl, cmds[i].ctrl_flags);
++		dsi_ctrl_transfer_unprepare(ctrl->ctrl, cmds[i].ctrl_flags, rc);
++		if (rc < 0)
++			return rc;
+ 	}
+ 
+ 	return rc;
+@@ -1120,7 +1122,7 @@ static int dsi_display_cmd_rx(struct dsi_display *display,
+ 	rc = dsi_ctrl_cmd_transfer(m_ctrl->ctrl, cmd);
+ 	if (rc <= 0)
+ 		DSI_ERR("rx cmd transfer failed rc = %d\n", rc);
+-	dsi_ctrl_transfer_unprepare(m_ctrl->ctrl, cmd->ctrl_flags);
++	dsi_ctrl_transfer_unprepare(m_ctrl->ctrl, cmd->ctrl_flags, rc);
+ 
+ enable_error_interrupts:
+ 	dsi_display_toggle_error_interrupt_status(display, true);
+@@ -3318,7 +3320,7 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd
+ {
+ 	int rc = 0;
+ 	struct dsi_display_ctrl *ctrl, *m_ctrl;
+-	int i;
++	int i, prepared = 0;
+ 	u32 flags = 0;
+ 
+ 	if (phy_pll_bypass(display))
+@@ -3339,11 +3341,9 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd
+ 		if (rc) {
+ 			DSI_ERR("[%s] prepare for cmd transfer failed,rc=%d\n",
+ 				   display->name, rc);
+-			if (ctrl != m_ctrl)
+-				dsi_ctrl_transfer_unprepare(m_ctrl->ctrl, flags |
+-						DSI_CTRL_CMD_BROADCAST_MASTER);
+-			return rc;
++			goto error;
+ 		}
++		prepared++;
+ 	}
+ 
+ 	cmd->ctrl_flags |= DSI_CTRL_CMD_BROADCAST_MASTER;
+@@ -3383,12 +3383,13 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd
+ 	}
+ 
+ error:
+-	display_for_each_ctrl(i, display) {
++	cmd->ctrl_flags &= ~DSI_CTRL_CMD_BROADCAST_MASTER;
++	for (i = 0; i < prepared; i++) {
+ 		ctrl = &display->ctrl[i];
+ 		flags = cmd->ctrl_flags;
+ 		if (ctrl == m_ctrl)
+ 			flags |= DSI_CTRL_CMD_BROADCAST_MASTER;
+-		dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
++		dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags, rc);
+ 	}
+ 
+ 	return rc;
+@@ -3474,10 +3475,10 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
+ 			if ((ctrl->ctrl->pending_cmd_flags & DSI_CTRL_CMD_FETCH_MEMORY) &&
+ 				ctrl->ctrl->cmd_len != 0) {
+ 				dsi_ctrl_transfer_cleanup(ctrl->ctrl);
+-				ctrl->ctrl->cmd_len = 0;
++				rc = -EAGAIN;
+ 			}
+ 		}
+-		return 0;
++		return rc;
+ 	}
+ 
+ 	rc = dsi_display_wake_up(display);
+@@ -3523,7 +3524,7 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
+ 		if (rc)
+ 			DSI_ERR("[%s] cmd transfer failed, rc=%d\n", display->name, rc);
+ 
+-		dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
++		dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags, rc);
+ 	}
+ 
+ error:

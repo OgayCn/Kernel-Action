@@ -3,3 +3,6 @@
 0003-sde-scope-the-TE-interrupt-to-one-status-check.patch
 0004-sde-publish-complete-DSI-command-batches.patch
 0005-sde-sample-live-DSI-state-at-first-transfer-and-timeout.patch
+0006-sde-discard-incomplete-DSI-batches-on-errors.patch
+0007-sde-unwind-partially-created-display-workers.patch
+0008-sde-fail-IRQ-setup-before-using-incomplete-tables.patch

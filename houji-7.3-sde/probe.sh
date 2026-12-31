@@ -23,6 +23,10 @@ cat "$c.conf" "${c}conf.h"
 sed -i "/^KBUILD_EXTRA_SYMBOLS/d" "$s/msm/Kbuild"
 # 设备树：能否编译，以及合并后的关键数值
 q="$k/arch/arm64/boot/dts/qcom"; bash "$here/dts/fetch.sh" "$q/sde"; cp "$here/dts/sm8650-xiaomi-houji-sde.dts" "$q/"
+# Replay N3 command lists through the patched C before spending time on the module.
+HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dts "$q/sde"
+HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
+HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
 grep -q houji-sde.dtb "$q/Makefile" || echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-xiaomi-houji-sde.dtb' >> "$q/Makefile"
 make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS=-@ qcom/sm8650-xiaomi-houji-sde.dtb > "$out/dtb.log" 2>&1 || { tail -n 60 "$out/dtb.log"; echo '::error::设备树编译失败'; exit 1; }
 grep -E 'Warning|warning' "$out/dtb.log" | sort | uniq -c | sort -rn | sed -n '1,30p' || true; cp "$q/sm8650-xiaomi-houji-sde.dtb" "$out/"; echo '设备树编译通过'
