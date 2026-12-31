@@ -14,6 +14,7 @@ DRIVERS = "sys/bus/platform/drivers"
 G = SOC + "/qcom,gmu@3d68000"
 K = SOC + "/qcom,kgsl-3d0@3d00000"
 PATH = "sys/module/firmware_class/parameters/path"
+CONFIG = "proc/sys/kernel/firmware_config/"
 NAMES = ("gen70900_sqe.fw", "gmu_gen70900.bin", "gen70900_zap.mbn")
 PHASES = ["board", "display", "firmware", "insmod", "devices"]
 GROUPS = {
@@ -32,6 +33,12 @@ GROUPS = {
 }
 CASES = {name: result for result, names in GROUPS.items() for name in names.split()}
 CASES.update({"timeout-" + name: "TIMEOUT " + name for name in PHASES})
+EARLY = {case: state for case, state in CASES.items()
+         if state != "firmware" and case not in ("existing", "change_fw", "vendor_odm", "all_odm", "no_manifest")}
+EARLY.update({"no_force": "firmware", "ignored": "firmware", "unknown_force": "firmware",
+              "no_ignore": "firmware", "external_path": "firmware", "absent_path": "firmware",
+              "forced": "REGISTERED", "ignore_changed": "devices", "wrong_option": "arguments",
+              "extra_option": "arguments"})
 
 
 def tree(dtb):
@@ -51,7 +58,7 @@ def tree(dtb):
     return props
 
 
-def fixture(case, props):
+def fixture(case, props, early=False):
     data = {f: ("simulation " + f).encode() for f in NAMES}
     lines = [f"{hashlib.sha256(b).hexdigest()}  {f}\n" for f, b in data.items()]
     nr = 12 if case == "high" else 0
@@ -120,6 +127,14 @@ def fixture(case, props):
     if case in changes:
         path, value = changes[case]
         files[path] = value
+    if early:
+        files = {path: v for path, v in files.items() if not path.startswith(("vendor/", "odm/", "houji/fw."))}
+        if case != "no_force":
+            files[CONFIG + "force_sysfs_fallback"] = {"forced": "1\n", "unknown_force": "2\n"}.get(case, "0\n")
+        if case != "no_ignore":
+            files[CONFIG + "ignore_sysfs_fallback"] = "1\n" if case == "ignored" else "0\n"
+        if case == "external_path":
+            files[PATH] = "/run/fw\n"
     return files
 
 
@@ -128,7 +143,13 @@ stall() { IFS= read -r x < stall; }
 fake_load() {
     echo LOAD
     [ "$#" = 2 ] && [ "$1" = "$res/msm_kgsl.ko" ] && [ "$2" = houji_skip_snapshot=1 ] &&
-        verified "$(cat "$fwpath")" && [ -e "$once/before" ] || return 54
+        [ -e "$once/before" ] || return 54
+    if [ "$early" = yes ]; then
+        [ ! -e "$once/path" ] && [ ! -e "$once/fw" ] && [ ! -e "$res/fw.sha256" ] &&
+            [ ! -e vendor ] && [ ! -e odm ] && [ -z "$(cat "$fwpath")" ] || return 55
+    else
+        verified "$(cat "$fwpath")" || return 56
+    fi
     [ "$case_id" != load_failed ] || return 2
     [ "$case_id" = no_kgsl ] && return 0
     mkdir "$sys/module/msm_kgsl" "$sys/class/kgsl" "$drivers/kgsl-3d" || return 3
@@ -147,6 +168,7 @@ fake_load() {
         lost_display) mv dev/dri/card0 gone;;
         lost_heap) mv dev/dma_heap/qcom,system gone;;
         changed_path) echo /other > "$fwpath";;
+        ignore_changed) echo 1 > "$fwconfig/ignore_sysfs_fallback";;
         change_fw) echo corrupt > "$(cat "$fwpath")/gen70900_sqe.fw";;
         reindexed)
             d=$mdp/drm
@@ -169,7 +191,7 @@ sleep() {
 def mock():
     src = (HERE / "graphics-ready.sh").read_text(encoding="utf8")
     changes = {"\n" + name + "=/": "\n" + name + "=$PWD/"
-               for name in ("sys", "dev", "res", "vendor", "odm", "vendor_odm")}
+               for name in ("sys", "dev", "res", "vendor", "odm", "vendor_odm", "fwconfig")}
     changes.update({'[ "$#" = 0 ]': STUB + '\n[ "$#" = 0 ]',
                     "bounded 40 insmod insmod": "bounded 40 insmod fake_load",
                     'log "start $phase"': 'log "start $phase"\n    if [ "$case_id" = "timeout-$phase" ]; '
@@ -182,20 +204,26 @@ def mock():
     return src
 
 
-def guest(binary, props):
+def guest(binary, props, early=False):
+    cases = EARLY if early else CASES
     init = """#!/bin/busybox sh
 export PATH=/bin
 /bin/busybox mount -t proc proc /proc
 /bin/busybox --install -s /bin
 export case_id
-for case_id in """ + " ".join(CASES) + """; do
+for case_id in """ + " ".join(cases) + """; do
     cd /cases/$case_id || break
     mkfifo stall || break
     case "$case_id" in existing|conflict) echo "$PWD/supply" > """ + PATH + """;; esac
     echo "BEGIN $case_id"
-    sh /graphics
+    set -- """ + ("--before-init" if early else "") + """
+    case "$case_id" in
+        wrong_option) set -- --bad;;
+        extra_option) set -- --before-init extra;;
+    esac
+    sh /graphics "$@"
     echo "END $?"
-    sh /graphics
+    sh /graphics "$@"
     echo "REPLAY $?"
     case "$case_id" in existing|conflict)
         [ "$(cat """ + PATH + """)" = "$PWD/supply" ] && [ ! -e dev/.houji-graphics/fw ] || break;;
@@ -207,8 +235,8 @@ poweroff -f
 """
     files = {"bin": None, "dev": None, "proc": None, "dev/console": (5, 1), "dev/null": (1, 3),
              "bin/busybox": binary, "init": init, "graphics": mock(), "cases": None}
-    for case in CASES:
-        for key, val in fixture(case, props).items():
+    for case in cases:
+        for key, val in fixture(case, props, early).items():
             path = f"cases/{case}/{key}"
             for m in re.finditer("/", path):
                 files.setdefault(path[:m.start()], None)
@@ -216,16 +244,19 @@ poweroff -f
     return common["archive"](files)
 
 
-def verify(log):
-    assert "DONE " + list(CASES)[-1] in log and not re.search("Kernel panic|Oops:|BUG:|WARNING:", log), log[-1200:]
+def verify(log, early=False):
+    cases = EARLY if early else CASES
+    assert "DONE " + list(cases)[-1] in log and not re.search("Kernel panic|Oops:|BUG:|WARNING:", log), log[-1200:]
     errors = []
-    for case, result in CASES.items():
+    for case, result in cases.items():
         assert log.count("BEGIN " + case + "\n") == 1, case
         part = log.split("BEGIN " + case + "\n")[-1].split("\nBEGIN ")[0]
         try:
             body, replay = part.split("\nEND ")
             rc, replay = replay.split("\n", 1)
-            assert "HOUJI-GRAPHICS: FAILED already attempted or no device filesystem\nREPLAY 1" in replay
+            repeat = "arguments" if result == "arguments" else "already attempted or no device filesystem"
+            assert f"HOUJI-GRAPHICS: FAILED {repeat}\nREPLAY 1" in replay
+            assert ("firmware deferred to Android" in body) == (early and result == "REGISTERED")
             assert rc == ("0" if result == "REGISTERED" else "124" if result.startswith("TIMEOUT ") else "1")
             if result == "REGISTERED":
                 n = 12 if case == "high" else 0
@@ -240,8 +271,9 @@ def verify(log):
         except (ValueError, AssertionError):
             errors.append(case + "\n" + part[:480])
     assert not errors, f"{len(errors)} unexpected results\n" + "\n".join(errors[:4])
-    print(f"PASS {len(CASES)} graphics registrations and {len(CASES)} duplicate refusals")
+    print(f"PASS {len(cases)} {'early' if early else 'late'} graphics cases and repeat refusals")
 
 
 if __name__ == "__main__":
     common["run"](__doc__, guest, tree, verify)
+    common["run"](__doc__, lambda b, p: guest(b, p, True), tree, lambda log: verify(log, True))

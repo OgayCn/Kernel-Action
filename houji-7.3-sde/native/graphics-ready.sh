@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Run once in the system's device namespace, after vendor/odm and ueventd
-# are ready and before launching any allocator, compositor or GPU client.
+# Run exactly once. --before-init registers devices on devtmpfs, deferring
+# firmware to Android. Without options the late lab test checks supply first.
 # Do not open a graphics device or start/restart services here.
 set -u
 export PATH=/bin:/system/bin
@@ -14,6 +14,7 @@ odm=/odm/firmware
 vendor_odm=/vendor/odm/firmware
 once=$dev/.houji-graphics
 fwpath=$sys/module/firmware_class/parameters/path
+fwconfig=/proc/sys/kernel/firmware_config
 soc=$sys/firmware/devicetree/base/soc
 drivers=$sys/bus/platform/drivers
 mdp=$drivers/msm_drm/ae00000.qcom,mdss_mdp
@@ -158,30 +159,55 @@ loaded() {
     return 1
 }
 
+early_supply() {
+    # At registration there is no mounted vendor. Leave the system-wide
+    # firmware path alone. The board's early-init enables normal fallback.
+    local current
+    current=$(cat "$fwpath") && [ -z "$current" ] &&
+        [ "$(cat "$fwconfig/ignore_sysfs_fallback")" = 0 ] &&
+        [ -w "$fwconfig/force_sysfs_fallback" ] || return 1
+    case "$(cat "$fwconfig/force_sysfs_fallback")" in 0|1) return 0;; *) return 1;; esac
+}
+
 ready() {
     local tries=10 current
     until loaded; do
         [ "$tries" -gt 0 ] && sleep 1 || return 1
         tries=$((tries - 1))
     done
-    current=$(cat "$once/path") &&
-        [ "$(cat "$fwpath")" = "$current" ] &&
-        verified "$current" && display after &&
+    if [ "$early" = yes ]; then
+        early_supply || return 1
+    else
+        current=$(cat "$once/path") &&
+            [ "$(cat "$fwpath")" = "$current" ] && verified "$current" || return 1
+    fi
+    display after &&
         cmp -s "$once/before" "$once/after" && loaded
 }
 
+early=no
+if [ "$#" = 1 ] && [ "$1" = --before-init ]; then
+    early=yes
+    shift
+fi
 [ "$#" = 0 ] || fail arguments
 mkdir "$once" 2>/dev/null || fail "already attempted or no device filesystem"
-[ -s "$res/msm_kgsl.ko" ] && [ -s "$res/fw.sha256" ] || fail files
-for app in cat cmp cp sha256sum stat grep insmod sleep; do
+[ -s "$res/msm_kgsl.ko" ] && { [ "$early" = yes ] || [ -s "$res/fw.sha256" ]; } || fail files
+for app in cat cmp stat grep insmod sleep usleep; do
     command -v "$app" >/dev/null || fail "missing $app"
 done
 absent || fail "KGSL present"
 bounded 5 board check_board
 bounded 10 display display before
-bounded 15 firmware firmware
+if [ "$early" = yes ]; then
+    bounded 5 firmware early_supply
+else
+    command -v cp >/dev/null && command -v sha256sum >/dev/null || fail tools
+    bounded 15 firmware firmware
+fi
 absent || fail "KGSL raced"
 bounded 40 insmod insmod "$res/msm_kgsl.ko" houji_skip_snapshot=1
 bounded 20 devices ready
 IFS= read -r card < "$once/after" || fail card
+[ "$early" != yes ] || log "firmware deferred to Android"
 log "REGISTERED $card-DSI-1 kgsl-3d0 qcom,system"

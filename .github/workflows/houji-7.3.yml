@@ -1,5 +1,5 @@
-name: 小米 14 / android18-7.3 测试构建
-# 只产出 Actions 测试包，不创建 Release。
+name: 小米 14 / android18-7.3 系统适配验证
+# 仅编译和回放，不生成刷机包。
 on:
   push:
     branches: [port/houji-android18-7.3, 'port/houji-android18-7.3-*']
@@ -138,6 +138,11 @@ jobs:
         run: |
           python3 -B houji-7.3-sde/native/test-sample-progress.py --kernel in/Image \
             --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
+      - name: 回放设备注册、图形进度和触摸状态摘要（模拟设备）
+        if: matrix.cpu == 'max'
+        run: |
+          python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
+            --cpu max --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: 'qemu-${{ matrix.cpu }}', path: 'boot-*.log', retention-days: 14 }
@@ -148,88 +153,20 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio zstd
       - uses: actions/download-artifact@v4
         with: { pattern: 'houji-*', merge-multiple: true, path: in }
       - run: bash houji-7.3/ci/wp-test/run.sh in/Image in/initramfs.cpio.gz
+      - name: 核对首阶段依赖并实际加载 zsmalloc 和 zram
+        run: |
+          mkdir -p "$RUNNER_TEMP/first-stage"
+          tar --zstd -xf in/modules.tar.zst -C "$RUNNER_TEMP/first-stage"
+          python3 -B houji-7.3-sde/native/test-first-stage.py --kernel in/Image \
+            --module-tree "$RUNNER_TEMP/first-stage" --ramdisk in/initramfs.cpio.gz
+      - name: 验证系统启动前的双分区保护和失败停止（虚拟 UFS）
+        run: |
+          python3 -B houji-7.3-sde/native/test-storage.py --kernel in/Image \
+            --ramdisk in/initramfs.cpio.gz
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: wp-test, path: 'wp-test-*.log', retention-days: 14 }
-  package:
-    name: AK3 测试包
-    # Validation branches ending in -ci stop after the full kernel and guest tests.
-    if: ${{ !endsWith(github.ref_name, '-ci') }}
-    needs: [dtb, qemu, writeprotect]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler zip busybox-static kmod cpio zstd lz4 qemu-system-arm
-      - uses: actions/download-artifact@v4
-        with: { pattern: 'houji-*', merge-multiple: true, path: in }
-      - name: 打包并核对 ABL 约束
-        env: { PATCH_ACCESS_TOKEN: '${{ secrets.PATCH_ACCESS_TOKEN }}' }
-        run: |
-          set -euo pipefail; source houji-7.3/PINS.env
-          bash houji-7.3/ci/prepare-armada.sh armada in/sm8650-xiaomi-houji{,-sde}.dtb
-          bash houji-7.3/ci/modules.sh in/modules.tar.zst in/initramfs.cpio.gz
-          if zcat in/initramfs.cpio.gz | grep -aq wptest; then echo '::error::成品中混入了写入测试程序'; exit 1; fi
-          grep -qx 'CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT=y' in/kernel.config
-          # 测试机 OS4.0.2.0 的 boot 安全补丁级别是 2026-11-01，参考项目按 OS3 写的是 2026-02-01
-          python3 - "$BOOT_PATCH_LEVEL" <<'PY'
-          import json, sys
-          p = 'armada/ports/houji/sources.json'; d = json.load(open(p))
-          d['firmware']['bootloader_compatibility']['os_patch_level'] = sys.argv[1]
-          json.dump(d, open(p, 'w'), indent=2)
-          PY
-          python3 armada/ports/houji/pack-images.py in armada/ports/houji/firmware/stock
-          git clone -q --depth=1 "https://x-access-token:${PATCH_ACCESS_TOKEN}@github.com/OgayCn/Kernel-Patch.git" kp
-          cp -r kp/AnyKernel3 ak; cp houji-7.3/anykernel/anykernel.sh ak/
-          cp in/{boot,init_boot,vendor_boot,dtbo}.img ak/
-          bash houji-7.3/ci/test-ak3.sh ak busybox sh
-          # HyperOS 尝试包：小米的 init 不在包内，刷机时从手机自己的备份中取
-          bash houji-7.3/ci/pack-hyperos.sh in armada/build_files/vendor/mkbootimg/mkbootimg.py in/dtbo.img hy
-          timeout 200 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a76 -smp 4 -m 3G -nographic -no-reboot -kernel in/Image -initrd hy/ramdisk-houji.lz4 \
-            -append 'console=ttyAMA0 rdinit=/houji/start panic=-1 ufshcd_core.houji_overlay=1 houji_permissive=1' > hy.log 2>&1 </dev/null || true
-          grep -E 'HOUJI-(START|INIT)' hy.log; grep -q 'diagnostic mode: not a Xiaomi 14' hy.log; grep -q 'HOUJI-INIT: READY' hy.log
-          bash houji-7.3/ci/agent-test/run.sh in/Image hy/ramdisk-houji.lz4
-          bash houji-7.3/ci/test-ak3.sh hy busybox sh
-          cp -r kp/AnyKernel3 ak2; cp houji-7.3/anykernel/anykernel.sh hy/{boot,vendor_boot,dtbo}.img hy/ramdisk-houji.lz4 ak2/
-          # 独立 GPU 诊断包：先模拟刷机，再启动手机上会组装出的 ramdisk（固件为替代文件：原校验表应不通过，换上替代文件的校验表应通过）
-          bash houji-7.3/ci/pack-gpu.sh in hy armada/build_files/vendor/mkbootimg/mkbootimg.py gp
-          GPU_RD="$PWD/gpu.rd" bash houji-7.3/ci/test-ak3.sh gp busybox sh
-          mkdir -p seg/houji; cp gpu.rd.sha256 seg/houji/fw.sha256; { cat gpu.rd; (cd seg && find houji | cpio -o -H newc -R 0:0 --quiet); } > gpu-ok.rd
-          bash houji-7.3/ci/qemu.sh in/Image gpu.rd cortex-a76 gpu-diag.log > gpu-diag.txt & a=$!
-          bash houji-7.3/ci/qemu.sh in/Image gpu-ok.rd cortex-a76 gpu-ok.log & b=$!; wait $a || { cat gpu-diag.txt; exit 1; }; wait $b
-          grep -q 'HOUJI-INIT: gpu firmware ok state ready' gpu-ok.log
-          for want in 'gpu firmware BAD state done' 'gpu driver loads' 'gpu test without a GPU returns 1' 'gpu marks ok'; do grep -q "HOUJI-INIT: $want" gpu-diag.log || { echo "::error::GPU 诊断缺少: $want"; exit 1; }; done
-          for f in gen70900_sqe.fw gmu_gen70900.bin gen70900_zap.mbn; do grep -q "^$f: FAILED" gpu-diag.log || { echo "::error::固件没有解包: $f"; exit 1; }; done
-          cp -r kp/AnyKernel3 ak3; cp houji-7.3/anykernel/anykernel.sh gp/* ak3/
-          # 点屏诊断包：同一内核，换成带高通显示节点的设备树；QEMU 中没有显示硬件，驱动应能加载到查找设备那一步
-          cp -r in in2; cp in/sm8650-xiaomi-houji-sde.dtb in2/sm8650-xiaomi-houji.dtb
-          python3 houji-7.3-sde/dts/check-shared.py in/sm8650-xiaomi-houji.dtb in/sm8650-xiaomi-houji-sde.dtb
-          if grep -qx coexist houji-7.3-sde/diag/profile; then
-            python3 houji-7.3/ci/rename-nodes.py in/sm8650-xiaomi-houji-sde.dtb in2/sm8650-xiaomi-houji.dtb \
-              soc@0=soc usb@a600000=dwc3@a600000
-            cmp in2/sm8650-xiaomi-houji.dtb in/ci-only/native-rgb.dtb
-          fi
-          python3 houji-7.3/ci/check-reserved.py in2/sm8650-xiaomi-houji.dtb houji-7.3/ci/reserved-OS4.0.2.0.XNCCN.txt
-          python3 armada/ports/houji/pack-images.py in2 armada/ports/houji/firmware/stock
-          bash houji-7.3-sde/diag/pack.sh in2 armada/build_files/vendor/mkbootimg/mkbootimg.py sd; mv sd/display.rd .; cp in2/{vendor_boot,dtbo}.img sd/
-          bash houji-7.3/ci/test-ak3.sh sd busybox sh
-          bash houji-7.3/ci/qemu.sh in/Image display.rd cortex-a76 display.log > display.txt || { cat display.txt; exit 1; }
-          if grep -qx coexist houji-7.3-sde/diag/profile; then
-            grep -qE '^HOUJI-INIT: coexist early handoff rejects dummy board[[:space:]]*$' display.log
-          fi
-          grep 'HOUJI-INIT: sde' display.log; grep -q "HOUJI-INIT: sde module: .*No such device" display.log; grep -q 'KMS-TEST: no msm_drm device FAILED' display.log; grep -qE 'HOUJI-INIT: sde kmstest without a display returns 1[[:space:]]*$' display.log; grep -q 'HOUJI-INIT: gpu marks ok' display.log
-          cp -r kp/AnyKernel3 ak4; cp houji-7.3/anykernel/anykernel.sh sd/* ak4/
-          V="$(cat in/release.txt)-${GITHUB_SHA::8}"; mkdir dist
-          (cd ak && zip -qr9 "../dist/houji-$V-AK3-TEST.zip" .)
-          (cd ak2 && zip -qr9 "../dist/houji-$V-HYPEROS-ATTEMPT.zip" .)
-          (cd ak3 && zip -qr9 "../dist/houji-$V-GPU-DIAG.zip" .)
-          (cd ak4 && zip -qr9 "../dist/houji-$V-DISPLAY-DIAG.zip" .)
-          cp hy/sm8650-xiaomi-houji-kgsl-final.dtb dist/
-          cp in/{modules.tar.zst,kernel.config,images.json,sm8650-xiaomi-houji.dtb} houji-7.3/README.md dist/
-          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
-      - uses: actions/upload-artifact@v6
-        with: { name: houji-7.3-AK3-TEST, path: dist, retention-days: 14 }

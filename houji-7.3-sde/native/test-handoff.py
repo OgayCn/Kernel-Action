@@ -311,10 +311,10 @@ def verify(log):
     print(f"PASS {len(CASES)} BusyBox handoffs, {len(CASES)} duplicate refusals, {len(PHASES)} bounded stages")
 
 
-def run(description, build_guest, read_tree, check):
+def run(description, build_guest, read_tree, check, *, needs_dtb=True):
     p = argparse.ArgumentParser(description=description)
     p.add_argument("--qemu", type=Path, default=shutil.which("qemu-system-aarch64"))
-    p.add_argument("--dtb", type=Path, required=True)
+    p.add_argument("--dtb", type=Path, required=needs_dtb)
     p.add_argument("--kernel", type=Path, required=True)
     p.add_argument("--ramdisk", type=Path, required=True)
     p.add_argument("--cpu", choices=("cortex-a76", "max"), default="cortex-a76")

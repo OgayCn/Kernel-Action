@@ -56,3 +56,22 @@ python3 -B houji-7.3-sde/native/test-progress.py
 python3 -B houji-7.3-sde/native/test-sample-progress.py --kernel in/Image \
   --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
 ```
+
+## 原厂 init 前的准备与回放
+
+本分支只生成验证产物。未生成真机测试包。内核补丁队列不再应用 0081、0082，保留正常的 SELinux 和重启行为。
+
+- 用 `guard-storage.sh` 在交接前检查 UFS 主控、设备号、4 KiB 逻辑块、分区边界和两个不重叠的区间。要求已经启用内存写入层，且两个区间经内核回读确认后，才分别检查开头、内部、尾端是否全零。样本不落盘。任何错误都应停在交接前。同一启动不重复登记。此检查不能代替写保护，也不能证明所有实机存储路径均已验证。
+- 首阶段检查基于 7.3.6 最终配置、模块依赖和导入符号。从同一归档选出 zsmalloc 和 zram，按内核版本生成 Android 的普通启动目录。ARM64 回放实际加载这两件模块，只核对设备注册，未启用交换空间。没有运行 Android 的 init，也没有测试恢复模式。
+- 早期模式 `graphics-ready.sh --before-init` 只在临时 devtmpfs 检查显示、堆、GPU 和 GMU 注册。不会访问 vendor、复制固件、设置全局搜索路径、打开显卡或启动图形服务。下一步需由原厂 init、ueventd 和首个正常客户端完成冷枚举与按需固件加载。晚期模式的固件试验单独保留，两种模式不可在同次启动串联。
+- `observe.sh` 和 `touch-passive.sh` 仅输出固定枚举，无法读取记为 unknown。没有打开输入设备、采集触点、请求手势或操作屏幕。显示计数的独立变化不能证明画面正确。
+
+```sh
+mkdir -p modules
+tar --zstd -xf in/modules.tar.zst -C modules
+python3 -B houji-7.3-sde/native/test-first-stage.py --kernel in/Image \
+  --module-tree modules --ramdisk in/initramfs.cpio.gz
+python3 -B houji-7.3-sde/native/test-storage.py --kernel in/Image --ramdisk in/initramfs.cpio.gz
+python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
+  --cpu max --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
+```
