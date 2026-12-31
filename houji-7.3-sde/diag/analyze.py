@@ -632,6 +632,14 @@ def touch_comparison(pre, dmesg, levels):
         parsed[label] = result
     # Keep the B32 broad/rest verdict even when some groups look reversible.
     status = "inconclusive"
+    limits = []
+    # Opposite signs may cancel in the phase mean and evade the same-sign
+    # count. The second-largest response is reported in power-of-two bins.
+    # Bin 2 spans [4,8) so even this bin can hide multiple 6-sigma outliers.
+    if any(w["peak"] >= 2 for w in control["windows"].values()):
+        limits.append("control_peak")
+    if any(levels["windows"][k]["peak"] >= 2 for k in ("idle", "rest1", "rest2")):
+        limits.append("rest_peak")
     if (control["status"] != "inconclusive" or
             any(any(v.values()) for v in parsed["watch"].values()) or
             any(max(w[f] for f in ("pos", "neg", "broad", "common")) > w["frames"] * 0.005
@@ -648,9 +656,16 @@ def touch_comparison(pre, dmesg, levels):
         # compares individual frames against the initial baseline. In case
         # of disagreement, keep both observations but do not infer recovery.
         direction = "neg" if parsed["press"]["single"]["on"] == 1 else "pos"
-        if sparse_change(levels["windows"], direction):
+        if not sparse_change(levels["windows"], direction):
+            limits.append("direction_conflict")
+        elif any(2 * levels["windows"][k][direction] < levels["windows"][k]["frames"]
+                 for k in ("single", "double")):
+            # Two short pulses can move both means. Require same-sign
+            # evidence in at least half the frames of each six-second cue.
+            limits.append("short_response")
+        if not limits:
             status = "reversible_change_in_both_windows"
-    return dict(status=status, control=control, groups=parsed, contacts="unverified")
+    return dict(status=status, control=control, groups=parsed, contacts="unverified", limits=limits)
 
 
 def signals(log):

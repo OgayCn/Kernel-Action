@@ -130,6 +130,24 @@ touch_signal
                     assert status(duplicate + log) == status(log + duplicate) == "incomplete"
             conflict = log.replace("on=2 off=1", "on=1 off=2")
             assert conflict != log and status(conflict) == "inconclusive"
+            for trial, names in (("QL", ("idle", "single", "rest1", "double", "rest2")),
+                                 ("LEVEL", ("idle", "rest1", "rest2"))):
+                for name in names:
+                    for peak in (1, 2, 5, 15):
+                        disturbed = re.sub(rf"({trial}: {name} .*? peak=)\d+", rf"\g<1>{peak}", log)
+                        result = module["signals"](disturbed)["touch_comparison"]
+                        assert result["status"] == (outcome if peak < 2 else "inconclusive")
+                        if peak >= 2:
+                            assert result["limits"] == ["control_peak" if trial == "QL" else "rest_peak"]
+            for name in ("single", "double"):
+                pattern = rf"(LEVEL: {name} frames=(\d+) pos=)\d+"
+                frames = int(re.search(pattern, log)[2])
+                threshold = (frames + 1) // 2
+                for n in (10, threshold - 1, threshold):
+                    pulses = re.sub(pattern, rf"\g<1>{n}", log)
+                    result = module["signals"](pulses)["touch_comparison"]
+                    assert result["status"] == (outcome if n == threshold else "inconclusive")
+                    assert result["limits"] == ([] if n == threshold else ["short_response"])
             bad_peak = re.sub(r"(QL: idle .*?)broad=0 common=0 peak=\d+",
                               r"\1broad=1 common=0 peak=0", log)
             assert bad_peak != log and status(bad_peak) == "incomplete"
