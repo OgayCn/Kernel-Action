@@ -133,6 +133,11 @@ jobs:
         run: |
           python3 -B houji-7.3-sde/native/test-graphics-ready.py --kernel in/Image \
             --cpu max --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
+      - name: 验证无翻页事件时的计数采样和判定（模拟设备）
+        if: matrix.cpu == 'cortex-a76'
+        run: |
+          python3 -B houji-7.3-sde/native/test-sample-progress.py --kernel in/Image \
+            --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: 'qemu-${{ matrix.cpu }}', path: 'boot-*.log', retention-days: 14 }
