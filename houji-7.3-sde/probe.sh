@@ -1,24 +1,32 @@
 #!/usr/bin/env bash
-# 离线试编译：小米公开的高通显示驱动（SDE）离 7.3 有多远。只产出清单，不产出可用的模块。
+# 把小米公开的高通显示驱动（SDE）移植补丁针对 7.3 编译，列出还差什么。移植完成前不产出可用的模块。
 # 用法：probe.sh <已配置的内核源码树> <输出目录>
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); k=$(realpath "$1"); out=$(realpath -m "$2"); mkdir -p "$out"; compat="$here/../houji-7.3/kgsl/compat"
 # 小米 14 与 14 Pro 共用的官方源码：vendor_opensource_display-drivers 的 shennong-u-oss
 SDE_COMMIT=abe499b28a74c723bdf619e07add6923d8e3aec8
+# 同一批公开源码中的内核（Xiaomi_Kernel_OpenSource 的 shennong-u-oss），只取高通私有接口的头文件；功能关闭时它们自带空实现
+MI_KERNEL=317e609aa4fb956c3aff565b62215e5a8041ca0c
+HEADERS="linux/ipc_logging.h linux/msm_dma_iommu_mapping.h linux/pinctrl/qcom-pinctrl.h linux/qti-smmu-proxy-callbacks.h linux/usb/dwc3-msm.h soc/qcom/secure_buffer.h
+ linux/soc/qcom/altmode-glink.h linux/soc/qcom/msm_ext_display.h linux/soc/qcom/msm_hw_fence.h linux/soc/qcom/msm_mmrm.h linux/soc/qcom/panel_event_notifier.h linux/soc/qcom/qcom_sync_file.h linux/soc/qcom/spmi-pmic-arb.h"
 w=$(mktemp -d); s="$w/sde"; stub="$w/stub"; mkdir -p "$stub"; git init -q "$s"
 git -C "$s" fetch -q --depth=1 https://github.com/MiCode/vendor_opensource_display-drivers.git "$SDE_COMMIT"; git -C "$s" checkout -q FETCH_HEAD
-# 先只看屏幕输出必需的部分。关掉：可信虚拟机、硬件围栏、HDCP、外接显示、转接芯片、时钟仲裁（MMRM）
+for h in $HEADERS; do mkdir -p "$w/mi/$(dirname "$h")"; curl -fsSL --retry 5 --retry-all-errors -o "$w/mi/$h" "https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/$MI_KERNEL/include/$h"; done
+while read -r p; do [ -z "$p" ] || git -C "$s" apply --whitespace=nowarn "$here/patches/$p" || { echo "::error::补丁失败 $p"; exit 1; }; done < "$here/patches/series"
+# 先只看屏幕输出必需的部分。关掉：可信虚拟机、硬件围栏、HDCP、外接显示、转接芯片、时钟仲裁（MMRM）、显示专用电源协处理器（RSC，改由普通途径投票，与 7.3 自带驱动相同）
 c="$s/config/gki_pineappledisp"
-off='DRM_SDE_VM|QTI_HW_FENCE|QCOM_SPEC_SYNC|HDCP_QSEECOM|DRM_MSM_DP|DRM_MSM_DP_MST|QCOM_WCD939X_I2C|QCOM_FSA4480_I2C|MSM_MMRM|MSM_EXT_DISPLAY|MSM_SDE_ROTATOR'
-sed -i -E "/CONFIG_($off)(=| )/d" "$c.conf"; sed -i -E "/CONFIG_($off)( |\$)/d" "${c}conf.h"; cat "$c.conf" "${c}conf.h"
+off='DRM_SDE_VM|QTI_HW_FENCE|QCOM_SPEC_SYNC|HDCP_QSEECOM|DRM_MSM_DP|DRM_MSM_DP_MST|QCOM_WCD939X_I2C|QCOM_FSA4480_I2C|MSM_MMRM|MSM_EXT_DISPLAY|MSM_SDE_ROTATOR|DRM_SDE_RSC'
+sed -i -E "/CONFIG_($off)(=| )/d" "$c.conf"; sed -i -E "/CONFIG_($off)( |\$)/d" "${c}conf.h"; # 7.3 自带显示驱动的 DP 开关会漏进来，在源码和 make 两侧都关掉
+printf '#undef CONFIG_DRM_MSM_DP\n#undef CONFIG_DRM_MSM_DP_MST\n' >> "${c}conf.h"
+cat "$c.conf" "${c}conf.h"
 # 高通完整构建树里的符号表，这里没有
 sed -i "/^KBUILD_EXTRA_SYMBOLS/d" "$s/msm/Kbuild"
 # 缺失的头文件以实际编译的报错为准：每轮把新发现的用空文件代替，再编译，直到没有新的
 : > "$out/missing-headers.txt"; : > "$out/attempted.txt"
 for round in $(seq 1 30); do
   log="$out/build-$round.log"; r=0
-  make -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -k -j"$(nproc)" M="$s/msm" KERNEL_SRC="$k" DISPLAY_ROOT="$s" CONFIG_ARCH_PINEAPPLE=y KBUILD_MODPOST_WARN=1 \
-    KCFLAGS="-I$compat -I$k/drivers/iommu/arm/arm-smmu -I$stub -Wno-error -ferror-limit=0" modules > "$log" 2>&1 || r=$?
+  make -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -k -j"$(nproc)" M="$s/msm" KERNEL_SRC="$k" DISPLAY_ROOT="$s" CONFIG_ARCH_PINEAPPLE=y KBUILD_MODPOST_WARN=1 CONFIG_DRM_MSM_DP= CONFIG_DRM_MSM_DP_MST= \
+    KCFLAGS="-I$here/compat -I$w/mi -I$compat -I$k/drivers/iommu/arm/arm-smmu -I$stub -include $here/compat/sde-compat.h -Wno-error -ferror-limit=0" modules > "$log" 2>&1 || r=$?
   sed -nE 's/^ +CC \[M\] +([^ ]+\.o)$/\1/p' "$log" | sort -u - "$out/attempted.txt" -o "$out/attempted.txt"
   new=$(sed -nE "s/.*fatal error: '([^']+)' file not found.*/\1/p" "$log" | sort -u)
   echo "第 $round 轮：make 返回 $r，新发现缺失头文件 $(printf '%s' "$new" | grep -c . || true) 个"

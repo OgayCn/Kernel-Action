@@ -1,0 +1,1364 @@
+diff --git a/msm/dsi/dsi_ctrl.c b/msm/dsi/dsi_ctrl.c
+index 5274d4e..9c3e62b 100644
+--- a/msm/dsi/dsi_ctrl.c
++++ b/msm/dsi/dsi_ctrl.c
+@@ -1950,9 +1950,9 @@ static int dsi_ctrl_buffer_deinit(struct dsi_ctrl *dsi_ctrl)
+ 
+ 		msm_gem_put_iova(dsi_ctrl->tx_cmd_buf, aspace);
+ 
+-		mutex_lock(&dsi_ctrl->drm_dev->struct_mutex);
++		mutex_lock(&msm_struct_mutex);
+ 		msm_gem_free_object(dsi_ctrl->tx_cmd_buf);
+-		mutex_unlock(&dsi_ctrl->drm_dev->struct_mutex);
++		mutex_unlock(&msm_struct_mutex);
+ 		dsi_ctrl->tx_cmd_buf = NULL;
+ 	}
+ 
+@@ -2159,7 +2159,7 @@ fail:
+ 	return rc;
+ }
+ 
+-static int dsi_ctrl_dev_remove(struct platform_device *pdev)
++static void dsi_ctrl_dev_remove(struct platform_device *pdev)
+ {
+ 	int rc = 0;
+ 	struct dsi_ctrl *dsi_ctrl;
+@@ -2201,7 +2201,6 @@ static int dsi_ctrl_dev_remove(struct platform_device *pdev)
+ 	devm_kfree(&pdev->dev, dsi_ctrl);
+ 
+ 	platform_set_drvdata(pdev, NULL);
+-	return 0;
+ }
+ 
+ static struct platform_driver dsi_ctrl_driver = {
+diff --git a/msm/dsi/dsi_display.c b/msm/dsi/dsi_display.c
+index 6b86dec..298657b 100644
+--- a/msm/dsi/dsi_display.c
++++ b/msm/dsi/dsi_display.c
+@@ -571,9 +571,10 @@ static int dsi_host_alloc_cmd_tx_buffer(struct dsi_display *display)
+ 			SZ_4K,
+ 			MSM_BO_UNCACHED);
+ 
+-	if ((display->tx_cmd_buf) == NULL) {
++	if (IS_ERR_OR_NULL(display->tx_cmd_buf)) {
+ 		DSI_ERR("Failed to allocate cmd tx buf memory\n");
+-		rc = -ENOMEM;
++		rc = display->tx_cmd_buf ? PTR_ERR(display->tx_cmd_buf) : -ENOMEM;
++		display->tx_cmd_buf = NULL;
+ 		goto error;
+ 	}
+ 
+@@ -632,9 +633,10 @@ free_aspace_cb:
+ 	msm_gem_address_space_unregister_cb(display->aspace,
+ 			dsi_display_aspace_cb_locked, display);
+ free_gem:
+-	mutex_lock(&display->drm_dev->struct_mutex);
++	mutex_lock(&msm_struct_mutex);
+ 	msm_gem_free_object(display->tx_cmd_buf);
+-	mutex_unlock(&display->drm_dev->struct_mutex);
++	display->tx_cmd_buf = NULL;
++	mutex_unlock(&msm_struct_mutex);
+ error:
+ 	return rc;
+ }
+@@ -6075,6 +6077,9 @@ static void dsi_display_unbind(struct device *dev,
+ 	atomic_set(&display->clkrate_change_pending, 0);
+ 	(void)dsi_display_debugfs_deinit(display);
+ 
++	dsi_drm_bridge_cleanup(display->bridge);
++	display->bridge = NULL;
++
+ 	mutex_unlock(&display->display_lock);
+ }
+ 
+@@ -6282,7 +6287,7 @@ end:
+ 	return rc;
+ }
+ 
+-int dsi_display_dev_remove(struct platform_device *pdev)
++void dsi_display_dev_remove(struct platform_device *pdev)
+ {
+ 	int rc = 0, i = 0;
+ 	struct dsi_display *display;
+@@ -6290,7 +6295,7 @@ int dsi_display_dev_remove(struct platform_device *pdev)
+ 
+ 	if (!pdev) {
+ 		DSI_ERR("Invalid device\n");
+-		return -EINVAL;
++		return;
+ 	}
+ 
+ 	display = platform_get_drvdata(pdev);
+@@ -6314,7 +6319,6 @@ int dsi_display_dev_remove(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, NULL);
+ 	devm_kfree(&pdev->dev, display);
+-	return rc;
+ }
+ 
+ int dsi_display_get_num_of_displays(void)
+@@ -6400,8 +6404,12 @@ int dsi_display_drm_bridge_init(struct dsi_display *display,
+ 
+ 	if (display->tx_cmd_buf == NULL) {
+ 		rc = dsi_host_alloc_cmd_tx_buffer(display);
+-		if (rc)
++		if (rc) {
+ 			DSI_ERR("failed to allocate cmd tx buffer memory\n");
++			priv->bridges[--priv->num_bridges] = NULL;
++			display->bridge = NULL;
++			dsi_drm_bridge_cleanup(bridge);
++		}
+ 	}
+ 
+ error:
+@@ -6776,7 +6784,7 @@ int dsi_display_drm_ext_bridge_init(struct dsi_display *display,
+ 		struct drm_encoder *encoder, struct drm_connector *connector)
+ {
+ 	struct drm_device *drm;
+-	struct drm_bridge *bridge;
++	struct drm_bridge *bridge __free(drm_bridge_put) = NULL;
+ 	struct drm_bridge *ext_bridge;
+ 	struct drm_connector *ext_conn;
+ 	struct sde_connector *sde_conn;
+diff --git a/msm/dsi/dsi_display.h b/msm/dsi/dsi_display.h
+index 8842ef7..15f4455 100644
+--- a/msm/dsi/dsi_display.h
++++ b/msm/dsi/dsi_display.h
+@@ -305,7 +305,7 @@ struct dsi_display {
+ };
+ 
+ int dsi_display_dev_probe(struct platform_device *pdev);
+-int dsi_display_dev_remove(struct platform_device *pdev);
++void dsi_display_dev_remove(struct platform_device *pdev);
+ 
+ /**
+  * dsi_display_get_num_of_displays() - returns number of display devices
+diff --git a/msm/dsi/dsi_drm.c b/msm/dsi/dsi_drm.c
+index 32809d7..09a29e9 100644
+--- a/msm/dsi/dsi_drm.c
++++ b/msm/dsi/dsi_drm.c
+@@ -173,6 +173,7 @@ static void dsi_convert_to_msm_mode(const struct dsi_display_mode *dsi_mode,
+ }
+ 
+ static int dsi_bridge_attach(struct drm_bridge *bridge,
++			struct drm_encoder *encoder,
+ 			enum drm_bridge_attach_flags flags)
+ {
+ 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+@@ -188,7 +189,8 @@ static int dsi_bridge_attach(struct drm_bridge *bridge,
+ 
+ }
+ 
+-static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
++static void dsi_bridge_pre_enable(struct drm_bridge *bridge,
++		struct drm_atomic_state *state)
+ {
+ 	int rc = 0;
+ 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+@@ -255,7 +257,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
+ #endif
+ }
+ 
+-static void dsi_bridge_enable(struct drm_bridge *bridge)
++static void dsi_bridge_enable(struct drm_bridge *bridge,
++		struct drm_atomic_state *state)
+ {
+ 	int rc = 0;
+ 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+@@ -299,7 +302,8 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
+ #endif
+ }
+ 
+-static void dsi_bridge_disable(struct drm_bridge *bridge)
++static void dsi_bridge_disable(struct drm_bridge *bridge,
++		struct drm_atomic_state *state)
+ {
+ 	int rc = 0;
+ 	struct dsi_display *display;
+@@ -341,7 +345,8 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
+ 	}
+ }
+ 
+-static void dsi_bridge_post_disable(struct drm_bridge *bridge)
++static void dsi_bridge_post_disable(struct drm_bridge *bridge,
++		struct drm_atomic_state *state)
+ {
+ 	int rc = 0;
+ 	struct dsi_display *display;
+@@ -748,12 +753,15 @@ int dsi_conn_get_mode_info(struct drm_connector *connector,
+ }
+ 
+ static const struct drm_bridge_funcs dsi_bridge_ops = {
++	.atomic_create_state = drm_atomic_helper_bridge_create_state,
++	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+ 	.attach       = dsi_bridge_attach,
+ 	.mode_fixup   = dsi_bridge_mode_fixup,
+-	.pre_enable   = dsi_bridge_pre_enable,
+-	.enable       = dsi_bridge_enable,
+-	.disable      = dsi_bridge_disable,
+-	.post_disable = dsi_bridge_post_disable,
++	.atomic_pre_enable = dsi_bridge_pre_enable,
++	.atomic_enable = dsi_bridge_enable,
++	.atomic_disable = dsi_bridge_disable,
++	.atomic_post_disable = dsi_bridge_post_disable,
+ 	.mode_set     = dsi_bridge_mode_set,
+ };
+ 
+@@ -1339,7 +1347,7 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
+ 	struct msm_display_conn_params *params)
+ {
+ 	struct drm_encoder *encoder;
+-	struct drm_bridge *bridge;
++	struct drm_bridge *bridge __free(drm_bridge_put) = NULL;
+ 	struct dsi_bridge *c_bridge;
+ 	struct dsi_display_mode adj_mode;
+ 	struct dsi_display *display;
+@@ -1440,33 +1448,31 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
+ 	int rc = 0;
+ 	struct dsi_bridge *bridge;
+ 
+-	bridge = kzalloc(sizeof(*bridge), GFP_KERNEL);
+-	if (!bridge) {
+-		rc = -ENOMEM;
+-		goto error;
+-	}
++	/* Reference counted, released together with the device */
++	bridge = devm_drm_bridge_alloc(dev->dev, struct dsi_bridge, base,
++				&dsi_bridge_ops);
++	if (IS_ERR(bridge))
++		return bridge;
+ 
+ 	bridge->display = display;
+-	bridge->base.funcs = &dsi_bridge_ops;
+ 	bridge->base.encoder = encoder;
++	drm_bridge_add(&bridge->base);
+ 
+ 	rc = drm_bridge_attach(encoder, &bridge->base, NULL,
+ 				DRM_BRIDGE_ATTACH_NO_CONNECTOR);
+ 	if (rc) {
+ 		DSI_ERR("failed to attach bridge, rc=%d\n", rc);
+-		goto error_free_bridge;
++		drm_bridge_remove(&bridge->base);
++		return ERR_PTR(rc);
+ 	}
+ 
+ 	return bridge;
+-error_free_bridge:
+-	kfree(bridge);
+-error:
+-	return ERR_PTR(rc);
+ }
+ 
+ void dsi_drm_bridge_cleanup(struct dsi_bridge *bridge)
+ {
+-	kfree(bridge);
++	if (bridge)
++		drm_bridge_remove(&bridge->base);
+ }
+ 
+ static bool is_valid_poms_switch(struct dsi_display_mode *mode_a,
+diff --git a/msm/dsi/dsi_panel.c b/msm/dsi/dsi_panel.c
+index 9dbe21e..cac6d30 100755
+--- a/msm/dsi/dsi_panel.c
++++ b/msm/dsi/dsi_panel.c
+@@ -4137,6 +4137,9 @@ static void dsi_panel_setup_vm_ops(struct dsi_panel *panel, bool trusted_vm_env)
+ 	}
+ }
+ 
++/* The vendor driver never calls through drm_panel, it only needs one to notify */
++static const struct drm_panel_funcs dsi_drm_panel_funcs = { };
++
+ struct dsi_panel *dsi_panel_get(struct device *parent,
+ 				struct device_node *of_node,
+ 				struct device_node *parser_node,
+@@ -4149,9 +4152,11 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
+ 	const char *panel_physical_type;
+ 	int rc = 0;
+ 
+-	panel = kzalloc(sizeof(*panel), GFP_KERNEL);
+-	if (!panel)
+-		return ERR_PTR(-ENOMEM);
++	/* Reference counted, released together with the device */
++	panel = devm_drm_panel_alloc(parent, struct dsi_panel, drm_panel,
++			&dsi_drm_panel_funcs, DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(panel))
++		return panel;
+ 
+ 	dsi_panel_setup_vm_ops(panel, trusted_vm_env);
+ 
+@@ -4259,8 +4264,7 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
+ 	}
+ 
+ 	panel->power_mode = SDE_MODE_DPMS_OFF;
+-	drm_panel_init(&panel->drm_panel, &panel->mipi_device.dev,
+-			NULL, DRM_MODE_CONNECTOR_DSI);
++	panel->drm_panel.dev = &panel->mipi_device.dev;
+ 	panel->mipi_device.dev.of_node = of_node;
+ 
+ 	drm_panel_add(&panel->drm_panel);
+@@ -4271,7 +4275,6 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
+ #endif
+ 	return panel;
+ error:
+-	kfree(panel);
+ 	return ERR_PTR(rc);
+ }
+ 
+@@ -4283,7 +4286,6 @@ void dsi_panel_put(struct dsi_panel *panel)
+ 	dsi_panel_esd_config_deinit(&panel->esd_config);
+ 
+ 	kfree(panel->avr_caps.avr_step_fps_list);
+-	kfree(panel);
+ }
+ 
+ int dsi_panel_drv_init(struct dsi_panel *panel,
+diff --git a/msm/dsi/dsi_phy.c b/msm/dsi/dsi_phy.c
+index 021ba15..461d271 100644
+--- a/msm/dsi/dsi_phy.c
++++ b/msm/dsi/dsi_phy.c
+@@ -483,7 +483,7 @@ fail:
+ 	return rc;
+ }
+ 
+-static int dsi_phy_driver_remove(struct platform_device *pdev)
++static void dsi_phy_driver_remove(struct platform_device *pdev)
+ {
+ 	int rc = 0;
+ 	struct msm_dsi_phy *phy = platform_get_drvdata(pdev);
+@@ -491,7 +491,7 @@ static int dsi_phy_driver_remove(struct platform_device *pdev)
+ 
+ 	if (!pdev || !phy) {
+ 		DSI_PHY_ERR(phy, "Invalid device\n");
+-		return -EINVAL;
++		return;
+ 	}
+ 
+ 	mutex_lock(&dsi_phy_list_lock);
+@@ -527,8 +527,6 @@ static int dsi_phy_driver_remove(struct platform_device *pdev)
+ 	devm_kfree(&pdev->dev, phy);
+ 
+ 	platform_set_drvdata(pdev, NULL);
+-
+-	return 0;
+ }
+ 
+ static struct platform_driver dsi_phy_platform_driver = {
+diff --git a/msm/dsi/dsi_pll_4nm.c b/msm/dsi/dsi_pll_4nm.c
+index 7701dbb..58f7e06 100644
+--- a/msm/dsi/dsi_pll_4nm.c
++++ b/msm/dsi/dsi_pll_4nm.c
+@@ -634,22 +634,24 @@ static int dsi_pll_set_rate_stub(struct clk_hw *hw, unsigned long rate, unsigned
+ 	return 0;
+ }
+ 
+-static long dsi_pll_byteclk_round_rate(struct clk_hw *hw, unsigned long rate,
+-		unsigned long *parent_rate)
++static int dsi_pll_byteclk_determine_rate(struct clk_hw *hw,
++		struct clk_rate_request *req)
+ {
+ 	struct dsi_pll_clk *pll = to_pll_clk_hw(hw);
+ 	struct dsi_pll_resource *pll_res = pll->priv;
+ 
+-	return pll_res->byteclk_rate;
++	req->rate = pll_res->byteclk_rate;
++	return 0;
+ }
+ 
+-static long dsi_pll_pclk_round_rate(struct clk_hw *hw, unsigned long rate,
+-		unsigned long *parent_rate)
++static int dsi_pll_pclk_determine_rate(struct clk_hw *hw,
++		struct clk_rate_request *req)
+ {
+ 	struct dsi_pll_clk *pll = to_pll_clk_hw(hw);
+ 	struct dsi_pll_resource *pll_res = pll->priv;
+ 
+-	return pll_res->pclk_rate;
++	req->rate = pll_res->pclk_rate;
++	return 0;
+ }
+ 
+ static unsigned long dsi_pll_vco_recalc_rate(struct dsi_pll_resource *pll)
+@@ -782,7 +784,7 @@ static unsigned long dsi_pll_pclk_recalc_rate(struct clk_hw *hw, unsigned long p
+ static const struct clk_ops pll_byteclk_ops = {
+ 	.recalc_rate = dsi_pll_byteclk_recalc_rate,
+ 	.set_rate = dsi_pll_set_rate_stub,
+-	.round_rate = dsi_pll_byteclk_round_rate,
++	.determine_rate = dsi_pll_byteclk_determine_rate,
+ 	.prepare = dsi_pll_prepare_stub,
+ 	.unprepare = dsi_pll_unprepare_stub,
+ };
+@@ -790,7 +792,7 @@ static const struct clk_ops pll_byteclk_ops = {
+ static const struct clk_ops pll_pclk_ops = {
+ 	.recalc_rate = dsi_pll_pclk_recalc_rate,
+ 	.set_rate = dsi_pll_set_rate_stub,
+-	.round_rate = dsi_pll_pclk_round_rate,
++	.determine_rate = dsi_pll_pclk_determine_rate,
+ 	.prepare = dsi_pll_prepare_stub,
+ 	.unprepare = dsi_pll_unprepare_stub,
+ };
+diff --git a/msm/dsi/dsi_pll_5nm.c b/msm/dsi/dsi_pll_5nm.c
+index e8d233e..456b6dc 100644
+--- a/msm/dsi/dsi_pll_5nm.c
++++ b/msm/dsi/dsi_pll_5nm.c
+@@ -684,22 +684,24 @@ static int dsi_pll_set_rate_stub(struct clk_hw *hw, unsigned long rate,
+ 	return 0;
+ }
+ 
+-static long dsi_pll_byteclk_round_rate(struct clk_hw *hw, unsigned long rate,
+-				unsigned long *parent_rate)
++static int dsi_pll_byteclk_determine_rate(struct clk_hw *hw,
++		struct clk_rate_request *req)
+ {
+ 	struct dsi_pll_clk *pll = to_pll_clk_hw(hw);
+ 	struct dsi_pll_resource *pll_res = pll->priv;
+ 
+-	return pll_res->byteclk_rate;
++	req->rate = pll_res->byteclk_rate;
++	return 0;
+ }
+ 
+-static long dsi_pll_pclk_round_rate(struct clk_hw *hw, unsigned long rate,
+-		unsigned long *parent_rate)
++static int dsi_pll_pclk_determine_rate(struct clk_hw *hw,
++		struct clk_rate_request *req)
+ {
+ 	struct dsi_pll_clk *pll = to_pll_clk_hw(hw);
+ 	struct dsi_pll_resource *pll_res = pll->priv;
+ 
+-	return pll_res->pclk_rate;
++	req->rate = pll_res->pclk_rate;
++	return 0;
+ }
+ 
+ static unsigned long dsi_pll_vco_recalc_rate(struct dsi_pll_resource *pll)
+@@ -834,7 +836,7 @@ static unsigned long dsi_pll_pclk_recalc_rate(struct clk_hw *hw,
+ static const struct clk_ops pll_byteclk_ops = {
+ 	.recalc_rate = dsi_pll_byteclk_recalc_rate,
+ 	.set_rate = dsi_pll_set_rate_stub,
+-	.round_rate = dsi_pll_byteclk_round_rate,
++	.determine_rate = dsi_pll_byteclk_determine_rate,
+ 	.prepare = dsi_pll_prepare_stub,
+ 	.unprepare = dsi_pll_unprepare_stub,
+ };
+@@ -842,7 +844,7 @@ static const struct clk_ops pll_byteclk_ops = {
+ static const struct clk_ops pll_pclk_ops = {
+ 	.recalc_rate = dsi_pll_pclk_recalc_rate,
+ 	.set_rate = dsi_pll_set_rate_stub,
+-	.round_rate = dsi_pll_pclk_round_rate,
++	.determine_rate = dsi_pll_pclk_determine_rate,
+ 	.prepare = dsi_pll_prepare_stub,
+ 	.unprepare = dsi_pll_unprepare_stub,
+ };
+diff --git a/msm/mi_disp/mi_disp_core.c b/msm/mi_disp/mi_disp_core.c
+index 23fbfbe..2dc2c39 100644
+--- a/msm/mi_disp/mi_disp_core.c
++++ b/msm/mi_disp/mi_disp_core.c
+@@ -99,7 +99,7 @@ struct disp_core * mi_get_disp_core(void)
+ 	return g_disp_core;
+ }
+ 
+-static char *mi_disp_devnode(struct device *dev, umode_t *mode)
++static char *mi_disp_devnode(const struct device *dev, umode_t *mode)
+ {
+ 	return kasprintf(GFP_KERNEL, "%s/%s", MI_DISPLAY_CLASS, dev_name(dev));
+ }
+@@ -121,7 +121,7 @@ int mi_disp_core_init(void)
+ 		goto err_exit;
+ 	}
+ 
+-	disp_core->class = class_create(THIS_MODULE, MI_DISPLAY_CLASS);
++	disp_core->class = class_create(MI_DISPLAY_CLASS);
+ 	if (IS_ERR(disp_core->class)) {
+ 		DISP_ERROR("class_create failed for %s\n", MI_DISPLAY_CLASS);
+ 		ret = PTR_ERR(disp_core->class);
+diff --git a/msm/mi_disp/mi_disp_parser.c b/msm/mi_disp/mi_disp_parser.c
+index e2f7c2c..cc5edca 100755
+--- a/msm/mi_disp/mi_disp_parser.c
++++ b/msm/mi_disp/mi_disp_parser.c
+@@ -28,9 +28,11 @@ int mi_dsi_panel_parse_esd_gpio_config(struct dsi_panel *panel)
+ 	struct dsi_parser_utils *utils = &panel->utils;
+ 	struct mi_dsi_panel_cfg *mi_cfg = &panel->mi_cfg;
+ 
+-	mi_cfg->esd_err_irq_gpio = of_get_named_gpio_flags(
+-			utils->data, "mi,esd-err-irq-gpio",
+-			0, (enum of_gpio_flags *)&(mi_cfg->esd_err_irq_flags));
++	mi_cfg->esd_err_irq_gpio = of_get_named_gpio(utils->data,
++			"mi,esd-err-irq-gpio", 0);
++	/* The second cell holds the interrupt flags */
++	of_property_read_u32_index(utils->data, "mi,esd-err-irq-gpio", 2,
++			(u32 *)&mi_cfg->esd_err_irq_flags);
+ 	if (gpio_is_valid(mi_cfg->esd_err_irq_gpio)) {
+ 		mi_cfg->esd_err_irq = gpio_to_irq(mi_cfg->esd_err_irq_gpio);
+ 		rc = gpio_request(mi_cfg->esd_err_irq_gpio, "esd_err_irq_gpio");
+diff --git a/msm/msm_atomic.c b/msm/msm_atomic.c
+index 5dd41db..824668f 100644
+--- a/msm/msm_atomic.c
++++ b/msm/msm_atomic.c
+@@ -238,7 +238,7 @@ msm_disable_outputs(struct drm_device *dev, struct drm_atomic_state *old_state)
+ 		 * it away), so we won't call disable hooks twice.
+ 		 */
+ 		bridge = drm_bridge_chain_get_first_bridge(encoder);
+-		drm_bridge_chain_disable(bridge);
++		drm_atomic_bridge_chain_disable(bridge, old_state);
+ 
+ 		/* Right function depends upon target state. */
+ 		if (connector->state->crtc && funcs->prepare)
+@@ -248,7 +248,8 @@ msm_disable_outputs(struct drm_device *dev, struct drm_atomic_state *old_state)
+ 		else
+ 			funcs->dpms(encoder, DRM_MODE_DPMS_OFF);
+ 
+-		drm_bridge_chain_post_disable(bridge);
++		drm_atomic_bridge_chain_post_disable(bridge, old_state);
++		drm_bridge_put(bridge);
+ 	}
+ 
+ 	for_each_old_crtc_in_state(old_state, crtc, old_crtc_state, i) {
+@@ -351,6 +352,7 @@ msm_crtc_set_mode(struct drm_device *dev, struct drm_atomic_state *old_state)
+ 
+ 		bridge = drm_bridge_chain_get_first_bridge(encoder);
+ 		drm_bridge_chain_mode_set(bridge, mode, adjusted_mode);
++		drm_bridge_put(bridge);
+ 		SDE_ATRACE_END("msm_set_mode");
+ 	}
+ }
+@@ -484,7 +486,8 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
+ 		 * it away), so we won't call enable hooks twice.
+ 		 */
+ 		bridge = drm_bridge_chain_get_first_bridge(encoder);
+-		drm_bridge_chain_pre_enable(bridge);
++		drm_atomic_bridge_chain_pre_enable(bridge, old_state);
++		drm_bridge_put(bridge);
+ 		++bridge_enable_count;
+ 
+ 		if (funcs->enable)
+@@ -529,7 +532,8 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
+ 				 encoder->base.id, encoder->name);
+ 
+ 		bridge = drm_bridge_chain_get_first_bridge(encoder);
+-		drm_bridge_chain_enable(bridge);
++		drm_atomic_bridge_chain_enable(bridge, old_state);
++		drm_bridge_put(bridge);
+ 	}
+ 	SDE_ATRACE_END("msm_enable");
+ }
+diff --git a/msm/msm_cooling_device.c b/msm/msm_cooling_device.c
+index c2cc26e..3c9a66b 100644
+--- a/msm/msm_cooling_device.c
++++ b/msm/msm_cooling_device.c
+@@ -78,7 +78,7 @@ struct sde_cdev *backlight_cdev_register(struct device *dev,
+ 	else
+ 		disp_cdev->cdev_sf = 1;
+ 
+-	disp_cdev->cdev = thermal_of_cooling_device_register(dev->of_node,
++	disp_cdev->cdev = thermal_of_cooling_device_register(dev->of_node, 0,
+ 				(char *)dev_name(&bd->dev), disp_cdev,
+ 				&sde_cdev_ops);
+ 	if (IS_ERR_OR_NULL(disp_cdev->cdev)) {
+diff --git a/msm/msm_drv.c b/msm/msm_drv.c
+index adc78e5..03a5038 100644
+--- a/msm/msm_drv.c
++++ b/msm/msm_drv.c
+@@ -74,6 +74,10 @@
+ #define MSM_VERSION_MINOR	4
+ #define MSM_VERSION_PATCHLEVEL	0
+ 
++DEFINE_MUTEX(msm_struct_mutex);
++
++static const struct drm_client_funcs msm_client_funcs;
++
+ #define LASTCLOSE_TIMEOUT_MS	500
+ 
+ #define msm_wait_event_timeout(waitq, cond, timeout_ms, ret)		\
+@@ -157,7 +161,6 @@ int msm_atomic_check(struct drm_device *dev,
+ 
+ static const struct drm_mode_config_funcs mode_config_funcs = {
+ 	.fb_create = msm_framebuffer_create,
+-	.output_poll_changed = msm_fb_output_poll_changed,
+ 	.atomic_check = msm_atomic_check,
+ 	.atomic_commit = msm_atomic_commit,
+ 	.atomic_state_alloc = msm_atomic_state_alloc,
+@@ -177,11 +180,11 @@ module_param(reglog, bool, 0600);
+ #define reglog 0
+ #endif /* CONFIG_DRM_MSM_REGISTER_LOGGING */
+ 
+-#if IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION)
++#if IS_ENABLED(CONFIG_DRM_MSM_SDE_FBDEV)
+ static bool fbdev = true;
+ MODULE_PARM_DESC(fbdev, "Enable fbdev compat layer");
+ module_param(fbdev, bool, 0600);
+-#endif /* CONFIG_DRM_FBDEV_EMULATION */
++#endif /* CONFIG_DRM_MSM_SDE_FBDEV */
+ 
+ static char *vram = "16m";
+ MODULE_PARM_DESC(vram, "Configure VRAM size (for devices without IOMMU/GPUMMU)");
+@@ -508,10 +511,10 @@ static int msm_drm_uninit(struct device *dev)
+ 		priv->registered = false;
+ 	}
+ 
+-#if IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION)
++#if IS_ENABLED(CONFIG_DRM_MSM_SDE_FBDEV)
+ 	if (fbdev && priv->fbdev)
+ 		msm_fbdev_free(ddev);
+-#endif /* CONFIG_DRM_FBDEV_EMULATION */
++#endif /* CONFIG_DRM_MSM_SDE_FBDEV */
+ 	drm_atomic_helper_shutdown(ddev);
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+ 	msm_irq_uninstall(ddev);
+@@ -992,14 +995,15 @@ static int msm_drm_component_init(struct device *dev)
+ 		}
+ 	}
+ 
+-#if IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION)
++#if IS_ENABLED(CONFIG_DRM_MSM_SDE_FBDEV)
+ 	if (fbdev)
+ 		priv->fbdev = msm_fbdev_init(ddev);
+-#endif /* CONFIG_DRM_FBDEV_EMULATION */
++#endif /* CONFIG_DRM_MSM_SDE_FBDEV */
+ 
+ 	/* create drm client only when fbdev is not supported */
+ 	if (!priv->fbdev) {
+-		ret = drm_client_init(ddev, &kms->client, "kms_client", NULL);
++		ret = drm_client_init(ddev, &kms->client, "kms_client",
++				&msm_client_funcs);
+ 		if (ret) {
+ 			DRM_ERROR("failed to init kms_client: %d\n", ret);
+ 			kms->client.dev = NULL;
+@@ -1120,10 +1124,10 @@ static void msm_postclose(struct drm_device *dev, struct drm_file *file)
+ 	if (kms->funcs && kms->funcs->postclose)
+ 		kms->funcs->postclose(kms, file);
+ 
+-	mutex_lock(&dev->struct_mutex);
++	mutex_lock(&msm_struct_mutex);
+ 	if (ctx == priv->lastctx)
+ 		priv->lastctx = NULL;
+-	mutex_unlock(&dev->struct_mutex);
++	mutex_unlock(&msm_struct_mutex);
+ 
+ 	mutex_lock(&ctx->power_lock);
+ 	if (ctx->enable_refcnt) {
+@@ -1207,6 +1211,35 @@ static void msm_lastclose(struct drm_device *dev)
+ 		kms->funcs->lastclose(kms);
+ }
+ 
++/*
++ * drm_client_modeset_commit_locked() wants the master lock held. It also keeps
++ * a new master out meanwhile. Without @force an existing master has priority.
++ */
++static int msm_lastclose_locked(struct drm_device *dev, bool force)
++{
++	int ret = 0;
++
++	mutex_lock(&dev->master_mutex);
++	if (dev->master && !force)
++		ret = -EBUSY;
++	else
++		msm_lastclose(dev);
++	mutex_unlock(&dev->master_mutex);
++
++	return ret;
++}
++
++/* The core calls this on the last close, in place of drm_driver::lastclose */
++static int msm_client_restore(struct drm_client_dev *client, bool force)
++{
++	return msm_lastclose_locked(client->dev, force);
++}
++
++static const struct drm_client_funcs msm_client_funcs = {
++	.owner = THIS_MODULE,
++	.restore = msm_client_restore,
++};
++
+ /*
+  * DRM ioctls:
+  */
+@@ -1287,7 +1320,7 @@ static int msm_ioctl_gem_madvise(struct drm_device *dev, void *data,
+ 		return -EINVAL;
+ 	}
+ 
+-	ret = mutex_lock_interruptible(&dev->struct_mutex);
++	ret = mutex_lock_interruptible(&msm_struct_mutex);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1306,7 +1339,7 @@ static int msm_ioctl_gem_madvise(struct drm_device *dev, void *data,
+ 	drm_gem_object_put(obj);
+ 
+ unlock:
+-	mutex_unlock(&dev->struct_mutex);
++	mutex_unlock(&msm_struct_mutex);
+ 	return ret;
+ }
+ 
+@@ -1803,6 +1836,7 @@ static const struct drm_ioctl_desc msm_ioctls[] = {
+ 
+ static const struct file_operations fops = {
+ 	.owner              = THIS_MODULE,
++	.fop_flags          = FOP_UNSIGNED_OFFSET,
+ 	.open               = drm_open,
+ 	.release            = msm_release,
+ 	.unlocked_ioctl     = drm_ioctl,
+@@ -1820,7 +1854,6 @@ static struct drm_driver msm_driver = {
+ 				DRIVER_MODESET,
+ 	.open               = msm_open,
+ 	.postclose          = msm_postclose,
+-	.lastclose          = msm_lastclose,
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0))
+ 	.irq_handler        = msm_irq,
+ 	.irq_preinstall     = msm_irq_preinstall,
+@@ -1841,13 +1874,11 @@ static struct drm_driver msm_driver = {
+ 	.prime_fd_to_handle = drm_gem_prime_fd_to_handle,
+ 	.gem_prime_import   = msm_gem_prime_import,
+ 	.gem_prime_import_sg_table = msm_gem_prime_import_sg_table,
+-	.gem_prime_mmap     = msm_gem_prime_mmap,
+ 	.ioctls             = msm_ioctls,
+ 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
+ 	.fops               = &fops,
+ 	.name               = "msm_drm",
+ 	.desc               = "MSM Snapdragon DRM",
+-	.date               = "20130625",
+ 	.major              = MSM_VERSION_MAJOR,
+ 	.minor              = MSM_VERSION_MINOR,
+ 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
+@@ -2020,7 +2051,7 @@ static int add_components_mdp(struct device *mdp_dev,
+ 	return 0;
+ }
+ 
+-static int compare_name_mdp(struct device *dev, void *data)
++static int compare_name_mdp(struct device *dev, const void *data)
+ {
+ 	return (strnstr(dev_name(dev), "mdp", strlen("mdp")) != NULL);
+ }
+@@ -2298,12 +2329,10 @@ static int msm_pdev_probe(struct platform_device *pdev)
+ 	return component_master_add_with_match(&pdev->dev, &msm_drm_ops, match);
+ }
+ 
+-static int msm_pdev_remove(struct platform_device *pdev)
++static void msm_pdev_remove(struct platform_device *pdev)
+ {
+ 	component_master_del(&pdev->dev, &msm_drm_ops);
+ 	of_platform_depopulate(&pdev->dev);
+-
+-	return 0;
+ }
+ 
+ static void msm_pdev_shutdown(struct platform_device *pdev)
+@@ -2322,7 +2351,7 @@ static void msm_pdev_shutdown(struct platform_device *pdev)
+ 		return;
+ 	}
+ 
+-	msm_lastclose(ddev);
++	msm_lastclose_locked(ddev, true);
+ 
+ 	/* set this after lastclose to allow kickoff from lastclose */
+ 	priv->shutdown_in_progress = true;
+diff --git a/msm/msm_drv.h b/msm/msm_drv.h
+index f934262..66a5e55 100644
+--- a/msm/msm_drv.h
++++ b/msm/msm_drv.h
+@@ -1174,6 +1174,9 @@ struct msm_format {
+ 
+ int msm_atomic_prepare_fb(struct drm_plane *plane,
+ 			  struct drm_plane_state *new_state);
++/* Replaces drm_device::struct_mutex; there is only one display device */
++extern struct mutex msm_struct_mutex;
++
+ void msm_atomic_commit_tail(struct drm_atomic_state *state);
+ int msm_atomic_commit(struct drm_device *dev,
+ 	struct drm_atomic_state *state, bool nonblock);
+@@ -1366,7 +1369,8 @@ struct drm_framebuffer *msm_framebuffer_init(struct drm_device *dev,
+ 		const struct drm_mode_fb_cmd2 *mode_cmd,
+ 		struct drm_gem_object **bos);
+ struct drm_framebuffer *msm_framebuffer_create(struct drm_device *dev,
+-		struct drm_file *file, const struct drm_mode_fb_cmd2 *mode_cmd);
++		struct drm_file *file, const struct drm_format_info *info,
++		const struct drm_mode_fb_cmd2 *mode_cmd);
+ int msm_framebuffer_set_cache_hint(struct drm_framebuffer *fb,
+ 		u32 flags, u32 rd_type, u32 wr_type);
+ int msm_framebuffer_get_cache_hint(struct drm_framebuffer *fb,
+diff --git a/msm/msm_fb.c b/msm/msm_fb.c
+index ee6a475..7481452 100644
+--- a/msm/msm_fb.c
++++ b/msm/msm_fb.c
+@@ -143,10 +143,9 @@ const struct msm_format *msm_framebuffer_format(struct drm_framebuffer *fb)
+ }
+ 
+ struct drm_framebuffer *msm_framebuffer_create(struct drm_device *dev,
+-		struct drm_file *file, const struct drm_mode_fb_cmd2 *mode_cmd)
++		struct drm_file *file, const struct drm_format_info *info,
++		const struct drm_mode_fb_cmd2 *mode_cmd)
+ {
+-	const struct drm_format_info *info = drm_get_format_info(dev,
+-								mode_cmd);
+ 	struct drm_gem_object *bos[4] = {0};
+ 	struct drm_framebuffer *fb;
+ 	int ret, i, n = info->num_planes;
+@@ -178,7 +177,7 @@ struct drm_framebuffer *msm_framebuffer_init(struct drm_device *dev,
+ 		struct drm_gem_object **bos)
+ {
+ 	const struct drm_format_info *info = drm_get_format_info(dev,
+-								mode_cmd);
++				mode_cmd->pixel_format, mode_cmd->modifier[0]);
+ 	struct msm_drm_private *priv = dev->dev_private;
+ 	struct msm_kms *kms = priv->kms;
+ 	struct msm_framebuffer *msm_fb = NULL;
+@@ -267,7 +266,7 @@ struct drm_framebuffer *msm_framebuffer_init(struct drm_device *dev,
+ 	for (i = 0; i < num_planes; i++)
+ 		msm_fb->base.obj[i] = bos[i];
+ 
+-	drm_helper_mode_fill_fb_struct(dev, fb, mode_cmd);
++	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
+ 
+ 	ret = drm_framebuffer_init(dev, fb, &msm_framebuffer_funcs);
+ 	if (ret) {
+diff --git a/msm/msm_gem.c b/msm/msm_gem.c
+index f32585f..58920b5 100644
+--- a/msm/msm_gem.c
++++ b/msm/msm_gem.c
+@@ -310,7 +310,7 @@ vm_fault_t msm_gem_fault(struct vm_fault *vmf)
+ 	VERB("Inserting %pK pfn %lx, pa %lx", (void *)vmf->address,
+ 			pfn, pfn << PAGE_SHIFT);
+ 
+-	ret = vmf_insert_mixed(vma, vmf->address, __pfn_to_pfn_t(pfn, PFN_DEV));
++	ret = vmf_insert_mixed(vma, vmf->address, pfn);
+ out_unlock:
+ 	mutex_unlock(&msm_obj->lock);
+ out:
+@@ -788,7 +788,7 @@ int msm_gem_madvise(struct drm_gem_object *obj, unsigned madv)
+ 
+ 	mutex_lock(&msm_obj->lock);
+ 
+-	WARN_ON(!mutex_is_locked(&obj->dev->struct_mutex));
++	WARN_ON(!mutex_is_locked(&msm_struct_mutex));
+ 
+ 	if (msm_obj->madv != __MSM_MADV_PURGED)
+ 		msm_obj->madv = madv;
+@@ -1385,5 +1385,5 @@ exit:
+ }
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+ #endif
+diff --git a/msm/msm_gem_prime.c b/msm/msm_gem_prime.c
+index 2d8f95f..70c387a 100644
+--- a/msm/msm_gem_prime.c
++++ b/msm/msm_gem_prime.c
+@@ -274,5 +274,5 @@ fail_put:
+ }
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+ #endif
+diff --git a/msm/msm_smmu.c b/msm/msm_smmu.c
+index a4d87f6..68ba5f8 100644
+--- a/msm/msm_smmu.c
++++ b/msm/msm_smmu.c
+@@ -193,7 +193,7 @@ static int msm_smmu_one_to_one_map(struct msm_mmu *mmu, uint32_t iova,
+ 		return -ENODEV;
+ 
+ 	ret = iommu_map(client->domain, iova, dest_address,
+-			size, prot);
++			size, prot, GFP_KERNEL);
+ 	if (ret)
+ 		pr_err("smmu map failed\n");
+ 
+@@ -209,7 +209,7 @@ static int msm_smmu_map(struct msm_mmu *mmu, uint64_t iova,
+ 
+ 	if (sgt && sgt->sgl) {
+ 		ret = iommu_map_sg(client->domain, iova, sgt->sgl,
+-				sgt->orig_nents, prot);
++				sgt->orig_nents, prot, GFP_KERNEL);
+ 		WARN_ON((int)ret < 0);
+ 		DRM_DEBUG("%pad/0x%x/0x%x/\n", &sgt->sgl->dma_address,
+ 				sgt->sgl->dma_length, prot);
+@@ -569,7 +569,7 @@ static int msm_smmu_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
+-static int msm_smmu_remove(struct platform_device *pdev)
++static void msm_smmu_remove(struct platform_device *pdev)
+ {
+ 	struct msm_smmu_client *client;
+ 	struct msm_smmu_client *curr, *next;
+@@ -585,8 +585,6 @@ static int msm_smmu_remove(struct platform_device *pdev)
+ 		}
+ 	}
+ 	mutex_unlock(&smmu_list_lock);
+-
+-	return 0;
+ }
+ 
+ static struct platform_driver msm_smmu_driver = {
+@@ -618,5 +616,5 @@ void __exit msm_smmu_driver_cleanup(void)
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("MSM SMMU driver");
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+ #endif
+diff --git a/msm/sde/sde_core_irq.c b/msm/sde/sde_core_irq.c
+index cb17596..3bc3484 100644
+--- a/msm/sde/sde_core_irq.c
++++ b/msm/sde/sde_core_irq.c
+@@ -592,7 +592,7 @@ int sde_core_irq_domain_add(struct sde_kms *sde_kms)
+ 
+ 	dev = sde_kms->dev->dev;
+ 
+-	domain = irq_domain_add_linear(dev->of_node, 32,
++	domain = irq_domain_create_linear(of_fwnode_handle(dev->of_node), 32,
+ 			&sde_core_irqdomain_ops, sde_kms);
+ 	if (!domain) {
+ 		pr_err("failed to add irq_domain\n");
+diff --git a/msm/sde/sde_core_perf.c b/msm/sde/sde_core_perf.c
+index 31b8885..ef77dc9 100644
+--- a/msm/sde/sde_core_perf.c
++++ b/msm/sde/sde_core_perf.c
+@@ -310,7 +310,8 @@ static inline enum sde_crtc_client_type _get_sde_client_type(
+ 		return RT_CLIENT;
+ }
+ 
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0))
++/* The vendor cache driver has a staling mode, upstream does not */
++#if IS_ENABLED(CONFIG_DRM_MSM_SDE_LLCC_STALING)
+ void sde_core_perf_llcc_stale_configure(struct sde_mdss_cfg *sde_cfg, struct llcc_slice_desc *slice)
+ {
+ 	struct llcc_staling_mode_params params = {0};
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index 1127ff9..7ce91f2 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -3880,7 +3880,7 @@ static struct dma_fence *_sde_plane_get_input_hw_fence(struct drm_plane *plane)
+ 
+ 			SDE_DEBUG("input hwfence ctx:%llu seqno:%llu f:0x%lx timeline:%s\n",
+ 				fence->context, fence->seqno, fence->flags,
+-				fence->ops->get_timeline_name(fence));
++				"hw");
+ 		}
+ 
+ 		SDE_EVT32_VERBOSE(DRMID(plane), fence->flags);
+@@ -6199,7 +6199,7 @@ static int _sde_crtc_check_plane_layout(struct drm_crtc *crtc,
+ 	sde_crtc_get_resolution(crtc, crtc_state, mode, &crtc_width, &crtc_height);
+ 
+ 	drm_atomic_crtc_state_for_each_plane(plane, crtc_state) {
+-		plane_state = drm_atomic_get_existing_plane_state(
++		plane_state = drm_atomic_get_new_plane_state(
+ 				crtc_state->state, plane);
+ 		if (!plane_state)
+ 			continue;
+diff --git a/msm/sde/sde_encoder.c b/msm/sde/sde_encoder.c
+index c1433e7..d6e0be3 100644
+--- a/msm/sde/sde_encoder.c
++++ b/msm/sde/sde_encoder.c
+@@ -1687,7 +1687,7 @@ static int _sde_encoder_rsc_client_update_vsync_wait(
+ 			ret = sde_encoder_wait_for_event(drm_enc,
+ 					MSM_ENC_VBLANK);
+ 		else
+-			drm_wait_one_vblank(drm_enc->dev, pipe);
++			drm_crtc_wait_one_vblank(drm_crtc_from_index(drm_enc->dev, pipe));
+ 
+ 		if (ret) {
+ 			SDE_ERROR_ENC(sde_enc,
+@@ -6545,6 +6545,7 @@ int sde_encoder_update_caps_for_cont_splash(struct drm_encoder *encoder,
+ 		 * calling the bridge mode set ops.
+ 		 */
+ 		drm_bridge_chain_mode_set(bridge, drm_mode, drm_mode);
++		drm_bridge_put(bridge);
+ 	} else {
+ 		SDE_ERROR_ENC(sde_enc, "No bridge attached to encoder\n");
+ 	}
+diff --git a/msm/sde/sde_encoder_phys_wb.c b/msm/sde/sde_encoder_phys_wb.c
+index 2a56664..151f896 100644
+--- a/msm/sde/sde_encoder_phys_wb.c
++++ b/msm/sde/sde_encoder_phys_wb.c
+@@ -2381,7 +2381,7 @@ static int _sde_encoder_phys_wb_init_internal_fb(struct sde_encoder_phys_wb *wb_
+ 	}
+ 
+ 	/* allocate gem tracking object */
+-	info = drm_get_format_info(dev, &mode_cmd);
++	info = drm_get_format_info(dev, mode_cmd.pixel_format, mode_cmd.modifier[0]);
+ 	nplanes = info->num_planes;
+ 	if (nplanes >= SDE_MAX_PLANES) {
+ 		SDE_ERROR("[enc:%d wb:%d] requested format has too many planes:%d\n",
+diff --git a/msm/sde/sde_fence.c b/msm/sde/sde_fence.c
+index b53984d..7c98aec 100644
+--- a/msm/sde/sde_fence.c
++++ b/msm/sde/sde_fence.c
+@@ -402,7 +402,7 @@ int sde_fence_register_hw_fences_wait(struct sde_hw_ctl *hw_ctl, struct dma_fenc
+ 
+ 		seqno = data->hw_fence_array_seqno++;
+ 		temp_array = dma_fence_array_create(fence_list_index, fence_list,
+-				data->dma_context, seqno, 0);
++				data->dma_context, seqno);
+ 		if (!temp_array) {
+ 			SDE_ERROR("unable to create fence array, cant register for wait\n");
+ 			_cleanup_fences_refcount(fences, num_fences);
+@@ -757,19 +757,15 @@ void sde_sync_put(void *fence)
+ 
+ void sde_fence_dump(struct dma_fence *fence)
+ {
+-	char timeline_str[TIMELINE_VAL_LENGTH];
+-
+-	if (fence->ops->timeline_value_str)
+-		fence->ops->timeline_value_str(fence, timeline_str, TIMELINE_VAL_LENGTH);
++	int status = dma_fence_get_status(fence);
+ 
++	rcu_read_lock();
+ 	SDE_ERROR(
+-		"fence drv name:%s timeline name:%s seqno:0x%llx timeline:%s signaled:0x%x status:%d flags:0x%x\n",
+-		fence->ops->get_driver_name(fence),
+-		fence->ops->get_timeline_name(fence),
+-		fence->seqno, timeline_str,
+-		fence->ops->signaled ?
+-		fence->ops->signaled(fence) : 0xffffffff,
+-		dma_fence_get_status(fence), fence->flags);
++		"fence drv name:%s timeline name:%s seqno:0x%llx signaled:0x%x status:%d flags:0x%lx\n",
++		sde_compat_driver_name(fence), sde_compat_timeline_name(fence),
++		fence->seqno, sde_compat_fence_signaled(fence),
++		status, fence->flags);
++	rcu_read_unlock();
+ }
+ 
+ static void sde_fence_dump_user_fds_info(struct dma_fence *base_fence)
+@@ -810,7 +806,7 @@ signed long sde_sync_wait(void *fnc, long timeout_ms, int *error_status)
+ 			if (status == -EINVAL) {
+ 				SDE_INFO("spec fence bind failure status:%d\n", status);
+ 				rc = -EBADF;
+-			} else if (fence->ops->signaled && fence->ops->signaled(fence)) {
++			} else if (dma_fence_is_signaled(fence)) {
+ 				SDE_INFO("spec fence status:%d\n", status);
+ 			} else {
+ 				sde_fence_dump(fence);
+@@ -835,13 +831,12 @@ uint32_t sde_sync_get_name_prefix(void *fence)
+ 	if (!fence)
+ 		return 0;
+ 
+-	name = f->ops->get_driver_name(f);
+-	if (!name)
+-		return 0;
+-
+ 	prefix = 0x0;
+-	for (i = 0; i < sizeof(uint32_t) && name[i]; ++i)
++	rcu_read_lock();
++	name = sde_compat_driver_name(f);
++	for (i = 0; name && i < sizeof(uint32_t) && name[i]; ++i)
+ 		prefix = (prefix << CHAR_BIT) | name[i];
++	rcu_read_unlock();
+ 
+ 	return prefix;
+ }
+@@ -856,7 +851,7 @@ static void sde_fence_destroy(struct kref *kref)
+ 	}
+ 
+ 	ctx = container_of(kref, struct sde_fence_context, kref);
+-	kfree(ctx);
++	kfree_rcu(ctx, rcu);
+ }
+ 
+ static inline struct sde_fence *to_sde_fence(struct dma_fence *fence)
+@@ -906,29 +901,11 @@ static void sde_fence_release(struct dma_fence *fence)
+ 			_sde_hw_fence_release(f);
+ 
+ 		kref_put(&f->ctx->kref, sde_fence_destroy);
+-		kfree(f);
++		/* Readers may still hold it under RCU */
++		dma_fence_free(fence);
+ 	}
+ }
+ 
+-static void sde_fence_value_str(struct dma_fence *fence, char *str, int size)
+-{
+-	if (!fence || !str)
+-		return;
+-
+-	snprintf(str, size, "%llu", fence->seqno);
+-}
+-
+-static void sde_fence_timeline_value_str(struct dma_fence *fence, char *str,
+-		int size)
+-{
+-	struct sde_fence *f = to_sde_fence(fence);
+-
+-	if (!fence || !f->ctx || !str)
+-		return;
+-
+-	snprintf(str, size, "%d", f->ctx->done_count);
+-}
+-
+ static struct dma_fence_ops sde_fence_ops = {
+ 	.get_driver_name = sde_fence_get_driver_name,
+ 	.get_timeline_name = sde_fence_get_timeline_name,
+@@ -936,8 +913,6 @@ static struct dma_fence_ops sde_fence_ops = {
+ 	.signaled = sde_fence_signaled,
+ 	.wait = dma_fence_default_wait,
+ 	.release = sde_fence_release,
+-	.fence_value_str = sde_fence_value_str,
+-	.timeline_value_str = sde_fence_timeline_value_str,
+ };
+ 
+ /**
+@@ -1233,18 +1208,11 @@ void sde_fence_timeline_status(struct sde_fence_context *ctx,
+ 
+ void sde_fence_list_dump(struct dma_fence *fence, struct seq_file **s)
+ {
+-	char timeline_str[TIMELINE_VAL_LENGTH];
+-
+-	if (fence->ops->timeline_value_str)
+-		fence->ops->timeline_value_str(fence,
+-		timeline_str, TIMELINE_VAL_LENGTH);
+-
+-	seq_printf(*s, "fence name:%s timeline name:%s seqno:0x%llx timeline:%s signaled:0x%x\n",
+-		fence->ops->get_driver_name(fence),
+-		fence->ops->get_timeline_name(fence),
+-		fence->seqno, timeline_str,
+-		fence->ops->signaled ?
+-		fence->ops->signaled(fence) : 0xffffffff);
++	rcu_read_lock();
++	seq_printf(*s, "fence name:%s timeline name:%s seqno:0x%llx signaled:0x%x\n",
++		sde_compat_driver_name(fence), sde_compat_timeline_name(fence),
++		fence->seqno, sde_compat_fence_signaled(fence));
++	rcu_read_unlock();
+ }
+ 
+ void sde_debugfs_timeline_dump(struct sde_fence_context *ctx,
+diff --git a/msm/sde/sde_fence.h b/msm/sde/sde_fence.h
+index 6183463..858cea4 100644
+--- a/msm/sde/sde_fence.h
++++ b/msm/sde/sde_fence.h
+@@ -81,6 +81,7 @@ struct sde_fence_context {
+ 	struct sde_fence_error_ctx sde_fence_error_ctx;
+ 	struct list_head fence_list_head;
+ 	char name[SDE_FENCE_NAME_SIZE];
++	struct rcu_head rcu;
+ };
+ 
+ /**
+diff --git a/msm/sde/sde_hw_catalog.c b/msm/sde/sde_hw_catalog.c
+index 99fdeb0..00ec31e 100644
+--- a/msm/sde/sde_hw_catalog.c
++++ b/msm/sde/sde_hw_catalog.c
+@@ -5253,7 +5253,6 @@ static int _sde_hardware_pre_caps(struct sde_mdss_cfg *sde_cfg, uint32_t hw_rev)
+ 		set_bit(SDE_FEATURE_VBIF_DISABLE_SHAREABLE, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_DITHER_LUMA_MODE, sde_cfg->features);
+ 		sde_cfg->mdss_hw_block_size = 0x158;
+-		set_bit(SDE_FEATURE_TRUSTED_VM, sde_cfg->features);
+ 		set_bit(SDE_SYS_CACHE_DISP, sde_cfg->sde_sys_cache_type_map);
+ 	} else if (IS_HOLI_TARGET(hw_rev)) {
+ 		set_bit(SDE_FEATURE_QSYNC, sde_cfg->features);
+@@ -5283,7 +5282,6 @@ static int _sde_hardware_pre_caps(struct sde_mdss_cfg *sde_cfg, uint32_t hw_rev)
+ 		set_bit(SDE_FEATURE_INLINE_DISABLE_CONST_CLR, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_VBIF_DISABLE_SHAREABLE, sde_cfg->features);
+ 		sde_cfg->mdss_hw_block_size = 0x158;
+-		set_bit(SDE_FEATURE_TRUSTED_VM, sde_cfg->features);
+ 		set_bit(SDE_SYS_CACHE_DISP, sde_cfg->sde_sys_cache_type_map);
+ 	} else if (IS_WAIPIO_TARGET(hw_rev) || IS_CAPE_TARGET(hw_rev)) {
+ 		sde_cfg->allowed_dsc_reservation_switch = SDE_DP_DSC_RESERVATION_SWITCH;
+@@ -5318,7 +5316,6 @@ static int _sde_hardware_pre_caps(struct sde_mdss_cfg *sde_cfg, uint32_t hw_rev)
+ 		set_bit(SDE_FEATURE_UBWC_STATS, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_HW_VSYNC_TS, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_AVR_STEP, sde_cfg->features);
+-		set_bit(SDE_FEATURE_TRUSTED_VM, sde_cfg->features);
+ 	} else if (IS_YUPIK_TARGET(hw_rev)) {
+ 		set_bit(SDE_FEATURE_CWB, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_QSYNC, sde_cfg->features);
+@@ -5363,7 +5360,6 @@ static int _sde_hardware_pre_caps(struct sde_mdss_cfg *sde_cfg, uint32_t hw_rev)
+ 		set_bit(SDE_MDP_PERIPH_TOP_0_REMOVED, &sde_cfg->mdp[0].features);
+ 		set_bit(SDE_FEATURE_HW_VSYNC_TS, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_AVR_STEP, sde_cfg->features);
+-		set_bit(SDE_FEATURE_TRUSTED_VM, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_UBWC_STATS, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_DEMURA, sde_cfg->features);
+ 		sde_cfg->demura_supported[SSPP_DMA1][0] = 0;
+@@ -5390,7 +5386,6 @@ static int _sde_hardware_pre_caps(struct sde_mdss_cfg *sde_cfg, uint32_t hw_rev)
+ 		set_bit(SDE_FEATURE_AVR_STEP, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_VBIF_CLK_SPLIT, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_CTL_DONE, sde_cfg->features);
+-		set_bit(SDE_FEATURE_TRUSTED_VM, sde_cfg->features);
+ 		set_bit(SDE_SYS_CACHE_DISP, sde_cfg->sde_sys_cache_type_map);
+ 		set_bit(SDE_SYS_CACHE_DISP_1, sde_cfg->sde_sys_cache_type_map);
+ 		set_bit(SDE_SYS_CACHE_DISP_WB, sde_cfg->sde_sys_cache_type_map);
+@@ -5433,13 +5428,10 @@ static int _sde_hardware_pre_caps(struct sde_mdss_cfg *sde_cfg, uint32_t hw_rev)
+ 		set_bit(SDE_FEATURE_HW_VSYNC_TS, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_AVR_STEP, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_VBIF_CLK_SPLIT, sde_cfg->features);
+-		set_bit(SDE_FEATURE_TRUSTED_VM, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_CTL_DONE, sde_cfg->features);
+-		set_bit(SDE_FEATURE_TRUSTED_VM, sde_cfg->features);
+ 		set_bit(SDE_SYS_CACHE_DISP, sde_cfg->sde_sys_cache_type_map);
+ 		set_bit(SDE_SYS_CACHE_DISP_WB, sde_cfg->sde_sys_cache_type_map);
+ 		set_bit(SDE_FEATURE_SYS_CACHE_NSE, sde_cfg->features);
+-		set_bit(SDE_FEATURE_SYS_CACHE_STALING, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_WB_ROTATION, sde_cfg->features);
+ 		set_bit(SDE_FEATURE_EPT, sde_cfg->features);
+ 		sde_cfg->allowed_dsc_reservation_switch = SDE_DP_DSC_RESERVATION_SWITCH;
+diff --git a/msm/sde/sde_hw_reg_dma_v1.c b/msm/sde/sde_hw_reg_dma_v1.c
+index a4f0855..5fd1c69 100644
+--- a/msm/sde/sde_hw_reg_dma_v1.c
++++ b/msm/sde/sde_hw_reg_dma_v1.c
+@@ -1289,9 +1289,9 @@ free_aspace_cb:
+ 	msm_gem_address_space_unregister_cb(aspace,
+ 			sde_reg_dma_aspace_cb_locked, dma_buf);
+ free_gem:
+-	mutex_lock(&reg_dma->drm_dev->struct_mutex);
++	mutex_lock(&msm_struct_mutex);
+ 	msm_gem_free_object(dma_buf->buf);
+-	mutex_unlock(&reg_dma->drm_dev->struct_mutex);
++	mutex_unlock(&msm_struct_mutex);
+ fail:
+ 	kfree(dma_buf);
+ 	return ERR_PTR(rc);
+@@ -1308,9 +1308,9 @@ static int dealloc_reg_dma_v1(struct sde_reg_dma_buffer *dma_buf)
+ 		msm_gem_put_iova(dma_buf->buf, 0);
+ 		msm_gem_address_space_unregister_cb(dma_buf->aspace,
+ 				sde_reg_dma_aspace_cb_locked, dma_buf);
+-		mutex_lock(&reg_dma->drm_dev->struct_mutex);
++		mutex_lock(&msm_struct_mutex);
+ 		msm_gem_free_object(dma_buf->buf);
+-		mutex_unlock(&reg_dma->drm_dev->struct_mutex);
++		mutex_unlock(&msm_struct_mutex);
+ 	}
+ 
+ 	kfree(dma_buf);
+diff --git a/msm/sde/sde_kms.c b/msm/sde/sde_kms.c
+index 2d88248..3d5dbe8 100644
+--- a/msm/sde/sde_kms.c
++++ b/msm/sde/sde_kms.c
+@@ -1044,7 +1044,7 @@ static void _sde_kms_drm_check_dpms(struct drm_atomic_state *old_state,
+ 		new_mode = _sde_kms_get_blank(crtc->state, connector->state);
+ 
+ 		if (old_conn_state->crtc) {
+-			old_crtc_state = drm_atomic_get_existing_crtc_state(
++			old_crtc_state = drm_atomic_get_old_crtc_state(
+ 					old_state, old_conn_state->crtc);
+ #ifdef MI_DISPLAY_MODIFY
+ 			if (old_crtc_state->mode.hskew) {
+@@ -3221,8 +3221,12 @@ static int sde_kms_check_secure_transition(struct msm_kms *kms,
+ 		active_crtc_cnt++;
+ 		sde_crtc_state_find_plane_fb_modes(crtc_state, &fb_ns,
+ 				&fb_sec, &fb_sec_dir);
+-		if (fb_sec_dir)
+-			sec_session = true;
++		if (fb_sec || fb_sec_dir ||
++		    sde_crtc_get_secure_level(crtc, crtc_state) != SDE_DRM_SEC_NON_SEC) {
++			SDE_ERROR("crtc%d: protected display is not supported\n",
++					crtc->base.id);
++			return -EOPNOTSUPP;
++		}
+ 		cur_crtc = crtc;
+ 	}
+ 
+diff --git a/msm/sde/sde_trace.h b/msm/sde/sde_trace.h
+index 6de27a1..42091cb 100644
+--- a/msm/sde/sde_trace.h
++++ b/msm/sde/sde_trace.h
+@@ -127,7 +127,7 @@ TRACE_EVENT(tracing_mark_write,
+ 	TP_fast_assign(
+ 			__entry->trace_type = trace_type;
+ 			__entry->pid = task ? task->tgid : 0;
+-			__assign_str(trace_name, name);
++			__assign_str(trace_name);
+ 			__entry->value = value;
+ 	),
+ 	TP_printk("%c|%d|%s|%d", __entry->trace_type,
+@@ -161,7 +161,7 @@ TRACE_EVENT(sde_evtlog,
+ 	),
+ 	TP_fast_assign(
+ 			__entry->pid = current->tgid;
+-			__assign_str(evtlog_tag, tag);
++			__assign_str(evtlog_tag);
+ 			__entry->tag_id = tag_id;
+ 			if (cnt > SDE_TRACE_EVTLOG_SIZE)
+ 				cnt = SDE_TRACE_EVTLOG_SIZE;
+diff --git a/msm/sde/sde_wb.c b/msm/sde/sde_wb.c
+index fb56a37..2d8aca1 100644
+--- a/msm/sde/sde_wb.c
++++ b/msm/sde/sde_wb.c
+@@ -1035,14 +1035,14 @@ static int sde_wb_probe(struct platform_device *pdev)
+  * sde_wb_remove - unload writeback module
+  * @pdev:	Pointer to platform device
+  */
+-static int sde_wb_remove(struct platform_device *pdev)
++static void sde_wb_remove(struct platform_device *pdev)
+ {
+ 	struct sde_wb_device *wb_dev;
+ 	struct sde_wb_device *curr, *next;
+ 
+ 	wb_dev = platform_get_drvdata(pdev);
+ 	if (!wb_dev)
+-		return 0;
++		return;
+ 
+ 	SDE_DEBUG("\n");
+ 
+@@ -1062,8 +1062,6 @@ static int sde_wb_remove(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, NULL);
+ 	devm_kfree(&pdev->dev, wb_dev);
+-
+-	return 0;
+ }
+ 
+ static const struct of_device_id dt_match[] = {
+diff --git a/msm/sde_io_util.c b/msm/sde_io_util.c
+index d15b9cd..25866f2 100644
+--- a/msm/sde_io_util.c
++++ b/msm/sde_io_util.c
+@@ -136,35 +136,8 @@ EXPORT_SYMBOL(msm_dss_iounmap);
+ 
+ int msm_dss_get_gpio_io_mem(const int gpio_pin, struct list_head *mem_list)
+ {
+-	struct msm_io_mem_entry *io_mem;
+-	struct resource res;
+-	bool gpio_pin_status = false;
+-	int rc = 0;
+-
+-	if (!gpio_is_valid(gpio_pin))
+-		return -EINVAL;
+-
+-	io_mem = kzalloc(sizeof(struct msm_io_mem_entry), GFP_KERNEL);
+-	if (!io_mem)
+-		return -ENOMEM;
+-
+-	gpio_pin_status = msm_gpio_get_pin_address(gpio_pin, &res);
+-	if (!gpio_pin_status) {
+-		rc = -ENODEV;
+-		goto parse_fail;
+-	}
+-
+-	io_mem->base = res.start;
+-	io_mem->size = resource_size(&res);
+-
+-	list_add(&io_mem->list, mem_list);
+-
+-	return 0;
+-
+-parse_fail:
+-	kfree(io_mem);
+-
+-	return rc;
++	/* Only needed to lend the pins to a trusted VM */
++	return -EOPNOTSUPP;
+ }
+ EXPORT_SYMBOL(msm_dss_get_gpio_io_mem);
+ 
+@@ -174,8 +147,6 @@ int msm_dss_get_pmic_io_mem(struct platform_device *pdev,
+ 	struct list_head temp_head;
+ 	struct msm_io_mem_entry *io_mem;
+ 	struct resource *res = NULL;
+-	struct property *prop;
+-	const __be32 *cur;
+ 	int rc = 0;
+ 	u32 val;
+ 
+@@ -185,8 +156,7 @@ int msm_dss_get_pmic_io_mem(struct platform_device *pdev,
+ 	if (!res)
+ 		return -ENOMEM;
+ 
+-	of_property_for_each_u32(pdev->dev.of_node, "qcom,pmic-arb-address",
+-			prop, cur, val) {
++	of_property_for_each_u32(pdev->dev.of_node, "qcom,pmic-arb-address", val) {
+ 		rc = spmi_pmic_arb_map_address(&pdev->dev, val, res);
+ 		if (rc < 0) {
+ 			DEV_ERR("%pS - failed to map pmic address, rc:%d\n",
