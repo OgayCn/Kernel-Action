@@ -24,7 +24,11 @@ enum { IRQ_HANDLED = 1, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, MT_TOOL_FINGER };
 #define wake_up_interruptible(w) ((void)0)
 #define dev_err_probe(d, rc, ...) ((void)(d), (rc))
 #define dev_err(...) ((void)0)
-#define dev_info(d, fmt, ...) trace(fmt)
+#define dev_info(d, fmt, ...) do { \
+	char text[192]; \
+	snprintf(text, sizeof(text), fmt, ##__VA_ARGS__); \
+	trace(text); \
+} while (0)
 
 struct device { int id; };
 struct spi_device { struct device dev; };
@@ -50,8 +54,13 @@ struct seq_file { struct houji_tcm_probe *private; char line[512]; };
 	assert(n > 0 && (size_t)n < sizeof((s)->line)); \
 } while (0)
 static unsigned int command, irq_logs, frame_logs, enqueued, recoveries;
+static unsigned int image_logs;
 static void trace(const char *fmt)
 {
+	if (strstr(fmt, "Houji TCM image:")) {
+		assert(!strcmp(fmt, "Houji TCM image: rows=17 cols=39 hybrid=1 max-payload=2048\n"));
+		image_logs++;
+	}
 	if (strstr(fmt, "TCM interrupt report"))
 		irq_logs++;
 	if (strstr(fmt, "TCM input frame"))
@@ -181,8 +190,9 @@ static void reject(struct houji_tcm_probe *t)
 	assert(t->input->selects == before.selects && t->input->axes == before.axes);
 	assert(t->input->syn == before.syn + 1 && !t->input->active);
 }
-int main(void)
+int main(int argc, char **argv)
 {
+	u16 app_len = argc == 1 ? 46 : !strcmp(argv[1], "short") ? 38 : 45;
 	struct spi_device spi = {0};
 	struct input_dev d = {0};
 	struct houji_tcm_probe t = {.input = &d, .spi = &spi, .max_write = 1024};
@@ -190,8 +200,13 @@ int main(void)
 	/* B25 response sequence. Only lengths and metadata mirror the log. */
 	reply(1, 0);
 	reply(0xc0, 1564);
-	u8 *app = reply(1, 46);
+	u8 *app = reply(1, app_len);
 	put_unaligned_le16(128, app + 12);
+	/* Synthetic optional metadata, independent of the real sensor geometry. */
+	put_unaligned_le16(2048, app + 14);
+	put_unaligned_le16(17, app + 40);
+	put_unaligned_le16(39, app + 42);
+	put_unaligned_le16(1, app + 44);
 	put_unaligned_le16(1199, app + 32);
 	put_unaligned_le16(2669, app + 34);
 	put_unaligned_le16(10, app + 36);
@@ -199,6 +214,7 @@ int main(void)
 	memcpy(reply(1, 128), houji_tcm_format, sizeof(houji_tcm_format));
 	reply(1, 0);
 	assert(!houji_tcm_configure(&t));
+	assert(image_logs == (app_len >= 46));
 	assert(!houji_tcm_command(&t, 5, &houji_touch_report, 1, &len));
 	assert(t.max_objects == 10 && t.max_x == 1199 && t.max_y == 2669);
 	assert(command == 5 && head == tail && !enqueued && !t.frames && !d.syn);

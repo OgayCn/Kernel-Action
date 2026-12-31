@@ -47,4 +47,5 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([*shlex.split(os.getenv("HOSTCC", "cc")), "-std=gnu11", "-O1", "-Wall",
                     "-Werror", "-UNDEBUG", "-I", tmp, str(Path(__file__).with_name("touch-report.c")),
                     "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True, timeout=10)
+    for args in ([], ["short"], ["partial"]):
+        subprocess.run([str(exe), *args], check=True, timeout=10)

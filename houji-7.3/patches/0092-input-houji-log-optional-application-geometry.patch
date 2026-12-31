@@ -1,0 +1,36 @@
+Subject: [PATCH] input: houji: report optional image dimensions from application info
+
+The N3 firmware returned 46 payload bytes in B30. Record four non-contact
+metadata fields of that reply to compare with the protocol reference.
+Keep the existing limits and the behavior for shorter replies, with no
+additional controller transfers and no logging of the configuration ID.
+
+Reference: https://github.com/lolipuru/android_kernel_xiaomi_sm8650-modules/blob/826945c01fd8ffd4963da7fa35e93c6cb655b4cf/qcom/opensource/touch-drivers/synaptics_tcm2/tcm/synaptics_touchcom_core_dev.h#L472-L490
+Origin: houji android18-7.3-lts
+---
+diff --git a/drivers/input/touchscreen/houji_tcm.c b/drivers/input/touchscreen/houji_tcm.c
+--- a/drivers/input/touchscreen/houji_tcm.c
++++ b/drivers/input/touchscreen/houji_tcm.c
+@@ -612,7 +612,7 @@
+ 	ret = houji_tcm_command(t, 0x20, NULL, 0, &len);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "get application info\n");
+-	/* Only fields through max_objects are consumed; trailing fields are optional. */
++	/* Only fields through max_objects are required. */
+ 	if (len < 38 || get_unaligned_le16(t->rx + 4))
+ 		return dev_err_probe(dev, -EPROTO, "application status or length\n");
+ 	config_size = get_unaligned_le16(t->rx + 14);
+@@ -621,6 +621,13 @@
+ 	t->max_objects = get_unaligned_le16(t->rx + 38);
+ 	dev_info(dev, "Houji TCM application: max=%ux%u objects=%u config-size=%u\n",
+ 		 t->max_x, t->max_y, t->max_objects, config_size);
++	/* Optional geometry from the same response. The buffer includes
++	 * a two-byte prefix. Never infer a raw frame layout from these fields.
++	 */
++	if (len >= 46)
++		dev_info(dev, "Houji TCM image: rows=%u cols=%u hybrid=%u max-payload=%u\n",
++			 get_unaligned_le16(t->rx + 42), get_unaligned_le16(t->rx + 44),
++			 get_unaligned_le16(t->rx + 46), get_unaligned_le16(t->rx + 16));
+ 	if (!t->max_x || !t->max_y || !t->max_objects || t->max_objects > 32 ||
+ 	    config_size < sizeof(houji_tcm_format) || config_size > sizeof(t->rx) - 3)
+ 		return -EINVAL;
