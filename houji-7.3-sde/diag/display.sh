@@ -88,14 +88,34 @@ display_rd_ok() {
     # Only the current invocation. A rate-limited timeout is also visible in
     # subsequent cumulative samples. Never infer success from missing dmesg.
     awk -v target="$1" '
-        /HOUJI-SDE: starting kmstest RD_PTR v1$/ { start++ }
-        start && /HOUJI-RD: timeout|HOUJI-FLIP: vblank get failed|HOUJI-RD: .* timeouts=[1-9]/ { bad++ }
-        start && /HOUJI-RD: enc=[0-9]+ n=(240|480) base=[0-9]+ wr=[0-9]+ end=[0-9]+ us=[0-9]+ waits=[0-9]+ max_us=[0-9]+ timeouts=0$/ {
-            if (index($0, " n=240 ")) first++
-            else if (first==1) second++
-            else bad++
+        function diff(x, y) { return x >= y ? x - y : x - y + 4294967296 }
+        BEGIN {
+            split("enc n base wr end us waits max_us timeouts", names)
+            want=1
         }
-        END { exit (start != 1 || first != 1 || bad || second+0 != (target=="480")) }
+        /HOUJI-SDE: starting kmstest RD_PTR v1$/ { start++ }
+        start && /HOUJI-FLIP: vblank get failed/ { bad++ }
+        start && /HOUJI-RD:/ {
+            sub(/^.*HOUJI-RD: /, "")
+            if (NF!=9) { bad++; next }
+            for (i=1; i<=9; i++) {
+                if (split($i,p,"=")!=2 || p[1]!=names[i] || p[2]!~/^[0-9]+$/ ||
+                    length(p[2])>10 || p[2]+0>4294967295) bad++
+                a[i]=p[2]+0
+            }
+            # n=240 closes the first pass. The second continues through 480.
+            n=a[2]; base=a[3]; wr=a[4]; finish=a[5]; us=a[6]
+            span=n-prev; extra=a[7]-waits
+            if (n!=want || a[9] || extra<0 || extra>span ||
+                a[8]<max_us || a[8]<us || (!a[7] && a[8]) ||
+                (wr==base ? !extra : (extra==span || us || finish!=wr)) ||
+                finish==base || diff(finish,base)>=2147483648) bad++
+            if (prev && (enc!=a[1] || diff(base,last)<span-1 ||
+                diff(finish,last)<=diff(base,last) || diff(finish,last)>=2147483648)) bad++
+            enc=a[1]; prev=n; last=finish; waits=a[7]; max_us=a[8]
+            want=(n<4 ? n+1 : (n==4 ? 60 : n+60))
+        }
+        END { exit (start!=1 || bad || (target!=240 && target!=480) || prev!=target) }
     '
 }
 display_wait_kms() {

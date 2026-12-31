@@ -8,6 +8,7 @@
  * The process then stays, as closing the device would turn the panel off.
  * --coexist holds the first image while a separate KGSL check runs. SIGUSR1
  * from its supervisor requests a reverse pass with the same CRTC and buffers.
+ * SIGUSR2 instead ends the check with a failure and keeps the last frame.
  * --dmabuf imports two ordinary qcom,system allocations via DRM PRIME. This
  * exercises cached CPU writes and scanout, without opening a GPU device.
  * --coexist-prime holds those same two imports across both CPU-drawn passes.
@@ -427,7 +428,8 @@ static void receipts(const struct drm_event_vblank *events, const double *receiv
 }
 
 static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struct buf b[2],
-		      const uint32_t *rows, int reverse, struct drm_event_vblank *last)
+		      const uint32_t *rows, int reverse, struct drm_event_vblank *last,
+		      uint32_t *last_counter)
 {
 	struct drm_event_vblank events[FLIPS];
 	double received[FLIPS];
@@ -437,7 +439,9 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 
 	v0.request.type = _DRM_VBLANK_RELATIVE | (i << _DRM_VBLANK_HIGH_CRTC_SHIFT);
 	run(fd, DRM_IOCTL_WAIT_VBLANK, &v0, "read the vblank counter");
-	if (reverse && v0.reply.sequence - last->sequence > INT32_MAX) {
+	/* The read following the final flip may already be ahead of its event. */
+	if (reverse && (v0.reply.sequence - *last_counter > INT32_MAX ||
+			v0.reply.sequence - last->sequence > INT32_MAX)) {
 		say("vblank counter moved backwards between passes FAILED");
 		return 1;
 	}
@@ -523,12 +527,14 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 		return CADENCE_FAILED;
 	}
 	if (reverse && (events[0].sequence == last->sequence ||
+			events[0].sequence - last->sequence > INT32_MAX ||
 			events[0].tv_sec < last->tv_sec ||
 			(events[0].tv_sec == last->tv_sec && events[0].tv_usec <= last->tv_usec))) {
 		say("DRM sequence or timestamp did not advance between passes FAILED");
 		return 1;
 	}
 	*last = events[FLIPS - 1];
+	*last_counter = v1.reply.sequence;
 	return 0;
 }
 
@@ -540,7 +546,8 @@ static int wait_for_gpu(const sigset_t *command)
 	sigset_t pending;
 	double end;
 
-	if (sigpending(&pending) || sigismember(&pending, SIGUSR1) != 0) {
+	if (sigpending(&pending) || sigismember(&pending, SIGUSR1) != 0 ||
+	    sigismember(&pending, SIGUSR2) != 0) {
 		say("COEXIST unexpected pending signal or sigpending FAILED");
 		return 1;
 	}
@@ -556,6 +563,14 @@ static int wait_for_gpu(const sigset_t *command)
 		timeout.tv_sec = (time_t)left;
 		timeout.tv_nsec = (long)((left - timeout.tv_sec) * 1000000000);
 		sig = sigtimedwait(command, NULL, &timeout);
+		if (sig == SIGUSR2 || (sig == SIGUSR1 && (sigpending(&pending) ||
+							 sigismember(&pending, SIGUSR2) != 0))) {
+			/* The supervisor is exporting a failure report. No more
+			 * flips or delayed RMFB on the shared display. */
+			say("COEXIST HOLD after supervisor FAILED");
+			for (;;)
+				pause();
+		}
 		if (sig == SIGUSR1) {
 			if (now() >= end)
 				break;
@@ -583,6 +598,7 @@ int main(int argc, char **argv)
 	struct buf local[2], *b = local;
 	uint32_t *rows;
 	struct drm_event_vblank last = { 0 };
+	uint32_t last_counter = 0;
 	sigset_t command;
 	int coexist_prime = argc == 2 && !strcmp(argv[1], "--coexist-prime");
 #ifndef HOUJI_TEST_VKMS
@@ -608,6 +624,7 @@ int main(int argc, char **argv)
 	 * stay pending until sigtimedwait(), not terminate the process.
 	 */
 	if (coexist && (sigemptyset(&command) || sigaddset(&command, SIGUSR1) ||
+			sigaddset(&command, SIGUSR2) ||
 			sigprocmask(SIG_BLOCK, &command, NULL))) {
 		say("COEXIST signal setup FAILED: %s", strerror(errno));
 		return 1;
@@ -771,7 +788,7 @@ int main(int argc, char **argv)
 
 	if (coexist)
 		say("COEXIST FORWARD");
-	rc = flip_round(fd, i, &set, b, rows, 0, &last);
+	rc = flip_round(fd, i, &set, b, rows, 0, &last, &last_counter);
 	if (rc) {
 #ifndef HOUJI_TEST_VKMS
 		/* Only after 240 completed events. Keep DRM open for inspection
@@ -792,7 +809,7 @@ int main(int argc, char **argv)
 		if (rc)
 			return rc;
 		say("COEXIST REVERSE");
-		rc = flip_round(fd, i, &set, b, rows, 1, &last);
+		rc = flip_round(fd, i, &set, b, rows, 1, &last, &last_counter);
 		if (rc) {
 			say("COEXIST REVERSE %s", rc == 124 ? "TIMEOUT" : "FAILED");
 			return rc == CADENCE_FAILED ? 1 : rc;

@@ -27,6 +27,9 @@ cases = {
     "prime_order": "coexist PRIME sequence FAILED",
     "rd_timeout": "coexist forward RD_PTR FAILED",
     "rd_missing": "coexist forward RD_PTR FAILED",
+    "rd_encoder": "coexist forward RD_PTR FAILED",
+    "rd_gap": "coexist forward RD_PTR FAILED",
+    "rd_reset": "coexist forward RD_PTR FAILED",
     "rd_early": "coexist forward RD_PTR FAILED",
     "rd_second": "coexist reverse RD_PTR FAILED",
     "rd_fault": "coexist reverse RD_PTR FAILED",
@@ -62,12 +65,21 @@ dmesg() {
     echo "HOUJI-RD: timeout older"
     echo "HOUJI-SDE: starting kmstest RD_PTR v1"
     [ "$name" != rd_timeout ] || echo "HOUJI-RD: timeout"
-    if [ "$name" != rd_missing ]; then
-        echo "HOUJI-RD: enc=1 n=240 base=0 wr=0 end=1 us=5 waits=4 max_us=44 timeouts=0"
-    fi
+    for n in 1 2 3 4 60 120 180 240; do
+        [ "$name:$n" != rd_gap:60 ] || continue
+        [ "$name:$n" != rd_missing:240 ] || continue
+        enc=1; base=$((n-1))
+        [ "$name:$n" != rd_encoder:120 ] || enc=2
+        [ "$name:$n" != rd_reset:240 ] || base=0
+        echo "HOUJI-RD: enc=$enc n=$n base=$base wr=$base end=$((base+1)) us=5 waits=$n max_us=5 timeouts=0"
+    done
     if [ "$stage" = second ] || [ "$name" = rd_early ]; then
         [ "$name" != rd_fault ] || echo "HOUJI-RD: enc=1 n=420 base=1 wr=1 end=1 us=3001 waits=8 max_us=3001 timeouts=1"
-        [ "$name" = rd_second ] || echo "HOUJI-RD: enc=1 n=480 base=3 wr=3 end=4 us=5 waits=9 max_us=44 timeouts=0"
+        for n in 300 360 420 480; do
+            [ "$name:$n" != rd_second:480 ] || continue
+            base=$((n+131))
+            echo "HOUJI-RD: enc=1 n=$n base=$base wr=$((base+1)) end=$((base+1)) us=0 waits=240 max_us=5 timeouts=0"
+        done
     fi
     echo "KGSL-STEP: GPU power off returned -1"
     [ "$name" = no_start ] || echo "HOUJI-SDE: coexist KGSL open START"
@@ -143,6 +155,9 @@ kill() {
             elif [ -f dev/kgsl-3d0 ] && [ "$name" = kms_lost ]; then
                 return 1
             fi;;
+        -USR2)
+            [ "$stage" = held ] || exit 58
+            echo "KMS-TEST: COEXIST HOLD after supervisor FAILED" >>"$G";;
         -USR1)
             [ "$name" != no_signal ] || return 1
             [ "$stage" = held ] && grep -q 'coexist power starts total failed 1 1 0' "$G" || exit 56
@@ -218,9 +233,18 @@ with tempfile.TemporaryDirectory() as tmp:
             assert output.index("TOUCH-TEST: unavailable") < output.index("coexist KMS start")
         if case != "success":
             assert "coexist reverse complete" not in output, (case, output)
+        hold = case.startswith("prime_") or case in {
+            "rd_timeout", "rd_missing", "rd_early", "rd_encoder", "rd_gap", "rd_reset",
+            "insmod_error", "insmod_hang", "no_card",
+            "open_error", "open_hang", "no_start", "no_power", "two_starts", "bad_power",
+            "no_close", "no_signal"}
+        assert output.count("KMS-TEST: COEXIST HOLD after supervisor FAILED") == int(hold), (case, output)
+        if hold:
+            assert "KMS-TEST: COEXIST REVERSE" not in output
         if case.startswith("prime_") or case in {"review", "bad_fw", "existing_kgsl", "wrong_board",
                                                  "kms_exit", "kms_wait", "kms_dupe",
-                                                 "rd_timeout", "rd_missing", "rd_early"}:
+                                                 "rd_timeout", "rd_missing", "rd_early",
+                                                 "rd_encoder", "rd_gap", "rd_reset"}:
             assert "loading msm_kgsl" not in output
     assert seen == list(cases)
     print(f"PASS {len(seen)} combined KMS and KGSL shell replays")

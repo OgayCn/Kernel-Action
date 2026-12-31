@@ -94,8 +94,12 @@ def combined(rows=BOTH, off=OFF, boot=BOOT):
 class TestDisplay(unittest.TestCase):
     def test_command_read_pointer(self):
         start = "HOUJI-SDE: starting kmstest RD_PTR v1\n"
-        rows = "".join(f"HOUJI-RD: enc=23 n={n} base={n-1} wr={n-1} end={n} us=7 "
-                       f"waits={n} max_us=3566 timeouts=0\n" for n in (1, 2, 3, 4, 60, 120, 180, 240))
+        def samples(offset=0):
+            return "".join(f"HOUJI-RD: enc=23 n={n} base={(offset+n-1) % 2**32} "
+                           f"wr={(offset+n-1) % 2**32} end={(offset+n) % 2**32} us=7 "
+                           f"waits={n} max_us=3566 timeouts=0\n" for n in (1, 2, 3, 4, 60, 120, 180, 240))
+
+        rows = samples()
         template = PROTECTION + "=== dmesg\nHOUJI-RD: timeout older\n" + ROUND.replace(
             "KMS-TEST: 240 flips", start + "INSERT" + "KMS-TEST: 240 flips")
         result = signals(template.replace("INSERT", rows))
@@ -110,6 +114,8 @@ class TestDisplay(unittest.TestCase):
             self.assertNotEqual(signals(template.replace("INSERT", bad))["stage"], "kms_events_only")
         good = rows.replace("base=0 wr=0", "base=4294967295 wr=4294967295")
         self.assertEqual(signals(template.replace("INSERT", good))["stage"], "kms_events_only")
+        # The counter can wrap between samples, including an unsampled interval.
+        self.assertEqual(signals(template.replace("INSERT", samples(-30)))["stage"], "kms_events_only")
 
     def test_combined_prime(self):
         prefix = """KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384
@@ -129,6 +135,7 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
         report = measured(rows)
         result = analyze(self.export(combined(report), BOTH_DONE))
         self.assertEqual(result["stage"], "coexist_events_only")
+        self.assertNotIn("read_pointer", result)  # B29 predates RD_PTR diagnostics.
         self.assertEqual(result["coexist"]["prime"],
                          dict(sequence_verified=True, gpu_rendering="unverified"))
         rd = ["HOUJI-RD: enc=23 n=%d base=%d wr=%d end=%d us=0 waits=0 max_us=0 timeouts=0\n"
@@ -140,6 +147,19 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
         good = signals(combined(measured_rd))
         self.assertEqual(good["stage"], "coexist_events_only", good)
         self.assertEqual(good["read_pointer"]["events"], 480)
+        no_start = measured_rd.replace("HOUJI-SDE: starting kmstest RD_PTR v1\n", "")
+        for broken in (no_start, no_start.replace(rd[7], "")):
+            bad = signals(combined(broken))
+            self.assertEqual(bad["stage"], "coexist_with_unresolved_checks")
+            self.assertIn("missing_read_pointer_samples", bad["trace_checks"])
+        timeout = signals(combined(no_start.replace("timeouts=0", "timeouts=1", 1)))
+        self.assertEqual(timeout["errors"]["read_pointer_timeout"], 1)
+        for before, after in (("base=479 wr=480 end=480", "base=0 wr=1 end=1"),
+                              ("base=299 wr=300 end=300", "base=239 wr=300 end=300"),
+                              ("base=299 wr=300 end=300", "base=240 wr=241 end=241")):
+            bad = signals(combined(measured_rd.replace(before, after)))
+            self.assertEqual(bad["stage"], "coexist_with_unresolved_checks")
+            self.assertIn("inconsistent_read_pointer_samples", bad["trace_checks"])
         for bad in (measured_rd.replace(rd[-1], ""), measured_rd.replace(rd[7], ""),
                     measured_rd.replace(rd[8], "").replace(rd[7], rd[7] + rd[8]),
                     measured_rd.replace(rd[7], rd[7] + "HOUJI-RD: timeout\n")):

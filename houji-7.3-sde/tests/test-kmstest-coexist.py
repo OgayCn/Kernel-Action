@@ -82,13 +82,14 @@ def live(name, option):
                 assert part
                 output += part
             assert b"REVERSE" not in output and p.poll() is None
-            p.send_signal(signal.SIGUSR1)
+            stop = name.endswith("-stop")
+            p.send_signal(signal.SIGUSR2 if stop else signal.SIGUSR1)
             output += p.communicate(timeout=5)[0]
-            verify(name, output.decode(), p.returncode, 0, success)
+            verify(name, output.decode(), p.returncode, 44 if stop else 0, held if stop else success)
         finally:
             if p.poll() is None:
                 p.kill()
-    print(f"PASS: Linux SIGUSR1 after READY for {option}")
+    print(f"PASS: Linux {name} after READY for {option}")
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -101,6 +102,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-o", str(exe)], check=True)
     forward = ["FORWARD"]
     wait = forward + ["READY"]
+    held = wait + ["HOLD after supervisor FAILED"]
     reverse = wait + ["REVERSE"]
     success = reverse + ["PASSED"]
     run("single", 0, [])
@@ -109,13 +111,16 @@ with tempfile.TemporaryDirectory() as tmp:
         run(mode + "normal", 0, success)
         run(mode + "interrupt", 0, success)
         run(mode + "early", 1, forward + ["unexpected pending signal or sigpending FAILED"])
+        run(mode + "early-stop", 1, forward + ["unexpected pending signal or sigpending FAILED"])
+        run(mode + "stop", 44, held)
+        run(mode + "both", 44, held)
         for name in ("timeout", "late-command", "interrupt-timeout"):
             run(mode + name, 124, wait + ["WAIT TIMEOUT"])
         run(mode + "forward-timeout", 124, forward + ["FORWARD TIMEOUT"])
         assert "same_seq_time=0 " in run(mode + "bad-forward", 1, forward + ["FORWARD FAILED"])
         for name in ("reverse-timeout", "late-event"):
             run(mode + name, 124, reverse + ["REVERSE TIMEOUT"])
-        for name in ("stale-cookie", "rollback", "old-time", "bad-reverse"):
+        for name in ("stale-cookie", "rollback", "counter-rollback", "old-time", "bad-reverse"):
             run(mode + name, 1, reverse + ["REVERSE FAILED"])
     print("PASS: dumb and PRIME forward/reverse frames, wrap, stale events, wait and timeouts")
     for name, error in (("dma-end", "SYNC END"), ("dma-prime", "import PRIME"),
@@ -149,3 +154,5 @@ with tempfile.TemporaryDirectory() as tmp:
     if sys.platform.startswith("linux"):
         live("live", "--coexist")
         live("prime-live", "--coexist-prime")
+        live("live-stop", "--coexist")
+        live("prime-live-stop", "--coexist-prime")

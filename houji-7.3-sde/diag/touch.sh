@@ -35,9 +35,13 @@ touch_deltas() {
                 if (d[i]<0) exit 1
                 old[i]=v[i]
             }
+            # Every boundary has zero held slots. A non-multi active frame
+            # can add one slot, a multi frame up to 16 (four-bit slot ID).
+            # The final release needs an empty/inactive frame or a forced drop.
             if (d[1]!=d[2]+d[4]+d[5]+d[6] || d[3]>d[2] ||
                 d[4]!=d[7]+d[8]+d[9]+d[10] || d[11]>d[10] ||
-                d[12]>16*d[10] || d[13]>16*(d[4]-d[7]) ||
+                d[12]>d[10]+15*d[11] || (d[10] && d[12]<(d[11] ? 2 : 1)) ||
+                (d[10] && !d[14] && !d[8] && !d[9]) || d[13]>16*(d[4]-d[7]) ||
                 d[14]>16*(d[6]+d[7]) || v[12]!=v[13]+v[14]) exit 1
             if (NR>1) {
                 s="TOUCH-TEST: " stage[NR]

@@ -16,12 +16,13 @@
 #else
 #define sigset_t int
 #define SIGUSR1 10
+#define SIGUSR2 12
 #define SIG_BLOCK 0
 #define sigemptyset(p) (*(p) = 0)
-#define sigaddset(p, sig) (*(p) = sig, 0)
-#define sigprocmask(how, p, old) (*(p) != SIGUSR1)
+#define sigaddset(p, sig) (*(p) |= 1 << (sig), 0)
+#define sigprocmask(how, p, old) (*(p) != ((1 << SIGUSR1) | (1 << SIGUSR2)))
 #define sigpending(p) (*(p) = 0)
-#define sigismember(p, sig) (*(p) == sig)
+#define sigismember(p, sig) (!!(*(p) & (1 << (sig))))
 #endif
 
 enum {
@@ -87,7 +88,8 @@ static int device(const char *path, int flags)
 #ifdef __linux__
 	if (prime_case()) {
 		sigset_t mask;
-		assert(!sigprocmask(SIG_BLOCK, NULL, &mask) && sigismember(&mask, SIGUSR1) == 1);
+		assert(!sigprocmask(SIG_BLOCK, NULL, &mask) && sigismember(&mask, SIGUSR1) == 1 &&
+		       sigismember(&mask, SIGUSR2) == 1);
 	}
 #endif
 	if (dma_case())
@@ -190,6 +192,12 @@ static int control(int fd, unsigned long req, void *arg)
 		assert(modeset && flips == (snapshots + 1) / 2 * 240);
 		if (++snapshots == 3 && is("rollback"))
 			sequence--;
+		if (is("counter-rollback")) {
+			if (snapshots == 2)
+				sequence += 7;
+			if (snapshots == 3)
+				sequence -= 4;
+		}
 		if (is("b26") || is("b26-jitter")) {
 			assert(snapshots <= 2);
 			sequence = snapshots == 1 ? 364 : 605;
@@ -260,11 +268,13 @@ static int command_pending(sigset_t *p)
 {
 	if (is("early"))
 		return sigemptyset(p) || sigaddset(p, SIGUSR1);
+	if (is("early-stop") || (waiting && is("both")))
+		return sigemptyset(p) || sigaddset(p, SIGUSR2);
 	return sigpending(p);
 }
 static int wait_command(const sigset_t *set, const struct timespec *ts)
 {
-	assert(sigismember(set, SIGUSR1) && snapshots == 2 && flips == 240);
+	assert(sigismember(set, SIGUSR1) && sigismember(set, SIGUSR2) && snapshots == 2 && flips == 240);
 	picture(240);
 	if (prime_case()) {
 		assert(!heap_open && !pending_flip && !card_closed);
@@ -275,9 +285,11 @@ static int wait_command(const sigset_t *set, const struct timespec *ts)
 	assert(ts->tv_sec == 180 - 30 * waiting && !ts->tv_nsec);
 	waiting++;
 #ifdef __linux__
-	if (is("live"))
+	if (is("live") || is("live-stop"))
 		return sigtimedwait(set, NULL, ts);
 #endif
+	if (is("stop"))
+		return SIGUSR2;
 	if (is("timeout") || is("cleanup")) {
 		us += 180000000;
 		errno = EAGAIN;
@@ -295,6 +307,11 @@ static int wait_command(const sigset_t *set, const struct timespec *ts)
 static void held(void)
 {
 	assert(opened == 1 && allocated == 2 && modeset == 1);
+	if (is("stop") || is("live-stop") || is("both")) {
+		assert(flips == 240 && snapshots == 2 && waiting == 1);
+		picture(240);
+		exit(44);
+	}
 	if (is("b26") || is("b26-jitter")) {
 		assert(flips == 240 && snapshots == 2 && !waiting);
 		exit(43);
@@ -330,7 +347,11 @@ static void held(void)
 	((fd) == 9 ? (void *)image[offset] : map_buffer(fd, size, prot, flags, offset))
 #define clock_gettime(clock, p) do { (p)->tv_sec = us / 1000000; (p)->tv_nsec = (us % 1000000) * 1000; } while (0)
 #define sleep(seconds) (us += 1000000 * (seconds))
+#ifdef HOUJI_TEST_VKMS
+#define pause() abort() /* The CI-only binary must never hold the display. */
+#else
 #define pause() held()
+#endif
 #undef sigpending
 #define sigpending(p) command_pending(p)
 #define sigtimedwait(p, info, ts) wait_command(p, ts)

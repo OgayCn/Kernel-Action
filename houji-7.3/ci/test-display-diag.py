@@ -66,7 +66,13 @@ def check(name, script, expected, files=None):
 
 check("RD_PTR completion, telemetry loss, failure hold and timeout", r'''
 begin="HOUJI-SDE: starting kmstest RD_PTR v1"
-last="HOUJI-RD: enc=33 n=240 base=239 wr=239 end=240 us=77 waits=95 max_us=4300 timeouts=0"
+last="HOUJI-RD: enc=33 n=240 base=239 wr=239 end=240 us=77 waits=35 max_us=4300 timeouts=0"
+samples() {
+    echo "$begin"
+    for frame in 1 2 3 4 60 120 180; do
+        echo "[ 11.22] HOUJI-RD: enc=33 n=$frame base=$((frame-1)) wr=$frame end=$frame us=0 waits=$((frame/60)) max_us=$((frame/60)) timeouts=0"
+    done
+}
 dmesg() { cat tmp/current; }
 mark() { echo "$*"; }
 hang() { echo "hung $*"; stuck=1; }
@@ -76,17 +82,17 @@ kill() {
 }
 alive=yes; stuck=
 echo "KMS-TEST: PASSED: DRM events only." > tmp/kms.txt
-printf '%s\n' "HOUJI-RD: timeout previous" "$begin" "$last" > tmp/current
+{ echo "HOUJI-RD: timeout previous"; samples; echo "$last"; } > tmp/current
 display_wait_kms 17 || exit 4
 for extra in "HOUJI-RD: timeout" "HOUJI-FLIP: vblank get failed" "$last" "$begin" \
              "HOUJI-RD: enc=33 n=180 base=0 wr=0 end=0 us=0 waits=2 max_us=3300 timeouts=1"; do
-    printf '%s\n' "$begin" "$extra" "$last" > tmp/current
+    { samples; printf '%s\n' "$extra" "$last"; } > tmp/current
     display_wait_kms 17 && exit 5
 done
 for missing in "$last" "$begin" ""; do
     echo "$missing" >tmp/current; display_wait_kms 17 && exit 6
 done
-printf '%s\n' "$begin" "$last" > tmp/current
+{ samples; echo "$last"; } > tmp/current
 alive=no
 display_wait_kms 17 && exit 7
 alive=yes

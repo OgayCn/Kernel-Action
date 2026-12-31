@@ -348,9 +348,11 @@ RD_SAMPLE = re.compile(r"HOUJI-RD: enc=(\d{1,10}) n=(\d{1,10}) base=(\d{1,10}) w
 def read_pointer(dmesg, checks, counts, combined):
     """Only count this invocation. The WR field is sampled after the wait returns."""
     start = "HOUJI-SDE: " + RD_MARK + "\n"
-    section = dmesg.partition(start)[2]
+    # With a lost marker, still report any timeout. The unique start check
+    # below prevents accepting those samples as a complete invocation.
+    section = dmesg.split(start, 1)[-1]
     samples = [tuple(map(int, match.groups())) for match in RD_SAMPLE.finditer(section)]
-    if "HOUJI-RD: timeout" in section or any(row[-1] for row in samples):
+    if re.search(r"HOUJI-RD: (?:timeout|enc=.* timeouts=0*[1-9])", section):
         counts["read_pointer_timeout"] = 1
     expected = [1, 2, 3, 4, *range(60, 481 if combined else 241, 60)]
     if combined:
@@ -365,15 +367,20 @@ def read_pointer(dmesg, checks, counts, combined):
         checks.append("missing_read_pointer_samples")
         return None
     last_n = last_waits = last_max = 0
+    last_end = None
     for enc, n, base, wr, end, us, waits, max_us, timeouts in samples:
         delta, span = waits - last_waits, n - last_n
+        # kmstest submits one flip at a time. Each intervening flip must
+        # advance the same u32 counter before this flip takes its snapshot.
+        progress = (last_end is None or
+                    span - 1 <= (base - last_end) % 2**32 < (end - last_end) % 2**32 < 2**31)
         if (max(enc, base, wr, end, us, max_us) >= 2**32 or not 0 <= delta <= span
                 or max_us < max(last_max, us) or (not waits and max_us)
                 or (wr == base and not delta) or (wr != base and (delta == span or us or end != wr))
-                or not 0 < (end - base) % 2**32 < 2**31):
+                or not progress or not 0 < (end - base) % 2**32 < 2**31):
             checks.append("inconsistent_read_pointer_samples")
             return None
-        last_n, last_waits, last_max = n, waits, max_us
+        last_n, last_waits, last_max, last_end = n, waits, max_us, end
     return dict(samples=len(samples), events=n, waits=waits, max_us=max_us, timeouts=timeouts)
 
 
@@ -398,7 +405,10 @@ def touch_summary(pre):
         if (max(v.values()) > 0xffffffff or v["c0_1564"] > v["c0"] or v["multi"] > v["active"]
                 or v["irq"] != v["c0"] + v["native_11"] + v["other"] + v["message_errors"]
                 or v["native_11"] != v["parse_errors"] + v["empty"] + v["inactive"] + v["active"]
-                or v["pressed"] != v["released"] + v["forced"] or v["pressed"] > 16 * v["active"]
+                or v["pressed"] != v["released"] + v["forced"]
+                or v["pressed"] > v["active"] + 15 * v["multi"]
+                or (v["active"] and v["pressed"] < (2 if v["multi"] else 1))
+                or (v["active"] and not (v["forced"] or v["empty"] or v["inactive"]))
                 or v["released"] > 16 * (v["native_11"] - v["parse_errors"])
                 or v["forced"] > 16 * (v["message_errors"] + v["parse_errors"])):
             return invalid
@@ -418,6 +428,23 @@ def touch_summary(pre):
     else:
         status = "inconclusive"
     return dict(status=status, windows=windows, user_actions="unverified", evdev="unverified")
+
+
+def touch_preflight(pre, dmesg):
+    # Coexist writes one block just before the display handover. Keep this
+    # evidence even if that handover fails, but never join different reports.
+    rows = pre.splitlines()
+    marker = "TOUCH-TEST: coexist preflight v1"
+    starts = [i for i, row in enumerate(rows) if START in row]
+    if (rows.count(marker) != 1 or len(starts) != 1 or "=== dmesg" in dmesg
+            or "TOUCH-TEST:" in dmesg or dmesg.count(START) > 1
+            or not re.fullmatch(r"== \d+\.\d\d display test START \S+", rows[starts[0]])):
+        return {"status": "incomplete"}
+    first, end = rows.index(marker), starts[0]
+    if (end - first not in (2, 4) or pre.count("TOUCH-TEST:") != end - first
+            or not all(row.startswith("TOUCH-TEST: ") for row in rows[first+1:end])):
+        return {"status": "incomplete"}
+    return touch_summary("\n".join(rows[first+1:end]))
 
 
 def signals(log):
@@ -443,11 +470,9 @@ def signals(log):
     combined = COEXIST in log or "coexist KMS start" in log or OPEN in log or COMBINED in log
     extra = {}
     if "TOUCH-TEST:" in pre:
-        extra["touch"] = touch_summary(pre)
-    if RD_MARK in log:
+        extra["touch"] = touch_preflight(pre, dmesg)
+    if RD_MARK in log or "HOUJI-RD:" in log:
         extra["read_pointer"] = read_pointer(dmesg, checks, counts, combined)
-    elif re.search(r"HOUJI-RD: (?:timeout|enc=.* timeouts=[1-9])", dmesg):
-        counts["read_pointer_timeout"] = 1
     if combined:
         info, finished, duplicate = coexist(pre, dmesg, checks, counts)
         extra["coexist"] = info
@@ -537,6 +562,8 @@ def analyze(folder):
         if "HOUJI-SDE" in history or re.search(FAULTS["panic_or_oops"], history):
             previous.append((signals(history)["stage"], "Kernel panic" in history))
     s = signals(log)
+    if "touch" in s and (not valid or state != ["done"]):
+        s["touch"] = {"status": "incomplete"}
     s.update(states=state, state_valid=valid, previous_stages=sorted({k for k, _ in previous}),
              previous_panic=any(v for _, v in previous),
              readonly_disks=int(protection[0][0]) if len(protection) == 1 else None,

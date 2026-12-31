@@ -12,6 +12,7 @@ before_display() {
     # Keep the text display and its prompts until all three windows end.
     # Missing touch evidence is independent of the display verdict.
     if [ "$fw" = ok ] && coexist_board; then
+        echo "TOUCH-TEST: coexist preflight v1" >>"$G"
         limited 30 touch_test || echo "TOUCH-TEST: unavailable" >>"$G"
     fi
 }
@@ -128,12 +129,7 @@ coexist_series() {
     ' "$G"
 }
 
-coexist_rounds() {
-    local kms_pid
-    mark "starting kmstest RD_PTR v1"
-    mark "coexist KMS start PRIME"
-    "$H/kmstest" --coexist-prime >>"$G" 2>&1 & kms_pid=$!
-    coexist_wait READY || return 1
+coexist_resume() {
     coexist_series 13 || { mark "coexist PRIME sequence FAILED"; return 1; }
     dmesg | display_rd_ok 240 || { mark "coexist forward RD_PTR FAILED"; return 1; }
     mark "coexist forward complete"
@@ -141,6 +137,30 @@ coexist_rounds() {
     if grep -Fxq 'KMS-TEST: COEXIST REVERSE' "$G" || ! kill -USR1 "$kms_pid" 2>/dev/null; then
         mark "coexist resume failed"; return 1
     fi
+}
+
+# Keep the diagnostic image visible on a failed precondition, just as on
+# success. A waiter left in READY would close DRM after its 180 s deadline,
+# possibly after the report had already been copied. Never resume on failure.
+coexist_hold_failure() {
+    local elapsed=0
+    if ! grep -Fxq 'KMS-TEST: COEXIST REVERSE' "$G" &&
+       kill -0 "$kms_pid" 2>/dev/null && kill -USR2 "$kms_pid" 2>/dev/null; then
+        while [ "$elapsed" -lt 4 ]; do
+            grep -Fxq 'KMS-TEST: COEXIST HOLD after supervisor FAILED' "$G" && return 0
+            sleep 1; elapsed=$((elapsed+1))
+        done
+    fi
+    mark "coexist failure hold unconfirmed"
+}
+
+coexist_rounds() {
+    local kms_pid
+    mark "starting kmstest RD_PTR v1"
+    mark "coexist KMS start PRIME"
+    "$H/kmstest" --coexist-prime >>"$G" 2>&1 & kms_pid=$!
+    coexist_wait READY || return 1
+    coexist_resume || { coexist_hold_failure; return 1; }
     coexist_wait PASSED || return 1
     coexist_series 17 || { mark "coexist sequence FAILED"; return 1; }
     dmesg | display_rd_ok 480 || { mark "coexist reverse RD_PTR FAILED"; return 1; }
