@@ -2,7 +2,7 @@ name: 小米 14 / 7.3 显示驱动（SDE）试编译
 # 只统计小米公开的高通显示驱动离 7.3 有多远，不产出可用的模块或可刷的包
 on:
   push:
-    branches: [port/houji-android18-7.3-sde]
+    branches: [port/houji-android18-7.3-sde, port/houji-7.3-sde-check]
     paths: ['houji-7.3-sde/**', '.github/workflows/houji-sde.yml']
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq bison flex libssl-dev libelf-dev
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq bison flex libssl-dev libelf-dev device-tree-compiler
       - name: 获取内核源码与编译器
         run: |
           set -euo pipefail; source houji-7.3/PINS.env; T="$RUNNER_TEMP"
@@ -34,6 +34,16 @@ jobs:
           scripts/config -d RUST -d DEBUG_INFO_BTF -d MODVERSIONS; make -s olddefconfig; make -s -j"$(nproc)" modules_prepare
       - name: 试编译 SDE
         run: bash houji-7.3-sde/probe.sh "$RUNNER_TEMP/k" out
+      - name: 核对试编译覆盖到的显示对象
+        if: github.ref == 'refs/heads/port/houji-7.3-sde-check'
+        run: |
+          set -euo pipefail
+          for f in errors.txt missing-headers.txt; do test -f "out/$f" && test ! -s "out/$f" || exit 1; done
+          for unit in sde_crtc sde_encoder sde_encoder_phys_cmd; do
+            grep -Eq "(^|/)$unit\.o$" out/ok.txt
+          done
+          test -s out/external-symbols.txt
+          test "$(sort -u out/attempted.txt | wc -l)" = "$(sort -u out/ok.txt | wc -l)"
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: sde-probe, path: out, retention-days: 7, if-no-files-found: ignore }

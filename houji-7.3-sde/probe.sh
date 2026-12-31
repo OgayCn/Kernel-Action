@@ -37,6 +37,7 @@ HOSTCC=clang python3 "$here/tests/test-import-cpu.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-fences.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-scanout.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-flip.py" "$s" "$k"
+HOSTCC=clang python3 "$here/tests/test-cmd-progress.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-dumb.py" "$s"
 # -L 只用于校验，指明 phandle 在属性内的准确位置。产物仍按 -@ 编译。
 build_houji_dtbs() {
@@ -149,8 +150,8 @@ if [ "$full" ]; then
     test -z "$(modinfo -F depends "$w/vkms/vkms.ko")"
     install -Dm644 "$w/vkms/vkms.ko" "$GITHUB_WORKSPACE/out/ci-only/vkms.ko"
     llvm-strip --strip-debug "$GITHUB_WORKSPACE/out/ci-only/vkms.ko"
-    # Replay the early handoff against the actual /soc tree, separately
-    # from DISPLAY-DIAG which uses the original /soc@0 paths.
+    # Replay against the same /soc tree installed in the combined image.
+    # The standalone display image retains its original /soc@0 paths.
     install -m644 "$w/kgsl-sde-rgb.dtb" "$GITHUB_WORKSPACE/out/ci-only/native-rgb.dtb"
   fi
   exit 0

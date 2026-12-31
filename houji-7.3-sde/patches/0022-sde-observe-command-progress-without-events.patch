@@ -1,0 +1,263 @@
+Subject: [PATCH] drm/sde: observe N3 command-mode progress without page flip events
+
+A composer can request private release/retire fences but never ask
+for DRM page flip events. Do not arm the B30 event waiter in that
+case. Count normal command kickoffs, WR and DONE callbacks, IRQ
+wait expiry, late callback replay, scheduler idle completion and
+route changes separately. A callback can result from a latched bit
+check, and is not proof of interrupt dispatch.
+
+Expose only aggregate counts and current DRM routing numbers for
+the primary single-link command encoder. No plane contents or
+addresses are exposed. No new waits, power votes or printk traffic.
+The counters are independent, so the reader must sample stable
+endpoints and compare IRQ dispatch separately.
+
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index c350e05..4ae2a56 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -4878,6 +4878,60 @@ int sde_crtc_reset_hw(struct drm_crtc *crtc, struct drm_crtc_state *old_state,
+ 	return !recovery_events ? 0 : -EAGAIN;
+ }
+ 
++/* After swap the old state retains the transaction. A plane on the current
++ * CRTC can be absent from this transaction, or retain the same framebuffer.
++ * Compare objects only, without inspecting any pixels or saving the objects.
++ */
++static void sde_cmd_note_commit(struct drm_encoder *enc, struct drm_crtc *crtc,
++		struct drm_crtc_state *old, bool recovering)
++{
++	struct sde_cmd_progress *p = &to_sde_encoder_virt(enc)->progress;
++	struct drm_crtc_state *s = crtc->state;
++	struct sde_crtc_state *cs = to_sde_crtc_state(s);
++	struct drm_connector *conn;
++	struct drm_plane *plane;
++	bool fb = false, changed = false;
++
++	if (!sde_encoder_is_primary_display(enc) || !sde_encoder_is_dsi_display(enc))
++		return;
++	conn = cs->num_connectors == 1 ? cs->connectors[0] : NULL;
++	if (!conn || conn->connector_type != DRM_MODE_CONNECTOR_DSI || !conn->state ||
++	    conn->state->crtc != crtc || conn->state->best_encoder != enc ||
++	    !s->enable || !s->active || !old || !old->state ||
++	    s->mode.hdisplay != 1200 || s->mode.vdisplay != 2670 || s->mode.clock <= 0 ||
++	    s->encoder_mask != drm_encoder_mask(enc) || sde_encoder_in_clone_mode(enc) ||
++	    sde_encoder_get_intf_mode(enc) != INTF_MODE_CMD) {
++		atomic_inc(&p->skip);
++		return;
++	}
++
++	if (READ_ONCE(p->connector) && (READ_ONCE(p->connector) != conn->base.id ||
++				      READ_ONCE(p->crtc) != crtc->base.id))
++		atomic_inc(&p->route_change);
++	WRITE_ONCE(p->connector, conn->base.id);
++	WRITE_ONCE(p->crtc, crtc->base.id);
++	if (recovering) {
++		atomic_inc(&p->reset);
++		return;
++	}
++	drm_atomic_crtc_for_each_plane(plane, crtc) {
++		struct drm_plane_state *state = plane->state, *prev;
++
++		if (!state || state->crtc != crtc || !state->fb ||
++		    !state->src_w || !state->src_h || !state->crtc_w || !state->crtc_h)
++			continue;
++		fb = true;
++		prev = drm_atomic_get_old_plane_state(old->state, plane);
++		if (prev && prev->fb != state->fb) {
++			changed = true;
++			break;
++		}
++	}
++	if (changed)
++		atomic_inc(&p->changed);
++	atomic_inc(fb ? &p->fb : &p->empty);
++}
++
+ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
+ 		struct drm_crtc_state *old_state)
+ {
+@@ -4886,7 +4940,7 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
+ 	struct sde_crtc *sde_crtc;
+ 	struct sde_kms *sde_kms;
+ 	struct sde_crtc_state *cstate;
+-	bool is_error = false;
++	bool is_error = false, recovering = false;
+ 	unsigned long flags;
+ 	enum sde_crtc_idle_pc_state idle_pc_state;
+ 	struct sde_encoder_kickoff_params params = { 0 };
+@@ -4951,6 +5005,7 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
+ 	 * preparing for the kickoff
+ 	 */
+ 	if (sde_crtc->needs_hw_reset) {
++		recovering = true;
+ 		sde_crtc->frame_trigger_mode = params.frame_trigger_mode;
+ 		if (sde_crtc->frame_trigger_mode
+ 					!= FRAME_DONE_WAIT_POSTED_START &&
+@@ -4995,6 +5050,7 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
+ 		if (encoder->crtc != crtc)
+ 			continue;
+ 
++		sde_cmd_note_commit(encoder, crtc, old_state, recovering);
+ 		sde_encoder_kickoff(encoder, true);
+ 	}
+ 	sde_crtc->kickoff_in_progress = false;
+diff --git a/msm/sde/sde_encoder.c b/msm/sde/sde_encoder.c
+index d6e0be3..37e318a 100644
+--- a/msm/sde/sde_encoder.c
++++ b/msm/sde/sde_encoder.c
+@@ -562,6 +562,17 @@ int sde_encoder_helper_wait_for_irq(struct sde_encoder_phys *phys_enc,
+ 	if (ret <= 0) {
+ 		irq_status = sde_core_irq_read(phys_enc->sde_kms,
+ 				irq->irq_idx, true);
++		/* A latched bit can replay the same callback outside IRQ dispatch. */
++		if (phys_enc->intf_mode == INTF_MODE_CMD &&
++		    (intr_idx == INTR_IDX_WRPTR || intr_idx == INTR_IDX_CTL_DONE)) {
++			struct sde_cmd_progress *p =
++				&to_sde_encoder_virt(phys_enc->parent)->progress;
++
++			atomic_inc(intr_idx == INTR_IDX_WRPTR ?
++				   &p->wr_expired : &p->done_expired);
++			if (irq_status)
++				atomic_inc(&p->replay);
++		}
+ 		if (irq_status) {
+ 			unsigned long flags;
+ 
+@@ -4391,7 +4402,21 @@ void sde_encoder_helper_trigger_start(struct sde_encoder_phys *phys_enc)
+ 
+ 	ctl = phys_enc->hw_ctl;
+ 	if (ctl && ctl->ops.trigger_start) {
+-		ctl->ops.trigger_start(ctl);
++		int rc = ctl->ops.trigger_start(ctl);
++
++		if (!rc && phys_enc->intf_mode == INTF_MODE_CMD) {
++			struct sde_cmd_progress *p =
++				&to_sde_encoder_virt(phys_enc->parent)->progress;
++			int wr = READ_ONCE(phys_enc->irq[INTR_IDX_WRPTR].irq_idx);
++			int done = READ_ONCE(phys_enc->irq[INTR_IDX_CTL_DONE].irq_idx);
++
++			if (atomic_read(&p->start) &&
++			    (wr != READ_ONCE(p->wr_idx) || done != READ_ONCE(p->done_idx)))
++				atomic_inc(&p->route_change);
++			WRITE_ONCE(p->wr_idx, wr);
++			WRITE_ONCE(p->done_idx, done);
++			atomic_inc(&p->start);
++		}
+ 		SDE_EVT32(DRMID(phys_enc->parent), ctl->idx - CTL_0);
+ 	}
+ }
+@@ -5768,6 +5793,36 @@ end:
+ 	return len;
+ }
+ 
++/* Independent monotonic counters, not an atomic sample. Compare stable
++ * snapshots across a quiet interval. No register access or power vote.
++ */
++static int sde_cmd_progress_show(struct seq_file *s, void *unused)
++{
++	struct sde_encoder_virt *enc = s->private;
++	struct sde_encoder_phys *phys = enc->phys_cmd_encs[0];
++	struct sde_cmd_progress *p = &enc->progress;
++
++	if (!phys)
++		return -ENODEV;
++	seq_printf(s, "v=1 enc=%u connector=%u crtc=%u wr_idx=%d done_idx=%d\n",
++		   enc->base.base.id, READ_ONCE(p->connector), READ_ONCE(p->crtc),
++		   READ_ONCE(p->wr_idx), READ_ONCE(p->done_idx));
++	seq_printf(s, "route_change=%u skip=%u reset=%u empty=%u fb=%u changed=%u\n",
++		   (u32)atomic_read(&p->route_change), (u32)atomic_read(&p->skip),
++		   (u32)atomic_read(&p->reset), (u32)atomic_read(&p->empty),
++		   (u32)atomic_read(&p->fb), (u32)atomic_read(&p->changed));
++	seq_printf(s, "start=%u auto=%u wr_cb=%u done_cb=%u idle=%u\n",
++		   (u32)atomic_read(&p->start), (u32)atomic_read(&p->autorefresh),
++		   (u32)atomic_read(&p->wr), (u32)atomic_read(&p->done),
++		   (u32)atomic_read(&p->idle));
++	seq_printf(s, "wr_expired=%u done_expired=%u replay=%u wr_pending=%d done_pending=%d underrun=%u\n",
++		   (u32)atomic_read(&p->wr_expired), (u32)atomic_read(&p->done_expired),
++		   (u32)atomic_read(&p->replay), atomic_read(&phys->pending_retire_fence_cnt),
++		   atomic_read(&phys->pending_kickoff_cnt), (u32)atomic_read(&phys->underrun_cnt));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(sde_cmd_progress);
++
+ static int _sde_encoder_init_debugfs(struct drm_encoder *drm_enc)
+ {
+ 	struct sde_encoder_virt *sde_enc;
+@@ -5812,6 +5867,11 @@ static int _sde_encoder_init_debugfs(struct drm_encoder *drm_enc)
+ 	/* don't error check these */
+ 	debugfs_create_file("status", 0400,
+ 		sde_enc->debugfs_root, sde_enc, &debugfs_status_fops);
++	if (sde_encoder_is_primary_display(drm_enc) && sde_encoder_is_dsi_display(drm_enc) &&
++	    sde_enc->ctl_done_supported && sde_enc->num_phys_encs == 1 &&
++	    sde_enc->phys_cmd_encs[0])
++		debugfs_create_file("cmd_progress", 0400, sde_enc->debugfs_root,
++				    sde_enc, &sde_cmd_progress_fops);
+ 
+ 	debugfs_create_file("misr_data", 0600,
+ 		sde_enc->debugfs_root, sde_enc, &debugfs_misr_fops);
+diff --git a/msm/sde/sde_encoder.h b/msm/sde/sde_encoder.h
+index 79f317b..6736c39 100644
+--- a/msm/sde/sde_encoder.h
++++ b/msm/sde/sde_encoder.h
+@@ -138,6 +138,15 @@ enum sde_sim_qsync_event {
+ /* Frame rate value to trigger the watchdog TE in 200 us */
+ #define SDE_SIM_QSYNC_IMMEDIATE_FPS 5000
+ 
++/* Aggregate diagnostics for one primary command encoder. No client data. */
++struct sde_cmd_progress {
++	u32 connector, crtc;
++	int wr_idx, done_idx;
++	atomic_t route_change, skip, reset, empty, fb, changed;
++	atomic_t start, autorefresh, wr, done, idle;
++	atomic_t wr_expired, done_expired, replay;
++};
++
+ /**
+  * struct sde_encoder_virt - virtual encoder. Container of one or more physical
+  *	encoders. Virtual encoder manages one "logical" display. Physical
+@@ -295,6 +304,7 @@ struct sde_encoder_virt {
+ 	bool ctl_done_supported;
+ 
+ 	unsigned long dynamic_irqs_config;
++	struct sde_cmd_progress progress;
+ };
+ 
+ #define to_sde_encoder_virt(x) container_of(x, struct sde_encoder_virt, base)
+diff --git a/msm/sde/sde_encoder_phys_cmd.c b/msm/sde/sde_encoder_phys_cmd.c
+index 6332cfb..7721133 100644
+--- a/msm/sde/sde_encoder_phys_cmd.c
++++ b/msm/sde/sde_encoder_phys_cmd.c
+@@ -421,6 +421,7 @@ static void _sde_encoder_phys_signal_frame_done(struct sde_encoder_phys *phys_en
+ 	/* notify all synchronous clients first, then asynchronous clients */
+ 	if (phys_enc->parent_ops.handle_frame_done &&
+ 		atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0)) {
++		atomic_inc(&to_sde_encoder_virt(phys_enc->parent)->progress.done);
+ 		event = SDE_ENCODER_FRAME_EVENT_DONE |
+ 			SDE_ENCODER_FRAME_EVENT_SIGNAL_RELEASE_FENCE;
+ 		spin_lock(phys_enc->enc_spinlock);
+@@ -589,6 +590,7 @@ static void sde_encoder_phys_cmd_wr_ptr_irq(void *arg, int irq_idx)
+ #endif
+ 
+ 	if (atomic_add_unless(&phys_enc->pending_retire_fence_cnt, -1, 0)) {
++		atomic_inc(&to_sde_encoder_virt(phys_enc->parent)->progress.wr);
+ 		event = SDE_ENCODER_FRAME_EVENT_SIGNAL_RETIRE_FENCE;
+ 		if (phys_enc->parent_ops.handle_frame_done) {
+ 			spin_lock(phys_enc->enc_spinlock);
+@@ -1062,6 +1064,7 @@ static bool _sde_encoder_phys_cmd_is_scheduler_idle(
+ 		(ctl->ops.get_scheduler_status(ctl) & BIT(0)) &&
+ 		atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0)) {
+ 
++		atomic_inc(&to_sde_encoder_virt(phys_enc->parent)->progress.idle);
+ 		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+ 		phys_enc->parent_ops.handle_frame_done(
+ 			phys_enc->parent, phys_enc,
+@@ -2524,6 +2527,7 @@ static void sde_encoder_phys_cmd_trigger_start(
+ 	frame_cnt = _sde_encoder_phys_cmd_get_autorefresh_property(phys_enc);
+ 	sde_cmd_flip_arm(cmd_enc, frame_cnt);
+ 	if (frame_cnt) {
++		atomic_inc(&to_sde_encoder_virt(phys_enc->parent)->progress.autorefresh);
+ 		_sde_encoder_phys_cmd_config_autorefresh(phys_enc, frame_cnt);
+ 		atomic_inc(&cmd_enc->autorefresh.kickoff_cnt);
+ 	} else {
