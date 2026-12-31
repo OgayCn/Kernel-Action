@@ -121,7 +121,7 @@ index 855ca72..553cf47 100644
 +
  #endif
 diff --git a/kgsl_pwrctrl.c b/kgsl_pwrctrl.c
-index dd13d3d..bd94f11 100644
+index 6f44e82..91f17f0 100644
 --- a/kgsl_pwrctrl.c
 +++ b/kgsl_pwrctrl.c
 @@ -1694,8 +1694,19 @@ int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)

@@ -23,7 +23,7 @@ index 6108fad..1be2000 100644
  				entry->md);
  
 diff --git a/adreno_hwsched.c b/adreno_hwsched.c
-index edb37fd..aea0546 100644
+index 085a3b8..e107db7 100644
 --- a/adreno_hwsched.c
 +++ b/adreno_hwsched.c
 @@ -201,6 +201,25 @@ static struct hfi_mem_alloc_entry *lookup_mem_alloc_table(

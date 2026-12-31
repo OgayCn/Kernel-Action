@@ -128,13 +128,27 @@ since() { echo $(($(cut -d. -f1 /proc/uptime)-t0)); }
 rec() { in1 /system/bin/logcat -b main,system,crash -v threadtime -T 1 2>&1 | head -c $2 >/tmp/pic-$1.raw & }
 frame() { # 截一张并搬到屏幕；失败时写明是哪一步、什么原因
     in1 /system/bin/timeout 60 /system/bin/screencap >/tmp/shot.raw 2>/tmp/shot.err; r=$?
-    [ $r = 0 ] && { /mirror /dev/fb0 </tmp/shot.raw 2>>/tmp/shot.err; r=$?; [ $r = 0 ] && return 0; r="mirror $r"; }
+    [ $r = 0 ] && { /mirror /dev/fb0 </tmp/shot.raw 2>>/tmp/shot.err; r=$?; [ $r = 0 ] && { cksum </tmp/shot.raw >>/tmp/sums; return 0; }; r="mirror $r"; }
     echo "$(since)s $1: failed ($r) $(wc -c </tmp/shot.raw) bytes: $(tail -n 1 /tmp/shot.err)" >>/tmp/gpu.txt; return 1
 }
+rebooting() { [ "$(dmesg | grep -c "init asked to reboot")" -gt "$asked" ]; }
+moving() { [ "$(sort -u /tmp/sums 2>/dev/null | wc -l)" -ge 2 ]; } # 画面确实在变，不是同一张静止图
+# 显示服务正在用高通驱动绘制。每次都重新取证：
+# 正面证据是驱动自己的记录，显示服务经它分配了至少 1 MB 显存；渲染器名称若有打印，必须是 Adreno
+on_adreno() {
+    local p m=0 f v bad; p=$(in1 /system/bin/pidof surfaceflinger)
+    for f in kernel user; do v=$(cat /sys/devices/virtual/kgsl/kgsl/proc/$p/$f 2>/dev/null); m=$((m+${v:-0})); done
+    in1 /system/bin/timeout 15 /system/bin/dumpsys SurfaceFlinger 2>&1 | grep -aE '^[[:space:]]*(renderer|GLES)[[:space:]]*:|EGL impl|RE (GLES|Vulkan)' | sort -u >/tmp/sf.txt; [ -s /tmp/sf.txt ] || echo "dumpsys SurfaceFlinger gave no renderer information" >>/tmp/gpu.txt; head -n 20 /tmp/sf.txt >>/tmp/gpu.txt
+    v=$(grep -E '^[[:space:]]*(renderer|GLES)[[:space:]]*:' /tmp/sf.txt); bad=$(echo "$v" | grep -v Adreno | head -n 1)
+    stage "display service pid ${p:-none}, $m bytes from the Adreno driver, renderer: ${bad:-${v:-not reported}}"
+    [ -n "$p" ] && [ "$m" -ge 1048576 ] && [ -z "$bad" ]
+}
+# 桌面真的起来了：窗口管理器有获得焦点的窗口（首次启动时是开机向导）
+desktop() { local w; w=$(in1 /system/bin/timeout 15 /system/bin/dumpsys window displays 2>/dev/null | grep -aoE 'mCurrentFocus=Window\{[^}]*\}' | head -n 1); stage "focused window: ${w:-none}"; [ -n "$w" ]; }
 png() { in1 /system/bin/timeout 40 /system/bin/screencap -p >/tmp/o/screen-$1.png 2>/dev/null; }
 # 名称 渲染后端 EGL 模糊算法（空为小米默认）。应用框架此时是停止的，只有图形服务和开机动画
 try() {
-    rec $1 6000000; ok=0
+    rec $1 6000000; ok=0; : >/tmp/sums
     setp debug.renderengine.backend $2; setp persist.graphics.egl $3; setp debug.renderengine.blur_algorithm "$4"; setp service.bootanim.exit 0
     before=$(ls /proc/1/root/data/tombstones 2>/dev/null | grep -cv pb); setp ctl.restart surfaceflinger; sleep 10; setp ctl.start bootanim; t1=$(since)
     while [ $(($(since)-t1)) -lt 75 ]; do
@@ -142,40 +156,41 @@ try() {
         else sleep 2; fi
     done
     { echo "== method $1: backend=$2 egl=$3 blur=${4:-default} frames=$ok tombstones=$before->$(ls /proc/1/root/data/tombstones 2>/dev/null | grep -cv pb) sf=$(in1 /system/bin/getprop init.svc.surfaceflinger)"
-      in1 /system/bin/timeout 15 /system/bin/dumpsys SurfaceFlinger 2>&1 | grep -aE 'GLES:|EGL|RenderEngine|Vulkan|renderer|ANGLE' | head -n 20
       n1=$(ls -t /proc/1/root/data/tombstones 2>/dev/null | grep -v pb | head -n 1); [ -n "$n1" ] && head -c 40000 /proc/1/root/data/tombstones/$n1; } >>/tmp/gpu.txt 2>&1
-    log "GPU test: $1: $ok frames"; setp ctl.stop bootanim; [ $ok -ge 3 ]
+    log "GPU test: $1: $ok frames"; setp ctl.stop bootanim; [ $ok -ge 3 ] || return 1
+    [ "$1" != gpu ] || { moving && on_adreno; } || { stage "frames arrive, but are still or not drawn by the Adreno driver"; return 1; }
 }
 # 等级 0：立即写进断电保留区，硬重置后仍能看到最后一步
 stage() { echo "<0>HOUJI-AGENT: GPU test: $*" >/dev/kmsg; echo "== $(since)s $*" >>/tmp/gpu.txt; }
 gpu_run() { # 逐步推进，任何一步失败就返回，由 gpu_test 统一收集结果
-    R=/proc/1/root; D=$R/dev/houji-fw; tell "Step 1 of 4: loading the Qualcomm GPU driver"
+    asked=$(dmesg | grep -c "init asked to reboot"); R=/proc/1/root; D=$R/dev/houji-fw; tell "Step 1 of 4: loading the Qualcomm GPU driver"
     mkdir -p $D; for f in gen70900_sqe.fw gen70900_aqe.fw gmu_gen70900.bin; do cp $R/vendor/firmware/$f $D/ || return 1; done; cp $R/odm/firmware/gen70900_zap.mbn $D/ || return 1
     echo -n /dev/houji-fw >/sys/module/firmware_class/parameters/path; ls -l $D >>/tmp/gpu.txt
-    stage "loading msm_kgsl.ko"; insmod /msm_kgsl.ko >>/tmp/gpu.txt 2>&1; r=$?; stage "insmod returned $r"; [ $r = 0 ] || return 1
+    stage "loading msm_kgsl.ko"; insmod /msm_kgsl.ko houji_skip_snapshot=1 >>/tmp/gpu.txt 2>&1; r=$?; stage "insmod returned $r"; [ $r = 0 ] || return 1
     i=0; while [ ! -e $R/dev/kgsl-3d0 ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done
-    ls -l /dev/kgsl-3d0 $R/dev/kgsl-3d0 >>/tmp/gpu.txt 2>&1; [ -e /dev/kgsl-3d0 ] || { stage "no /dev/kgsl-3d0"; return 1; }
+    ls -l /dev/kgsl-3d0 $R/dev/kgsl-3d0 >>/tmp/gpu.txt 2>&1; [ -e /dev/kgsl-3d0 ] && [ -e $R/dev/kgsl-3d0 ] || { stage "no /dev/kgsl-3d0"; return 1; }
     tell "Step 2 of 4: the GPU writes to memory, the CPU checks it"; stage "direct memory test"
     timeout 90 /kgsltest >>/tmp/gpu.txt 2>&1; r=$?
-    { echo "== driver steps"; dmesg | grep KGSL-STEP; } >>/tmp/gpu.txt; stage "direct memory test returned $r"; [ $r = 0 ] || return 1
+    { echo "== driver steps"; dmesg | grep KGSL-ST; } >>/tmp/gpu.txt; stage "direct memory test returned $r"; [ $r = 0 ] || return 1
     tell "Step 3 of 4: Qualcomm Vulkan library"; setp persist.sys.disable_rescue true; setp persist.sys.rescuepartyplus.disable true; setp ctl.stop zygote
     in1 /system/bin/killall gpuservice; sleep 3; in1 /system/bin/timeout 40 /system/bin/cmd gpu vkjson >/tmp/vk.txt 2>&1; r=$?
     head -c 60000 /tmp/vk.txt >>/tmp/gpu.txt; stage "vkjson returned $r, $(grep -o '"deviceName" : "[^"]*"' /tmp/vk.txt | head -n 1)"
+    [ $r = 0 ] && grep -q '"deviceName" : "Adreno' /tmp/vk.txt || return 1
     tell "Step 4 of 4: HyperOS draws with the GPU"; try gpu "" "" "" || return 1
     tell "The GPU works. Starting HyperOS, please wait"; rec system 12000000; setp ctl.start zygote; in1 /system/bin/svc power stayon true 2>/dev/null
-    t1=$(since); frames=0; shots=0
+    t1=$(since); frames=0; shots=0; bad=; : >/tmp/sums
     while t=$(($(since)-t1)); [ $t -lt 300 ]; do
         frame system && { frames=$((frames+1)); [ $((t/45)) -ge $shots ] && { png "system-${t}s"; shots=$((t/45+1)); }; } || sleep 3
         [ $((frames % 40)) -eq 39 ] && in1 /system/bin/timeout 10 /system/bin/input keyevent 224
-        dmesg | tail -n 400 | grep -q 'init asked to reboot' && { stage "HyperOS asked to reboot"; break; }
+        rebooting && { stage "HyperOS asked to reboot"; bad=1; break; }
     done
-    stage "$frames system frames"
+    stage "$frames system frames, $(sort -u /tmp/sums | wc -l) different"; [ -z "$bad" ] && [ $frames -ge 3 ] && moving && on_adreno && desktop && ! rebooting
 }
 gpu_test() {
     gpu=1; echo "5 4 1 5" >/proc/sys/kernel/printk; echo "<0>HOUJI-ATTEMPT: GPU test starts" >/dev/kmsg; : >/tmp/gpu.txt; t0=$(cut -d. -f1 /proc/uptime)
     gpu_run && stage "ALL STEPS PASSED" || stage "stopped here"
     tell "Saving the results..."
-    { for f in gpu_model gpuclk gpu_busy_percentage gmu_model reset_count pagefault_count; do echo "$f: $(timeout 5 cat /sys/class/kgsl/kgsl-3d0/$f 2>&1)"; done
+    { for f in gpu_model gpuclk gpu_busy_percentage reset_count pagefaults pagefault_procs; do echo "$f: $(timeout 5 cat /sys/class/kgsl/kgsl-3d0/$f 2>&1)"; done
       in1 /system/bin/getprop | grep -E 'boot_completed|graphics.egl|renderengine|init.svc.(surfaceflinger|zygote|bootanim)'; } >>/tmp/gpu.txt
     # 出过故障时驱动会留下现场，最多取 12 MB
     timeout 20 head -c 12000000 /sys/class/kgsl/kgsl-3d0/snapshot/dump >/tmp/o/kgsl-snapshot.bin 2>/dev/null; [ -s /tmp/o/kgsl-snapshot.bin ] || rm -f /tmp/o/kgsl-snapshot.bin

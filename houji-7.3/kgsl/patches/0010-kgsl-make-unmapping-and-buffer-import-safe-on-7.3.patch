@@ -1,0 +1,392 @@
+Subject: [PATCH] kgsl: make unmapping and buffer import safe on 7.3
+
+Flush the walk cache before a table page is freed, map every page of an
+imported buffer, free fences after a grace period, and do not offer sparse
+buffers yet.
+---
+diff --git a/adreno.c b/adreno.c
+index 85bb45a..6eebf5a 100644
+--- a/adreno.c
++++ b/adreno.c
+@@ -1528,8 +1528,10 @@ int adreno_device_probe(struct platform_device *pdev,
+ 	 * Support VBOs on hardware where HLOS has access to PRR registers
+ 	 * configuration.
+ 	 */
+-	if (!adreno_is_a650(adreno_dev))
+-		kgsl_mmu_set_feature(device, KGSL_MMU_SUPPORT_VBO);
++	/*
++	 * Not on 7.3 yet: VBOs unmap parts of a range, and the upstream page
++	 * table code refuses to split a large block.
++	 */
+ 
+ 	if (adreno_preemption_enable)
+ 		adreno_dev->preempt_override = true;
+diff --git a/kgsl_iommu.c b/kgsl_iommu.c
+index 16e495b..cff32f7 100644
+--- a/kgsl_iommu.c
++++ b/kgsl_iommu.c
+@@ -61,15 +61,31 @@ struct kgsl_iommu_addr_entry {
+ 
+ static struct kmem_cache *addr_entry_cache;
+ 
+-/* These are dummy TLB ops for the io-pgtable instances */
++/* The callers flush after unmapping, so most of these have nothing to do */
+ 
+ static void _tlb_flush_all(void *cookie)
+ {
+ }
+ 
++/*
++ * A table page is freed right after this call. The SMMU may still have it in
++ * its walk cache, so a flush at the end of the unmap would be too late.
++ */
+ static void _tlb_flush_walk(unsigned long iova, size_t size,
+ 		size_t granule, void *cookie)
+ {
++	struct kgsl_iommu_pt *pt = cookie;
++	struct device_link *link = pt->base.mmu->iommu.smmu_link;
++
++	/*
++	 * Must not sleep, so do not power the SMMU up. While it is suspended
++	 * nothing can walk the table, and its resume invalidates the whole TLB.
++	 */
++	if (!link || pm_runtime_get_if_active(link->supplier) <= 0)
++		return;
++
++	pt->smmu_tlb->tlb_flush_walk(iova, size, granule, pt->smmu_cookie);
++	pm_runtime_put_autosuspend(link->supplier);
+ }
+ 
+ static void _tlb_add_page(struct iommu_iotlb_gather *gather,
+@@ -292,25 +308,11 @@ static void kgsl_iommu_flush_tlb(struct kgsl_mmu *mmu)
+ 
+ static int _iopgtbl_unmap(struct kgsl_iommu_pt *pt, u64 gpuaddr, size_t size)
+ {
+-	struct io_pgtable_ops *ops = pt->pgtbl_ops;
+-	int ret = 0;
+-	size_t unmapped;
++	int ret = _iopgtbl_unmap_pages(pt, gpuaddr, size);
+ 
+-	if (IS_ENABLED(CONFIG_IOMMU_IO_PGTABLE_LPAE)) {
+-		ret = _iopgtbl_unmap_pages(pt, gpuaddr, size);
+-		if (ret)
+-			return ret;
+-		goto flush;
+-	}
+-
+-	unmapped = ops->unmap_pages(ops, gpuaddr, PAGE_SIZE,
+-				    size >> PAGE_SHIFT, NULL);
+-	if (unmapped != size)
+-		return -EINVAL;
+-
+-flush:
++	/* Also after a partial unmap */
+ 	kgsl_iommu_flush_tlb(pt->base.mmu);
+-	return 0;
++	return ret;
+ }
+ 
+ static size_t _iopgtbl_map_sg(struct kgsl_iommu_pt *pt, u64 gpuaddr,
+@@ -324,7 +326,8 @@ static size_t _iopgtbl_map_sg(struct kgsl_iommu_pt *pt, u64 gpuaddr,
+ 
+ #if (KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE)
+ 	if (IS_ENABLED(CONFIG_IOMMU_IO_PGTABLE_LPAE)) {
+-		ret = qcom_arm_lpae_map_sg(ops, addr, sgt->sgl, sgt->nents, prot,
++		/* The physical pages are wanted, not the DMA mapped segments */
++		ret = qcom_arm_lpae_map_sg(ops, addr, sgt->sgl, sgt->orig_nents, prot,
+ 			GFP_KERNEL, &mapped);
+ #else
+ 	if (ops->map_sg) {
+@@ -338,7 +341,7 @@ static size_t _iopgtbl_map_sg(struct kgsl_iommu_pt *pt, u64 gpuaddr,
+ 		return mapped;
+ 	}
+ 
+-	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
++	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
+ 		size_t size = sg->length, map_size = 0;
+ 		phys_addr_t phys = sg_phys(sg);
+ 
+@@ -1548,8 +1551,10 @@ static int kgsl_iopgtbl_alloc(struct kgsl_iommu_context *ctx, struct kgsl_iommu_
+ 
+ 	pt->info.cfg = *cfg;
+ 	pt->info.cfg.quirks &= ~IO_PGTABLE_QUIRK_ARM_TTBR1;
++	pt->smmu_tlb = cfg->tlb;
++	pt->smmu_cookie = domain;
+ 	pt->info.cfg.tlb = &kgsl_iopgtbl_tlb_ops;
+-	pt->pgtbl_ops = qcom_alloc_io_pgtable_ops(QCOM_ARM_64_LPAE_S1, &pt->info, domain);
++	pt->pgtbl_ops = qcom_alloc_io_pgtable_ops(QCOM_ARM_64_LPAE_S1, &pt->info, pt);
+ 
+ 	if (!pt->pgtbl_ops)
+ 		return -ENOMEM;
+diff --git a/kgsl_iommu.h b/kgsl_iommu.h
+index 553cf47..9c2b55b 100644
+--- a/kgsl_iommu.h
++++ b/kgsl_iommu.h
+@@ -224,6 +224,10 @@ struct kgsl_iommu_pt {
+ 
+ 	struct io_pgtable_ops *pgtbl_ops;
+ 	struct qcom_io_pgtable_info info;
++
++	/** @smmu_tlb: TLB operations of the SMMU driver, for @smmu_cookie */
++	const struct iommu_flush_ops *smmu_tlb;
++	void *smmu_cookie;
+ };
+ 
+ /**
+diff --git a/kgsl_sync.c b/kgsl_sync.c
+index 3e2bff6..165e374 100644
+--- a/kgsl_sync.c
++++ b/kgsl_sync.c
+@@ -412,7 +412,8 @@ static void kgsl_sync_fence_release(struct dma_fence *fence)
+ 	struct kgsl_sync_fence *kfence = (struct kgsl_sync_fence *)fence;
+ 
+ 	kgsl_sync_timeline_put(kfence->parent);
+-	kfree(kfence);
++	/* Readers may still hold it under RCU */
++	dma_fence_free(fence);
+ }
+ 
+ /* Called with ktimeline->lock held */
+@@ -693,7 +694,7 @@ static void kgsl_sync_timeline_destroy(struct kref *kref)
+ 	struct kgsl_sync_timeline *ktimeline =
+ 		container_of(kref, struct kgsl_sync_timeline, kref);
+ 
+-	kfree(ktimeline);
++	kfree_rcu(ktimeline, rcu);
+ }
+ 
+ void kgsl_sync_timeline_put(struct kgsl_sync_timeline *ktimeline)
+@@ -903,7 +904,13 @@ struct kgsl_syncsource {
+ 	int id;
+ 	struct kgsl_process_private *private;
+ 	struct list_head child_list_head;
++	/* @lock: the lock of every fence, as dma_fence_init() needs one */
+ 	spinlock_t lock;
++	/* @list_lock: protects the list and @dead, never held while signalling */
++	spinlock_t list_lock;
++	bool dead;
++	struct work_struct destroy_ws;
++	struct rcu_head rcu;
+ };
+ 
+ struct kgsl_syncsource_fence {
+@@ -938,6 +945,7 @@ long kgsl_ioctl_syncsource_create(struct kgsl_device_private *dev_priv,
+ 	syncsource->private = private;
+ 	INIT_LIST_HEAD(&syncsource->child_list_head);
+ 	spin_lock_init(&syncsource->lock);
++	spin_lock_init(&syncsource->list_lock);
+ 
+ 	idr_preload(GFP_KERNEL);
+ 	spin_lock(&private->syncsource_lock);
+@@ -979,18 +987,30 @@ kgsl_syncsource_get(struct kgsl_process_private *private, int id)
+ 	return result ? syncsource : NULL;
+ }
+ 
+-static void kgsl_syncsource_destroy(struct kref *kref)
++static void kgsl_syncsource_destroy_work(struct work_struct *work)
+ {
+-	struct kgsl_syncsource *syncsource = container_of(kref,
++	struct kgsl_syncsource *syncsource = container_of(work,
+ 						struct kgsl_syncsource,
+-						refcount);
++						destroy_ws);
+ 
+ 	struct kgsl_process_private *private = syncsource->private;
+ 
+ 	/* Done with process private. Release the refcount */
+ 	kgsl_process_private_put(private);
+ 
+-	kfree(syncsource);
++	/* Readers of a fence may still use its lock and name */
++	kfree_rcu(syncsource, rcu);
++}
++
++/* The last fence may go away where sleeping is not allowed */
++static void kgsl_syncsource_destroy(struct kref *kref)
++{
++	struct kgsl_syncsource *syncsource = container_of(kref,
++						struct kgsl_syncsource,
++						refcount);
++
++	INIT_WORK(&syncsource->destroy_ws, kgsl_syncsource_destroy_work);
++	queue_work(kgsl_driver.lockless_workqueue, &syncsource->destroy_ws);
+ }
+ 
+ void kgsl_syncsource_put(struct kgsl_syncsource *syncsource)
+@@ -1002,19 +1022,32 @@ void kgsl_syncsource_put(struct kgsl_syncsource *syncsource)
+ static void kgsl_syncsource_cleanup(struct kgsl_process_private *private,
+ 				struct kgsl_syncsource *syncsource)
+ {
+-	struct kgsl_syncsource_fence *sfence, *next;
++	struct kgsl_syncsource_fence *sfence;
++	struct dma_fence *fence;
+ 	unsigned long flags;
+ 
+-	/* Signal all fences to release any callbacks */
+-	spin_lock_irqsave(&syncsource->lock, flags);
+-
+-	list_for_each_entry_safe(sfence, next, &syncsource->child_list_head,
+-				child_list) {
+-		dma_fence_signal_locked(&sfence->fence);
++	/*
++	 * Signal all fences to release any callbacks. A callback may drop the
++	 * last reference to this or another fence, and the release takes the
++	 * list lock: signal without it. A fence at zero is already going away.
++	 */
++	spin_lock_irqsave(&syncsource->list_lock, flags);
++	syncsource->dead = true;
++	while (!list_empty(&syncsource->child_list_head)) {
++		sfence = list_first_entry(&syncsource->child_list_head,
++				struct kgsl_syncsource_fence, child_list);
+ 		list_del_init(&sfence->child_list);
+-	}
+ 
+-	spin_unlock_irqrestore(&syncsource->lock, flags);
++		if (!kref_get_unless_zero(&sfence->fence.refcount))
++			continue;
++
++		fence = &sfence->fence;
++		spin_unlock_irqrestore(&syncsource->list_lock, flags);
++		dma_fence_signal(fence);
++		dma_fence_put(fence);
++		spin_lock_irqsave(&syncsource->list_lock, flags);
++	}
++	spin_unlock_irqrestore(&syncsource->list_lock, flags);
+ 
+ 	/* put reference from syncsource creation */
+ 	kgsl_syncsource_put(syncsource);
+@@ -1055,6 +1088,7 @@ long kgsl_ioctl_syncsource_create_fence(struct kgsl_device_private *dev_priv,
+ 	struct sync_file *sync_file = NULL;
+ 	int fd = -1;
+ 	unsigned long flags;
++	bool dead;
+ 
+ 	/*
+ 	 * Take a refcount that is released when the fence is released
+@@ -1071,6 +1105,7 @@ long kgsl_ioctl_syncsource_create_fence(struct kgsl_device_private *dev_priv,
+ 		goto out;
+ 	}
+ 	sfence->parent = syncsource;
++	INIT_LIST_HEAD(&sfence->child_list);
+ 
+ 	/* Use a new fence context for each fence */
+ 	dma_fence_init(&sfence->fence, &kgsl_syncsource_fence_ops,
+@@ -1096,9 +1131,15 @@ long kgsl_ioctl_syncsource_create_fence(struct kgsl_device_private *dev_priv,
+ 
+ 	param->fence_fd = fd;
+ 
+-	spin_lock_irqsave(&syncsource->lock, flags);
+-	list_add_tail(&sfence->child_list, &syncsource->child_list_head);
+-	spin_unlock_irqrestore(&syncsource->lock, flags);
++	spin_lock_irqsave(&syncsource->list_lock, flags);
++	dead = syncsource->dead;
++	if (!dead)
++		list_add_tail(&sfence->child_list, &syncsource->child_list_head);
++	spin_unlock_irqrestore(&syncsource->list_lock, flags);
++
++	/* Destroyed in the meantime: nobody else would signal it */
++	if (dead)
++		dma_fence_signal(&sfence->fence);
+ out:
+ 	/*
+ 	 * We're transferring ownership of the fence to the sync file.
+@@ -1127,12 +1168,11 @@ static int kgsl_syncsource_signal(struct kgsl_syncsource *syncsource,
+ 	int ret = -EINVAL;
+ 	unsigned long flags;
+ 
+-	spin_lock_irqsave(&syncsource->lock, flags);
++	spin_lock_irqsave(&syncsource->list_lock, flags);
+ 
+ 	list_for_each_entry_safe(sfence, next, &syncsource->child_list_head,
+ 				child_list) {
+ 		if (fence == &sfence->fence) {
+-			dma_fence_signal_locked(fence);
+ 			list_del_init(&sfence->child_list);
+ 
+ 			ret = 0;
+@@ -1140,7 +1180,11 @@ static int kgsl_syncsource_signal(struct kgsl_syncsource *syncsource,
+ 		}
+ 	}
+ 
+-	spin_unlock_irqrestore(&syncsource->lock, flags);
++	spin_unlock_irqrestore(&syncsource->list_lock, flags);
++
++	/* The caller holds a reference */
++	if (!ret)
++		dma_fence_signal(fence);
+ 
+ 	return ret;
+ }
+@@ -1178,13 +1222,17 @@ static void kgsl_syncsource_fence_release(struct dma_fence *fence)
+ 	struct kgsl_syncsource_fence *sfence =
+ 			(struct kgsl_syncsource_fence *)fence;
+ 
+-	/* Signal if it's not signaled yet */
+-	kgsl_syncsource_signal(sfence->parent, fence);
++	unsigned long flags;
++
++	/* Nobody holds or waits for it any more, so there is nothing to signal */
++	spin_lock_irqsave(&sfence->parent->list_lock, flags);
++	list_del_init(&sfence->child_list);
++	spin_unlock_irqrestore(&sfence->parent->list_lock, flags);
+ 
+ 	/* Release the refcount on the syncsource */
+ 	kgsl_syncsource_put(sfence->parent);
+ 
+-	kfree(sfence);
++	dma_fence_free(fence);
+ }
+ 
+ void kgsl_syncsource_process_release_syncsources(
+diff --git a/kgsl_sync.h b/kgsl_sync.h
+index a8d42ab..a9b66dc 100644
+--- a/kgsl_sync.h
++++ b/kgsl_sync.h
+@@ -33,6 +33,7 @@ struct kgsl_sync_timeline {
+ 	unsigned int last_timestamp;
+ 	struct kgsl_device *device;
+ 	struct kgsl_context *context;
++	struct rcu_head rcu;
+ };
+ 
+ /*
+diff --git a/kgsl_timeline.c b/kgsl_timeline.c
+index c8db501..b3cedab 100644
+--- a/kgsl_timeline.c
++++ b/kgsl_timeline.c
+@@ -112,7 +112,7 @@ void kgsl_timeline_destroy(struct kref *kref)
+ 
+ 	trace_kgsl_timeline_destroy(timeline->id);
+ 
+-	kfree(timeline);
++	kfree_rcu(timeline, rcu);
+ }
+ 
+ struct kgsl_timeline *kgsl_timeline_get(struct kgsl_timeline *timeline)
+diff --git a/kgsl_timeline.h b/kgsl_timeline.h
+index 484304f..69f661e 100644
+--- a/kgsl_timeline.h
++++ b/kgsl_timeline.h
+@@ -23,6 +23,8 @@ struct kgsl_timeline {
+ 	spinlock_t lock;
+ 	/** @ref: Reference count for the struct */
+ 	struct kref ref;
++	/** @rcu: Fence readers may still use the lock and name */
++	struct rcu_head rcu;
+ 	/** @fences: sorted list of active fences */
+ 	struct list_head fences;
+ 	/** @events: sorted list of events to be retired */
+diff --git a/kgsl_vbo.c b/kgsl_vbo.c
+index 2a878be..259e777 100644
+--- a/kgsl_vbo.c
++++ b/kgsl_vbo.c
+@@ -334,8 +334,7 @@ int kgsl_sharedmem_allocate_vbo(struct kgsl_device *device,
+ 	size = PAGE_ALIGN(size);
+ 
+ 	/* Make sure that VBOs are supported by the MMU */
+-	if (WARN_ON_ONCE(!kgsl_mmu_has_feature(device,
+-		KGSL_MMU_SUPPORT_VBO)))
++	if (!kgsl_mmu_has_feature(device, KGSL_MMU_SUPPORT_VBO))
+ 		return -EOPNOTSUPP;
+ 
+ 	kgsl_memdesc_init(device, memdesc, flags);

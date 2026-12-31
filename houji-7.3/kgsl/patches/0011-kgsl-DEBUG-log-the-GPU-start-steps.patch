@@ -652,7 +652,7 @@ index e841656..2a0fe67 100644
  	if (ret)
  		return ret;
 diff --git a/adreno_hwsched.c b/adreno_hwsched.c
-index aea0546..2b0d489 100644
+index e107db7..7269e4f 100644
 --- a/adreno_hwsched.c
 +++ b/adreno_hwsched.c
 @@ -3039,6 +3039,9 @@ int adreno_hwsched_wait_ack_completion(struct adreno_device *adreno_dev,
@@ -666,7 +666,7 @@ index aea0546..2b0d489 100644
  	 * It is possible the ack came, but due to HLOS latencies in processing hfi interrupt
  	 * and/or the f2h daemon, the ack isn't processed yet. Hence, process the msgq one last
 diff --git a/kgsl.c b/kgsl.c
-index c035ceb..9aa8285 100644
+index 2094915..10f7e30 100644
 --- a/kgsl.c
 +++ b/kgsl.c
 @@ -1501,6 +1501,7 @@ static int kgsl_open_device(struct kgsl_device *device)
@@ -724,10 +724,10 @@ index 5fc913e..4003fc4 100644
  	if (ops && ops->send_nmi)
  		ops->send_nmi(device, false, gf_policy);
 diff --git a/kgsl_iommu.c b/kgsl_iommu.c
-index 16e495b..22186d1 100644
+index cff32f7..bb6519d 100644
 --- a/kgsl_iommu.c
 +++ b/kgsl_iommu.c
-@@ -3249,3 +3249,54 @@ static const struct kgsl_mmu_pt_ops default_pt_ops = {
+@@ -3254,3 +3254,54 @@ static const struct kgsl_mmu_pt_ops default_pt_ops = {
  	.put_gpuaddr = kgsl_iommu_put_gpuaddr,
  	.addr_in_range = kgsl_iommu_addr_in_range,
  };
@@ -783,10 +783,10 @@ index 16e495b..22186d1 100644
 +		KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_CONTEXTIDR));
 +}
 diff --git a/kgsl_iommu.h b/kgsl_iommu.h
-index 553cf47..42c919e 100644
+index 9c2b55b..5f3fc7b 100644
 --- a/kgsl_iommu.h
 +++ b/kgsl_iommu.h
-@@ -245,6 +245,10 @@ int kgsl_set_smmu_aperture(struct kgsl_device *device,
+@@ -249,6 +249,10 @@ int kgsl_set_smmu_aperture(struct kgsl_device *device,
  int kgsl_set_smmu_lpac_aperture(struct kgsl_device *device,
  		struct kgsl_iommu_context *context);
  

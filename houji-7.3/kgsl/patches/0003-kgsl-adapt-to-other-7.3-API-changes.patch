@@ -2,9 +2,38 @@ Subject: [PATCH] kgsl: adapt to other 7.3 API changes
 
 mm_get_unmapped_area(), DMA coherency flag, cooling device id and const
 binary attributes.
+
+kthread_create_worker() no longer starts the thread; only the first work item
+does. Use kthread_run_worker() so that idle workers are not reported as hung.
 ---
+diff --git a/adreno_dispatch.c b/adreno_dispatch.c
+index 8f4b644..9e06abc 100644
+--- a/adreno_dispatch.c
++++ b/adreno_dispatch.c
+@@ -2726,7 +2726,7 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	adreno_dev->scheduler_worker = kthread_create_worker(0, "kgsl_dispatcher");
++	adreno_dev->scheduler_worker = kthread_run_worker(0, "kgsl_dispatcher");
+ 	if (IS_ERR(adreno_dev->scheduler_worker)) {
+ 		kobject_put(&dispatcher->kobj);
+ 		return PTR_ERR(adreno_dev->scheduler_worker);
+diff --git a/adreno_hwsched.c b/adreno_hwsched.c
+index edb37fd..085a3b8 100644
+--- a/adreno_hwsched.c
++++ b/adreno_hwsched.c
+@@ -2678,7 +2678,7 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
+ 	if (!hwsched->ctxt_bad)
+ 		return -ENOMEM;
+ 
+-	adreno_dev->scheduler_worker = kthread_create_worker(0, "kgsl_hwsched");
++	adreno_dev->scheduler_worker = kthread_run_worker(0, "kgsl_hwsched");
+ 	if (IS_ERR(adreno_dev->scheduler_worker)) {
+ 		kfree(hwsched->ctxt_bad);
+ 		return PTR_ERR(adreno_dev->scheduler_worker);
 diff --git a/kgsl.c b/kgsl.c
-index 3d087f5..42c25a6 100644
+index 3d087f5..004bb2b 100644
 --- a/kgsl.c
 +++ b/kgsl.c
 @@ -108,7 +108,10 @@ static unsigned long kgsl_mm_get_unmapped_area(struct mm_struct *mm, struct file
@@ -28,8 +57,17 @@ index 3d087f5..42c25a6 100644
  
  	dma_set_max_seg_size(device->dev, (u32)DMA_BIT_MASK(32));
  
+@@ -5304,7 +5307,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
+ 	if (status)
+ 		goto error_pwrctrl;
+ 
+-	device->events_worker = kthread_create_worker(0, "kgsl-events");
++	device->events_worker = kthread_run_worker(0, "kgsl-events");
+ 
+ 	if (IS_ERR(device->events_worker)) {
+ 		status = PTR_ERR(device->events_worker);
 diff --git a/kgsl_pwrctrl.c b/kgsl_pwrctrl.c
-index 7c650d0..dd13d3d 100644
+index 7c650d0..6f44e82 100644
 --- a/kgsl_pwrctrl.c
 +++ b/kgsl_pwrctrl.c
 @@ -2222,7 +2222,7 @@ static int register_thermal_cooling_device(struct kgsl_device *device, struct de
@@ -41,6 +79,28 @@ index 7c650d0..dd13d3d 100644
  			&kgsl_cooling_ops);
  	if (IS_ERR(pwr->cooling_dev)) {
  		dev_pm_qos_remove_request(&pwr->pmqos_max_freq);
+@@ -2347,7 +2347,7 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
+ 		dev_err(device->dev, "Unable to register notifier call for PMQOS updates: %d\n",
+ 				result);
+ 
+-	pwr->cooling_worker = kthread_create_worker(0, "kgsl_cooling_worker");
++	pwr->cooling_worker = kthread_run_worker(0, "kgsl_cooling_worker");
+ 	if (IS_ERR(pwr->cooling_worker)) {
+ 		result = PTR_ERR(pwr->cooling_worker);
+ 		dev_err(device->dev, "Failed to create cooling worker: %d\n", result);
+diff --git a/kgsl_pwrscale.c b/kgsl_pwrscale.c
+index 1227f1f..23eea11 100644
+--- a/kgsl_pwrscale.c
++++ b/kgsl_pwrscale.c
+@@ -783,7 +783,7 @@ static void kgsl_pwrscale_tz_init(struct kgsl_device *device, struct platform_de
+ 		return;
+ 	}
+ 
+-	pwrscale->devfreq_notify_worker = kthread_create_worker(0, "kgsl_devfreq_notifier");
++	pwrscale->devfreq_notify_worker = kthread_run_worker(0, "kgsl_devfreq_notifier");
+ 	if (IS_ERR(pwrscale->devfreq_notify_worker)) {
+ 		ret = PTR_ERR(pwrscale->devfreq_notify_worker);
+ 		dev_err(device->dev, "Failed to create devfreq notify worker ret: %d\n", ret);
 diff --git a/kgsl_snapshot.c b/kgsl_snapshot.c
 index f931b35..8727839 100644
 --- a/kgsl_snapshot.c

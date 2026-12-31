@@ -249,7 +249,7 @@ index 1903e3d..f6d9d5a 100644
   * gen7_send_hw_fence_hfi_wait_ack - Send hardware fence info to GMU
   * @adreno_dev: Pointer to adreno device
 diff --git a/kgsl.c b/kgsl.c
-index 42c25a6..c035ceb 100644
+index 004bb2b..2094915 100644
 --- a/kgsl.c
 +++ b/kgsl.c
 @@ -1525,7 +1525,7 @@ static int kgsl_open(struct inode *inodep, struct file *filep)
