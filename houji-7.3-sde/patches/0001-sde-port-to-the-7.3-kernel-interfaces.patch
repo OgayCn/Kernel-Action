@@ -397,6 +397,24 @@ index 021ba15..461d271 100644
  }
  
  static struct platform_driver dsi_phy_platform_driver = {
+diff --git a/msm/dsi/dsi_pll.c b/msm/dsi/dsi_pll.c
+index 01ff26c..24924b7 100644
+--- a/msm/dsi/dsi_pll.c
++++ b/msm/dsi/dsi_pll.c
+@@ -58,12 +58,7 @@ static inline int dsi_pll_get_ioresources(struct platform_device *pdev,
+ 
+ static void dsi_pll_free_bootmem(u32 mem_addr, u32 size)
+ {
+-	unsigned long pfn_start, pfn_end, pfn_idx;
+-
+-	pfn_start = mem_addr >> PAGE_SHIFT;
+-	pfn_end = (mem_addr + size) >> PAGE_SHIFT;
+-	for (pfn_idx = pfn_start; pfn_idx < pfn_end; pfn_idx++)
+-		free_reserved_page(pfn_to_page(pfn_idx));
++	/* As for the splash memory: it stays reserved */
+ }
+ 
+ static void dsi_pll_parse_dfps(struct platform_device *pdev,
 diff --git a/msm/dsi/dsi_pll_4nm.c b/msm/dsi/dsi_pll_4nm.c
 index 7701dbb..58f7e06 100644
 --- a/msm/dsi/dsi_pll_4nm.c
@@ -544,6 +562,29 @@ index e2f7c2c..cc5edca 100755
  	if (gpio_is_valid(mi_cfg->esd_err_irq_gpio)) {
  		mi_cfg->esd_err_irq = gpio_to_irq(mi_cfg->esd_err_irq_gpio);
  		rc = gpio_request(mi_cfg->esd_err_irq_gpio, "esd_err_irq_gpio");
+diff --git a/msm/mi_disp/mi_dsi_panel.c b/msm/mi_disp/mi_dsi_panel.c
+index 8f8450e..1fcdb39 100755
+--- a/msm/mi_disp/mi_dsi_panel.c
++++ b/msm/mi_disp/mi_dsi_panel.c
+@@ -39,7 +39,6 @@ void mi_dsi_update_backlight_in_aod(struct dsi_panel *panel,
+ static u64 g_panel_id[MI_DISP_MAX];
+ 
+ typedef int (*mi_display_pwrkey_callback)(int);
+-extern void mi_display_pwrkey_callback_set(mi_display_pwrkey_callback);
+ 
+ static int mi_panel_id_init(struct dsi_panel *panel)
+ {
+@@ -96,10 +95,6 @@ int mi_dsi_panel_init(struct dsi_panel *panel)
+ 	mi_dsi_panel_parse_config(panel);
+ 	mi_panel_id_init(panel);
+ 	atomic_set(&mi_cfg->brightness_clone, 0);
+-	if ((mi_get_panel_id_by_dsi_panel(panel) == N3_PANEL_PA) ||
+-		(mi_get_panel_id_by_dsi_panel(panel) == N2_PANEL_PA)){
+-		mi_display_pwrkey_callback_set(mi_display_powerkey_callback);
+-	}
+ 	return 0;
+ }
+ 
 diff --git a/msm/msm_atomic.c b/msm/msm_atomic.c
 index 5dd41db..824668f 100644
 --- a/msm/msm_atomic.c
@@ -1318,10 +1359,67 @@ index a4f0855..5fd1c69 100644
  
  	kfree(dma_buf);
 diff --git a/msm/sde/sde_kms.c b/msm/sde/sde_kms.c
-index 2d88248..3d5dbe8 100644
+index 2d88248..4ac4c74 100644
 --- a/msm/sde/sde_kms.c
 +++ b/msm/sde/sde_kms.c
-@@ -1044,7 +1044,7 @@ static void _sde_kms_drm_check_dpms(struct drm_atomic_state *old_state,
+@@ -762,51 +762,11 @@ static int _sde_kms_release_shared_buffer(unsigned long mem_addr,
+ 					unsigned int ramdump_base,
+ 					unsigned int ramdump_buffer_size)
+ {
+-	unsigned long pfn_start, pfn_end, pfn_idx;
+-	int ret = 0;
+-
+-	if (!mem_addr || !splash_buffer_size) {
+-		SDE_ERROR("invalid params\n");
+-		return -EINVAL;
+-	}
+-
+-#ifdef MI_DISPLAY_MODIFY
+-	if (mi_dsi_display_ramdump_support()) {
+-#endif
+-		/* leave ramdump memory only if base address matches */
+-		if (ramdump_base == mem_addr &&
+-				ramdump_buffer_size <= splash_buffer_size) {
+-			mem_addr +=  ramdump_buffer_size;
+-			splash_buffer_size -= ramdump_buffer_size;
+-		}
+-#ifdef MI_DISPLAY_MODIFY
+-	}
+-#endif
+-
+-	pfn_start = mem_addr >> PAGE_SHIFT;
+-	pfn_end = (mem_addr + splash_buffer_size) >> PAGE_SHIFT;
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+-#ifndef MI_DISPLAY_MODIFY
+-
+-	memblock_free((unsigned int*)mem_addr, splash_buffer_size);
+-#else
+-	memblock_free(__va(mem_addr), splash_buffer_size);
+-#endif
+-
+-#else
+-	ret = memblock_free(mem_addr, splash_buffer_size);
+-	if (ret) {
+-		SDE_ERROR("continuous splash memory free failed:%d\n", ret);
+-		return ret;
+-	}
+-#endif
+-
+-	for (pfn_idx = pfn_start; pfn_idx < pfn_end; pfn_idx++)
+-		free_reserved_page(pfn_to_page(pfn_idx));
+-
+-	return ret;
+-
++	/*
++	 * A module cannot return reserved boot memory to the system. It stays
++	 * reserved, which costs memory but can never hand out a page in use.
++	 */
++	return 0;
+ }
+ 
+ static int _sde_kms_one2one_mem_map_ipcc_reg(struct sde_kms *sde_kms, u32 buf_size,
+@@ -1044,7 +1004,7 @@ static void _sde_kms_drm_check_dpms(struct drm_atomic_state *old_state,
  		new_mode = _sde_kms_get_blank(crtc->state, connector->state);
  
  		if (old_conn_state->crtc) {
@@ -1330,7 +1428,7 @@ index 2d88248..3d5dbe8 100644
  					old_state, old_conn_state->crtc);
  #ifdef MI_DISPLAY_MODIFY
  			if (old_crtc_state->mode.hskew) {
-@@ -3221,8 +3221,12 @@ static int sde_kms_check_secure_transition(struct msm_kms *kms,
+@@ -3221,8 +3181,12 @@ static int sde_kms_check_secure_transition(struct msm_kms *kms,
  		active_crtc_cnt++;
  		sde_crtc_state_find_plane_fb_modes(crtc_state, &fb_ns,
  				&fb_sec, &fb_sec_dir);

@@ -16,8 +16,8 @@ while read -r p; do [ -z "$p" ] || git -C "$s" apply --whitespace=nowarn "$here/
 # 先只看屏幕输出必需的部分。关掉：可信虚拟机、硬件围栏、HDCP、外接显示、转接芯片、时钟仲裁（MMRM）、显示专用电源协处理器（RSC，改由普通途径投票，与 7.3 自带驱动相同）
 c="$s/config/gki_pineappledisp"
 off='DRM_SDE_VM|QTI_HW_FENCE|QCOM_SPEC_SYNC|HDCP_QSEECOM|DRM_MSM_DP|DRM_MSM_DP_MST|QCOM_WCD939X_I2C|QCOM_FSA4480_I2C|MSM_MMRM|MSM_EXT_DISPLAY|MSM_SDE_ROTATOR|DRM_SDE_RSC'
-sed -i -E "/CONFIG_($off)(=| )/d" "$c.conf"; sed -i -E "/CONFIG_($off)( |\$)/d" "${c}conf.h"; # 7.3 自带显示驱动的 DP 开关会漏进来，在源码和 make 两侧都关掉
-printf '#undef CONFIG_DRM_MSM_DP\n#undef CONFIG_DRM_MSM_DP_MST\n' >> "${c}conf.h"
+sed -i -E "/CONFIG_($off)(=| )/d" "$c.conf"; sed -i -E "/CONFIG_($off)( |\$)/d" "${c}conf.h"; # 内核自身配置里的同名开关会漏进来（DP、HDMI、旧芯片、电源总线的厂商私有接口），在这里关掉
+for o in DRM_MSM_DP DRM_MSM_DP_MST DRM_MSM_HDMI DRM_MSM_MDP4 DRM_MSM_MDP5 SPMI_MSM_PMIC_ARB; do echo "#undef CONFIG_$o"; echo "#undef CONFIG_${o}_MODULE"; done >> "${c}conf.h"
 cat "$c.conf" "${c}conf.h"
 # 高通完整构建树里的符号表，这里没有
 sed -i "/^KBUILD_EXTRA_SYMBOLS/d" "$s/msm/Kbuild"
