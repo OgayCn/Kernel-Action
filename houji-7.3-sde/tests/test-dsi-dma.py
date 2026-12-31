@@ -5,6 +5,7 @@ from pathlib import Path
 import argparse
 import os
 import re
+import runpy
 import shlex
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("sde", type=Path, help="patched display-drivers root")
 parser.add_argument("kernel", type=Path, help="prepared Android common tree")
 parser.add_argument("--dts", type=Path, help="directory containing the N3 include files")
+parser.add_argument("--dtb", type=Path, help="replay the compiled display DTB instead of the vendor includes")
 args = parser.parse_args()
 msm = args.sde / "msm"
 dsi = msm / "dsi"
@@ -81,7 +83,7 @@ def functions():
             yield fragment(path, rf"^[\w][\w *]*\b{name}\([^;{{}}]*\)\s*\{{[\s\S]*?^\}}")
 
 
-def n3_vectors(path, prop, count):
+def read_dtsi(path, prop, count):
     source = re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(encoding="utf-8"), flags=re.S)
     sets = re.findall(rf"{re.escape(prop)}\s*=\s*\[(.*?)\];", source, re.S)
     if len(sets) != count:
@@ -89,8 +91,30 @@ def n3_vectors(path, prop, count):
     states = re.findall(rf'{re.escape(prop)}-state\s*=\s*"([^"]+)"\s*;', source)
     if states != ["dsi_lp_mode"] * count:
         raise ValueError(f"{path}: {prop}: expected {count} LP command sets, found {states}")
-    for raw in sets:
-        data = bytes.fromhex(raw)
+    return [bytes.fromhex(raw) for raw in sets]
+
+
+def read_dtb(path):
+    ci = Path(__file__).resolve().parents[2] / "houji-7.3/ci"
+    props = runpy.run_path(str(ci / "rename-nodes.py"))["props"]
+    tree = props(path.read_bytes(), {})
+    corners, commands = set(), []
+    for attrs in tree.values():
+        corner, on = b"mi,mdss-dsi-round-corner-on-command", b"qcom,mdss-dsi-on-command"
+        if on not in attrs and corner not in attrs:
+            continue
+        for key in (corner, on):
+            if not attrs.get(key) or attrs.get(key + b"-state") != b"dsi_lp_mode\0":
+                raise ValueError(f"{path}: invalid {key!r} in compiled N3 timing")
+        corners.add(attrs[corner])
+        commands.append(attrs[on])
+    if len(corners) != 1 or len(commands) != 11:
+        raise ValueError(f"{path}: expected one shared round corner set and 11 ON sets")
+    return [*corners, *commands]
+
+
+def n3_vectors(sets):
+    for data in sets:
         ends, expected = [], bytearray()
         first = None
         pos = 0
@@ -119,9 +143,12 @@ def n3_vectors(path, prop, count):
 
 
 def vectors():
-    sets = list(n3_vectors(dts / f"{n3}-common.dtsi", "mi,mdss-dsi-round-corner-on-command", 1))
-    sets += list(n3_vectors(dts / f"{n3}.dtsi", "qcom,mdss-dsi-on-command", 11))
-    for i, (data, ends, expected, first) in enumerate(sets):
+    if args.dtb:
+        sets = read_dtb(args.dtb)
+    else:
+        sets = read_dtsi(dts / f"{n3}-common.dtsi", "mi,mdss-dsi-round-corner-on-command", 1)
+        sets += read_dtsi(dts / f"{n3}.dtsi", "qcom,mdss-dsi-on-command", 11)
+    for i, (data, ends, expected, first) in enumerate(n3_vectors(sets)):
         size, records, dma_len = first
         if (records, dma_len) != ((36, 432) if i else (2, 12)):
             raise ValueError(f"N3 set {i}: unexpected first submission: {first}")

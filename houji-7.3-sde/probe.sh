@@ -53,7 +53,23 @@ done
 python3 -E "$here/dts/check-shared.py" "$w/kgsl.dtb" "$w/kgsl-sde.dtb"
 python3 -E "$ci/check-reserved.py" "$w/kgsl-sde.dtb" "$ci/reserved-OS4.0.2.0.XNCCN.txt"
 python3 -E "$here/dts/check-combined.py" "$q" "$w"
-cp "$q/$board"-{sde,kgsl-sde}.dtb "$out/"; echo '设备树编译通过'
+# 原厂组合树仍依赖 Android 配置 SPR。只有独立点屏包使用面板端渲染。
+stock="$q/$board-sde.dtb"
+rgb="$q/$board-sde-rgb.dtb"
+python3 -E "$here/dts/n3-rgb.py" generate "$stock" "$q/$board-sde-rgb.dts"
+grep -Fq "$board-sde-rgb.dtb" "$q/Makefile" || printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$board-sde-rgb.dtb" >> "$q/Makefile"
+make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS=-@ "qcom/$board-sde-rgb.dtb" >> "$out/dtb.log" 2>&1 || {
+  tail -n 60 "$out/dtb.log"; echo '::error::N3 独立点屏设备树编译失败'; exit 1; }
+python3 -E "$here/dts/n3-rgb.py" check "$stock" "$rgb"
+python3 -E "$here/tests/test-n3-commands.py" "$stock" "$rgb"
+HOSTCC=clang python3 "$here/tests/test-n3-rgb.py" "$s" "$k"
+HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dtb "$rgb"
+python3 -E "$here/dts/check-shared.py" "$stock" "$rgb"
+python3 -E "$ci/check-reserved.py" "$rgb" "$ci/reserved-OS4.0.2.0.XNCCN.txt"
+cp "$q/$board-kgsl-sde.dtb" "$out/"
+cp "$stock" "$out/$board-sde-stock.dtb"
+cp "$rgb" "$out/$board-sde.dtb"
+echo '设备树编译通过，独立点屏包使用 N3 RGB'
 # 缺失的头文件以实际编译的报错为准：每轮把新发现的用空文件代替，再编译，直到没有新的
 : > "$out/missing-headers.txt"; : > "$out/attempted.txt"; full=; [ -s "$k/Module.symvers" ] && full=1
 for round in $(seq 1 30); do
