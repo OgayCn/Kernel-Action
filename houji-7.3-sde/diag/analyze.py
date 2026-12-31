@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize DISPLAY-DIAG USB exports, one JSON object per argument in order.
+"""Summarize DISPLAY-DIAG and combined KMS/KGSL USB exports, one JSON object per argument in order.
 
 Usage: python3 analyze.py one two
 Pass directories containing report.txt, state-*.txt and optionally pstore/.
@@ -62,6 +62,11 @@ CARD = re.compile(r"KMS-TEST: /dev/dri/card[0-9]+ is msm_drm\b")
 START = "display test START"
 RELEASED = "upstream display driver released the hardware"
 PASSED = "KMS events PASSED"
+COMBINED = PASSED + " before and after KGSL open, check both phases by eye"
+COEXIST = "KMS-TEST: COEXIST "
+OPEN = "coexist KGSL open START"
+POWER = "coexist power starts total failed "
+PREFLIGHT = ("coexist firmware check FAILED", "coexist board check FAILED")
 
 
 def trace_records(dmesg):
@@ -96,6 +101,11 @@ def trace_records(dmesg):
                 data[key] = int(value, 16 if value.startswith("0x") else 10)
         if len(data) != len(fields):
             checks.add("incomplete_record")
+        # DLN0_PHY_ERR bits interpreted by dsi.xml and MiCode's
+        # dsi_ctrl_hw_cmn_get_error_status. Keep the raw nonzero notice too.
+        if data.get("phy_err"):
+            data["phy_err_defined"] = data["phy_err"] & 0x11111
+            data["phy_err_other"] = data["phy_err"] & ~0x11111
         if tag == "MSM first-transfer" and not data.get("done"):
             checks.add("upstream_not_completed")
         if tag == "fetch":
@@ -165,17 +175,90 @@ def cadence(pre, dmesg, moved):
     return result, None if valid else "invalid_cadence"
 
 
+def valid_flips(flips):
+    # kmstest rounds time to two decimals. Its upper bound uses unrounded time.
+    return (flips and int(flips[1]) == 240 and
+            240 <= int(flips[3]) <= (float(flips[2]) + 1.005) * 150)
+
+
 def complete(section):
     """Require one ordered pass in one source. stdout and kmsg may overlap."""
     card = CARD.search(section)
     flips = FLIPS.search(section)
-    if not card or not flips or int(flips[1]) != 240:
-        return False
-    # kmstest rounds time to two decimals. Its upper bound uses unrounded time.
-    if not 240 <= int(flips[3]) <= (float(flips[2]) + 1.005) * 150:
+    if not card or not valid_flips(flips):
         return False
     return (0 <= section.find(START) < section.find(RELEASED) < card.start() <
             flips.start() < section.find("KMS-TEST: PASSED:") < section.find(PASSED))
+
+
+def coexist(pre, dmesg, checks, counts):
+    """Match two complete copies of a single invocation. Never splice partial phases."""
+    data = {}
+    sources = (pre, dmesg)
+    # Strip only the envelope used by mark() and printk. Do not export raw lines.
+    pattern = (r"(?:^== [0-9.]+ |HOUJI-SDE: )((?:display test START|upstream display driver released|"
+               r"insmod returned |coexist |KMS events PASSED).*)|"
+               r"(KMS-TEST: (?:/dev/dri/card\d+ is msm_drm|COEXIST |\d+ flips |marker row |"
+               r"DRM sequence |DRM intervals |XR24 pitch=|SETCRTC returned|PASSED:).*|KGSL-TEST: .*)")
+    copies = [[a or b for a, b in re.findall(pattern, s, re.M)] for s in sources]
+    phase = [FLIPS.pattern, r"KMS-TEST: marker row .*", r"KMS-TEST: DRM sequence .*",
+             r"KMS-TEST: DRM intervals .*"]
+    order = [
+        START + r" .+", RELEASED, "insmod returned 0", "coexist KMS start", CARD.pattern,
+        r"KMS-TEST: XR24 pitch=\d+,\d+ bars: .+", r"KMS-TEST: SETCRTC returned, .+",
+        COEXIST + "FORWARD", *phase, COEXIST + "READY", "coexist forward complete",
+        r"coexist loading msm_kgsl\.ko", "coexist insmod returned 0", OPEN,
+        "KGSL-TEST: opening the device starts the GPU", "KGSL-TEST: 1 open device: ok",
+        "KGSL-TEST: 2 read properties: ok",
+        r"KGSL-TEST: chip 0x43051401, gpu id \d{1,10}, gmem \d{1,10} KB, mmu [1-9]\d{0,9}",
+        "KGSL-TEST: close device: ok", "coexist open returned 0", POWER + r"1 [1-9]\d{0,8} 0",
+        COEXIST + "REVERSE", *phase, COEXIST + "PASSED", "coexist reverse complete", COMBINED,
+    ]
+    duplicate = (any(s.count(START) > 1 or s.count(OPEN) > 1 or len(FLIPS.findall(s)) > 2 or
+                     "KMS-TEST: PASSED:" in s or any(s.count(COEXIST + m) > 1 for m in ("READY", "PASSED"))
+                     for s in sources) or (len(copies[0]) == len(copies[1]) == len(order) and copies[0] != copies[1]))
+    complete = (copies[0] == copies[1] and len(copies[0]) == len(order) and
+                all(re.fullmatch(rule, line) for rule, line in zip(order, copies[0])))
+    if not complete:
+        checks.append("incomplete_coexist_sequence")
+
+    previous = None
+    for label, stop, y in (("forward", "READY", 2570), ("reverse", "PASSED", 60)):
+        parts = [s.partition(COEXIST + label.upper())[2].partition(COEXIST + stop)[0] for s in sources]
+        flips = FLIPS.search(parts[0])
+        moved = int(flips[3]) if flips else None
+        timing, problem = cadence(*parts, moved)
+        if not timing or problem:
+            checks.append(label + "_" + (problem or "missing_cadence"))
+        if not valid_flips(flips) or f" final_y={y} height=24\n" not in parts[0]:
+            checks.append(label + "_invalid_round")
+        span = re.search(r"DRM sequence first=(\d{1,10}) last=(\d{1,10}) ", parts[0])
+        if span:
+            if previous is not None and not 0 < (int(span[1]) - previous) % 2**32 < 2**31:
+                checks.append("coexist_sequence_discontinuity")
+            previous = int(span[2])
+        data[label] = dict(flips=int(flips[1]) if flips else None, vblank_delta=moved, cadence=timing)
+
+    # Power-off can precede or follow the close() message. Count all kernel
+    # results after this open, not stale results or the shell's own summary.
+    after = dmesg.partition("HOUJI-SDE: " + OPEN + "\n")[2]
+    window, _, tail = after.partition("HOUJI-SDE: " + POWER)
+    boot = re.findall(r"KGSL-STEP: gen7_hwsched_first_boot:\d+ gen7_hwsched_gpu_boot$", window, re.M)
+    started = (len(boot) == 1 and 0 <= window.find("KGSL-TEST: opening the device") <
+               window.find(boot[0]) < window.find("KGSL-TEST: 1 open device: ok"))
+    powers = re.findall(r"KGSL-STEP: GPU power off returned (.*)$", after, re.M)
+    failed = sum(rc != "0" for rc in powers)
+    data["kgsl"] = dict(boot=started, power_off_count=len(powers), power_off_failures=failed)
+    if not started:
+        checks.append("kgsl_boot_unconfirmed")
+    if (not powers or not tail.startswith(f"1 {len(powers)} 0\n") or "GPU power off returned " in tail or
+            (started and window.find("KGSL-STEP: GPU power off returned ") < window.find(boot[0]))):
+        checks.append("kgsl_power_mismatch")
+    if failed:
+        counts["kgsl_power_off"] = failed
+    if "KGSL-STEP: fault reported by " in after:
+        counts["kgsl_fault"] = after.count("KGSL-STEP: fault reported by ")
+    return data, complete, duplicate
 
 
 def signals(log):
@@ -198,17 +281,25 @@ def signals(log):
     counts["wait_timeout"] = dmesg.count("HOUJI-DSI: first-timeout ")
     counts = {k: v for k, v in counts.items() if v}
 
-    flips = FLIPS.search(dmesg) or FLIPS.search(pre)
-    timing, problem = cadence(pre, dmesg, int(flips[3]) if flips else None)
-    if problem:
-        checks.append(problem)
+    combined = COEXIST in log or "coexist KMS start" in log or OPEN in log or COMBINED in log
+    extra = {}
+    if combined:
+        info, finished, duplicate = coexist(pre, dmesg, checks, counts)
+        extra["coexist"] = info
+        flips = timing = None  # Each phase has its own counter and cadence.
+    else:
+        flips = FLIPS.search(dmesg) or FLIPS.search(pre)
+        timing, problem = cadence(pre, dmesg, int(flips[3]) if flips else None)
+        if problem:
+            checks.append(problem)
+        duplicate = (any(s.count(START) > 1 or len(FLIPS.findall(s)) > 1
+                         for s in (pre, dmesg)) or len(set(FLIPS.findall(log))) > 1)
+        finished = complete(pre) or complete(dmesg)
     flip_fail = re.search(r"KMS-TEST: flip (\d{1,9}) FAILED", log)
     has_sde = bool(CARD.search(log))
-    duplicate = ("=== dmesg" in dmesg or any(s.count(START) > 1 or len(FLIPS.findall(s)) > 1
-                                          for s in (pre, dmesg)) or len(set(FLIPS.findall(log))) > 1)
     if counts.get("panic_or_oops"):
         result = "crash"
-    elif duplicate:
+    elif duplicate or "=== dmesg" in dmesg:
         result = "multiple_or_conflicting_reports"
     elif counts.get("reset_gpio"):
         result = "upstream_panel_reset"
@@ -222,8 +313,12 @@ def signals(log):
         result = "vendor_card_unconfirmed"
     elif counts or "display test FAILED" in log or re.search(r"KMS-TEST: [^\n]*FAILED|\bHANGS\b", log):
         result = "output_error"
-    elif not (complete(pre) or complete(dmesg)):
+    elif combined and re.search(r"(?:KGSL-TEST:|COEXIST |coexist )[^\n]*(?:FAILED|TIMEOUT)", log):
+        result = "output_error"
+    elif not finished:
         result = "insufficient_evidence"
+    elif combined:
+        result = "coexist_with_unresolved_checks" if checks or warnings else "coexist_events_only"
     elif checks or warnings:
         result = "kms_events_with_unresolved_checks"
     else:
@@ -231,7 +326,7 @@ def signals(log):
     return dict(stage=result, visual="unverified", warnings=dict(warnings), errors=counts,
                 vendor_card=has_sde, first_failed_flip=int(flip_fail[1]) if flip_fail else None,
                 flips=int(flips[1]) if flips else None, vblank_delta=int(flips[3]) if flips else None,
-                trace=trace, trace_checks=checks, cadence=timing)
+                trace=trace, trace_checks=checks, cadence=timing, **extra)
 
 
 def read(path):
@@ -253,10 +348,16 @@ def analyze(folder):
         valid = re.findall(r"^state: ([^\n]+)$", text, re.M) == state
         if state == ["done"]:
             expected = PASSED if PASSED in log else "display test FAILED"
+            if START not in log and expected != PASSED:
+                expected = next((msg for msg in PREFLIGHT if msg in log), expected)
             last = re.findall(r"^ *last result: ([^\n]+)", text, re.M)
             valid = valid and expected in log and len(last) == 1 and last[0].startswith(expected)
             if expected == PASSED:
                 valid = valid and "screen: a display device exists" in text and "limited report" not in text
+                if COMBINED in log or COMBINED in text:
+                    valid = valid and COMBINED in log and last == [COMBINED]
+            elif expected in PREFLIGHT:
+                valid = valid and last == [expected] and sum(log.count(msg) for msg in PREFLIGHT) == 1
         else:
             valid = valid and START not in log
     protection = re.findall(r"write protection: read-only disks (\d{1,8}), rejected commands (\d{1,12})\b", log)
@@ -277,10 +378,11 @@ def analyze(folder):
              rejected=int(protection[0][1]) if len(protection) == 1 else None)
     if not log.strip():
         s["stage"] = "report_unavailable"
-    elif s["stage"] == "kms_events_only" and (
+    elif s["stage"] in ("kms_events_only", "coexist_events_only") and (
             state != ["done"] or not valid or "=== dmesg" not in log or
             s["readonly_disks"] != 6 or s["rejected"] != 0):
-        s["stage"] = "kms_events_with_unresolved_checks"
+        s["stage"] = ("coexist_with_unresolved_checks" if "coexist" in s
+                      else "kms_events_with_unresolved_checks")
     return s
 
 

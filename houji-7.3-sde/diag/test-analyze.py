@@ -39,14 +39,116 @@ KMS-TEST: DRM intervals us n=239 mean=8511.2 min=8221 p50=8333 p95=8391 max=3332
 """
 
 
+COMBINED = "KMS events PASSED before and after KGSL open, check both phases by eye"
+BOTH_DONE = "state: done\n screen: a display device exists\n last result: " + COMBINED + "\n"
+BOOT = "KGSL-STEP: gen7_hwsched_first_boot:847 gen7_hwsched_gpu_boot"
+OFF = "KGSL-STEP: GPU power off returned 0"
+BOTH = """HOUJI-SDE: display test START 7.3.6-test
+HOUJI-SDE: upstream display driver released the hardware
+HOUJI-SDE: insmod returned 0
+HOUJI-SDE: coexist KMS start
+KMS-TEST: /dev/dri/card0 is msm_drm
+KMS-TEST: XR24 pitch=4800,4800 bars: white yellow cyan green magenta red blue dark-grey
+KMS-TEST: SETCRTC returned, panel output still needs visual confirmation
+KMS-TEST: COEXIST FORWARD
+KMS-TEST: 240 flips in 2.10 s, vblank counter moved by 252
+""" + TIMING + """KMS-TEST: COEXIST READY
+HOUJI-SDE: coexist forward complete
+HOUJI-SDE: coexist loading msm_kgsl.ko
+HOUJI-SDE: coexist insmod returned 0
+HOUJI-SDE: coexist KGSL open START
+KGSL-TEST: opening the device starts the GPU
+KGSL-TEST: 1 open device: ok
+KGSL-TEST: 2 read properties: ok
+KGSL-TEST: chip 0x43051401, gpu id 1, gmem 3072 KB, mmu 1
+KGSL-TEST: close device: ok
+HOUJI-SDE: coexist open returned 0
+HOUJI-SDE: coexist power starts total failed 1 1 0
+KMS-TEST: COEXIST REVERSE
+KMS-TEST: 240 flips in 2.12 s, vblank counter moved by 253
+""" + (TIMING.replace("2570", "60").replace("4294967280 last=228", "300 last=544")
+       .replace("p95=8391", "p95=8412")) + """KMS-TEST: COEXIST PASSED
+HOUJI-SDE: coexist reverse complete
+HOUJI-SDE: """ + COMBINED + "\n"
+
+
+def combined(rows=BOTH, off=OFF, boot=BOOT):
+    detail = rows.replace("KGSL-TEST: 1 open", boot + "\nKGSL-TEST: 1 open")
+    detail = detail.replace("KGSL-TEST: close", off + "\nKGSL-TEST: close")
+    kernel = "".join(f"[   65.123][  T77] {line}\n" for line in detail.splitlines())
+    return PROTECTION + rows.replace("HOUJI-SDE:", "== 65.12") + "=== dmesg\n" + TRACE + kernel
+
+
 class TestDisplay(unittest.TestCase):
+    def test_combined_two_distinct_passes(self):
+        s = analyze(self.export(combined(), BOTH_DONE))
+        self.assertEqual((s["stage"], s["visual"], s["trace_checks"]), ("coexist_events_only", "unverified", []))
+        self.assertIsNone(s["cadence"])
+        self.assertNotIn("coexist", signals(REPORT))
+        for key, count, p95 in (("forward", 252, 8391), ("reverse", 253, 8412)):
+            phase = s["coexist"][key]
+            self.assertEqual((phase["flips"], phase["vblank_delta"], phase["cadence"]["p95_us"]), (240, count, p95))
+        self.assertEqual(s["coexist"]["kgsl"], {"boot": True, "power_off_count": 1, "power_off_failures": 0})
+
+    def test_combined_incomplete_or_conflicting(self):
+        good = combined()
+        for line in BOTH.splitlines(keepends=True):
+            with self.subTest(missing=line):
+                self.assertNotEqual(signals(combined(BOTH.replace(line, "", 1)))["stage"], "coexist_events_only")
+        for report in (good + good, good + REPORT, good.replace("p95=8412", "p95=8413", 1),
+                       good.replace("COEXIST READY", "COEXIST READY\nKMS-TEST: COEXIST READY", 1)):
+            self.assertEqual(signals(report)["stage"], "multiple_or_conflicting_reports")
+        for report in (good.split("=== dmesg")[1], good.replace("by 253", "by 254", 1),
+                       good.replace("KMS-TEST: COEXIST FORWARD", "", 1),
+                       good.replace("COEXIST FORWARD", "COEXIST REVERSE"),
+                       good.replace("coexist open returned 0", "coexist open returned 1"),
+                       good.replace("mmu 1", "mmu 0"), good.replace("0x43051401", "0x43051402"),
+                       good.replace("n=239", "n=238"), good.replace("final_y=60", "final_y=2570"),
+                       good.replace("by 252", "by 500"), good.replace("240 flips", "239 flips"),
+                       good.replace("300 last=544", "228 last=472")):
+            self.assertNotEqual(signals(report)["stage"], "coexist_events_only")
+
+    def test_combined_checks_driver_evidence(self):
+        old = "KGSL-STEP: GPU power off returned -5\n"
+        self.assertEqual(signals(combined().replace(TRACE, old + TRACE))["stage"], "coexist_events_only")
+        multi = combined(BOTH.replace("failed 1 1 0", "failed 1 2 0"), off=OFF + "\n" + OFF)
+        self.assertEqual(signals(multi)["stage"], "coexist_events_only")
+        for report in (combined(off=""), combined(boot=""), combined(off=OFF + "\n" + OFF),
+                       combined() + OFF, combined().replace("failed 1 1 0", "failed 1 2 0")):
+            self.assertEqual(signals(report)["stage"], "coexist_with_unresolved_checks")
+        for report in (combined(off=old + OFF), combined() + old, combined() + "KGSL-STEP: fault reported by X",
+                       combined() + "KMS-TEST: COEXIST WAIT TIMEOUT", combined() + "coexist READY HANGS"):
+            self.assertEqual(signals(report)["stage"], "output_error")
+        self.assertEqual(signals(combined() + "Kernel panic")["stage"], "crash")
+
+    def test_combined_state_protection_and_redaction(self):
+        for state in (None, DONE, BOTH_DONE + " limited report\n", BOTH_DONE.replace("state: done", "state: ready")):
+            self.assertEqual(analyze(self.export(combined(), state))["stage"], "coexist_with_unresolved_checks")
+        for value in ("coexist firmware check FAILED", "coexist board check FAILED"):
+            folder = self.export(value, "state: done\n last result: " + value + "\n")
+            self.assertTrue(analyze(folder)["state_valid"])
+        report = combined().replace("commands 0", "commands 1") + "KGSL-STEP: private_marker address=abcdef1234\n"
+        s = analyze(self.export(report, BOTH_DONE, {"pstore/private_marker.txt": "Kernel panic\n" + combined()}))
+        self.assertNotIn("private_marker", json.dumps(s))
+        self.assertNotIn("abcdef1234", json.dumps(s))
+        self.assertTrue(s["previous_panic"])
+        self.assertEqual(s["stage"], "coexist_with_unresolved_checks")
+        s = analyze(self.export(combined(off=""), BOTH_DONE, {"pstore/console.txt": combined()}))
+        self.assertEqual(s["coexist"]["kgsl"]["power_off_count"], 0)
+        self.assertNotEqual(s["stage"], "coexist_events_only")
+
     def test_keep_reference_and_sde_separate(self):
         upstream = "HOUJI-MSM: trig=1 dma=2 len=8 addr_matches=1 lane=1 phy_err=0x88888 timeout=0 clk=1\n"
         s = signals(REPORT + upstream)
         self.assertEqual(s["trace_checks"], ["upstream_phy_err_nonzero"])
         self.assertEqual(s["stage"], UNCERTAIN)
-        both = signals(REPORT.replace("phy_err=0", "phy_err=1") + upstream)
+        self.assertNotIn("phy_err_defined", dict(s["trace"])["trig"])
+        ref = dict(s["trace"])["MSM trig"]
+        self.assertEqual((ref["phy_err"], ref["phy_err_defined"], ref["phy_err_other"]), (0x88888, 0, 0x88888))
+        both = signals(REPORT.replace("phy_err=0", "phy_err=0x99999") + upstream)
         self.assertEqual(both["trace_checks"], ["phy_err_nonzero", "upstream_phy_err_nonzero"])
+        vendor = dict(both["trace"])["trig"]
+        self.assertEqual((vendor["phy_err_defined"], vendor["phy_err_other"]), (0x11111, 0x88888))
 
     def test_event_cadence(self):
         self.assertIsNone(signals(REPORT)["cadence"])
