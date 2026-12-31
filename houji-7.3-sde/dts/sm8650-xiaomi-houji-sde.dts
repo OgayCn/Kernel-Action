@@ -4,8 +4,10 @@
  * driver (SDE), next to the upstream one.
  *
  * Both describe the same hardware. The upstream driver binds at boot and shows
- * text. The vendor nodes sit below a node nobody populates; the SDE module
- * creates their devices after the upstream driver was unbound.
+ * text. The vendor nodes sit below a disabled node, so the kernel ignores them
+ * all at boot; the SDE module creates their devices after the upstream driver
+ * was unbound. Without that the GPIO core sees two users of the reset line,
+ * treats it as shared and defers the upstream panel until a proxy driver loads.
  *
  * The register catalog and the panel come from Xiaomi's public device tree,
  * see fetch.sh. Clocks, power and interconnects use the upstream providers;
@@ -16,6 +18,7 @@
 / {
 	sde_holder: sde-holder {
 		compatible = "houji,sde-holder";
+		status = "disabled";
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges = <0x0 0x0 0x0 0xffffffff>;

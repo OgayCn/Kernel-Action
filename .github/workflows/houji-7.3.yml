@@ -188,6 +188,7 @@ jobs:
           cp -r kp/AnyKernel3 ak3; cp houji-7.3/anykernel/anykernel.sh gp/* ak3/
           # 点屏诊断包：同一内核，换成带高通显示节点的设备树；QEMU 中没有显示硬件，驱动应能加载到查找设备那一步
           cp -r in in2; cp in/sm8650-xiaomi-houji-sde.dtb in2/sm8650-xiaomi-houji.dtb
+          python3 houji-7.3-sde/dts/check-shared.py in/sm8650-xiaomi-houji.dtb in/sm8650-xiaomi-houji-sde.dtb
           python3 houji-7.3/ci/check-reserved.py in2/sm8650-xiaomi-houji.dtb houji-7.3/ci/reserved-OS4.0.2.0.XNCCN.txt
           python3 armada/ports/houji/pack-images.py in2 armada/ports/houji/firmware/stock
           bash houji-7.3-sde/diag/pack.sh in2 armada/build_files/vendor/mkbootimg/mkbootimg.py sd; mv sd/display.rd .; cp in2/{vendor_boot,dtbo}.img sd/

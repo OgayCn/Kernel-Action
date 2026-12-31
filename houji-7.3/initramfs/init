@@ -45,6 +45,7 @@ report() {
     echo "=== wifi firmware files"; ls -l /modem/image/kiwi 2>/dev/null
     echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
     [ -n "$gpu" ] && { echo "=== gpu test"; cat /tmp/gpu.txt; }
+    echo "=== display drivers"; ls -l /dev/dri /sys/class/drm 2>&1; for d in msm-mdss msm_dpu msm_dsi msm_dsi_phy msm_drm msm-dsi-display; do [ -d /sys/bus/platform/drivers/$d ] && echo "$d: $(cd /sys/bus/platform/drivers/$d; for i in *; do [ -L "$i" ] && [ "$i" != module ] && echo "$i"; done | tr '\n' ' ')"; done
     echo "=== iomem"; cat /proc/iomem
     echo "=== regulators"; cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
     echo "=== pstore"; ls -l /sys/fs/pstore 2>/dev/null
@@ -57,7 +58,10 @@ make_disk() { # 内存中的 FAT 小盘，只装报告
     rm -f /tmp/disk.img # 旧文件可能仍被 USB 占用，换新 inode
     dd if=/dev/zero of=/tmp/disk.img bs=1M count=16 2>/dev/null && mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null &&
         mount -t vfat -o loop /tmp/disk.img /mnt || return 1
-    sed 's/$/\r/' /tmp/report.txt >/mnt/report.txt; mkdir -p /mnt/pstore
+    sed 's/$/\r/' /tmp/report.txt >/mnt/report.txt
+    # 屏幕不亮时，靠这个文件判断进行到哪一步
+    [ -n "$gpu" ] && { echo "state: $gpu"; ls /sys/class/drm/card*-* >/dev/null 2>&1 && echo " screen: a display device exists" || echo " screen: NO display device, the screen stays black"; gpu_help; } | sed 's/$/\r/' >"/mnt/state-$gpu.txt"
+     mkdir -p /mnt/pstore
     for f in /sys/fs/pstore/*; do [ -f "$f" ] && redact <"$f" >"/mnt/pstore/${f##*/}.txt"; done
     [ -s /tmp/kgsl-snapshot.bin ] && cp /tmp/kgsl-snapshot.bin /mnt/
     umount /mnt

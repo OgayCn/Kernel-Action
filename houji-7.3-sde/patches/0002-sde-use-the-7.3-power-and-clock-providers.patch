@@ -98,7 +98,7 @@ index 58f7e06..0f1ab3b 100644
  		dsi1_phy_pll_out_byteclk.priv = pll_res;
  		dsi1_phy_pll_out_dsiclk.priv = pll_res;
 diff --git a/msm/msm_drv.c b/msm/msm_drv.c
-index a7cd607..3770e42 100644
+index a7cd607..36ad602 100644
 --- a/msm/msm_drv.c
 +++ b/msm/msm_drv.c
 @@ -407,10 +407,15 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
@@ -186,7 +186,7 @@ index a7cd607..3770e42 100644
  		goto fail;
  	}
  
-@@ -2377,12 +2411,37 @@ static struct platform_driver msm_platform_driver = {
+@@ -2377,12 +2411,24 @@ static struct platform_driver msm_platform_driver = {
  	},
  };
  
@@ -195,36 +195,23 @@ index a7cd607..3770e42 100644
 + * display driver. Their nodes are not populated at boot: whoever loads this
 + * module has unbound the upstream driver first.
 + */
-+static struct platform_device * __init msm_drm_find_holder(void)
-+{
-+	struct device_node *np = of_find_compatible_node(NULL, NULL, "houji,sde-holder");
-+	struct platform_device *holder;
-+
-+	if (!np)
-+		return ERR_PTR(-ENODEV);
-+
-+	holder = of_find_device_by_node(np);
-+	of_node_put(np);
-+	return holder ? holder : ERR_PTR(-ENODEV);
-+}
-+
  static int __init msm_drm_register(void)
  {
-+	struct platform_device *holder;
++	struct device_node *holder;
 +	int ret;
 +
  	if (!modeset)
  		return -EINVAL;
  
  	DBG("init");
-+	holder = msm_drm_find_holder();
-+	if (IS_ERR(holder))
-+		return PTR_ERR(holder);
++	holder = of_find_compatible_node(NULL, NULL, "houji,sde-holder");
++	if (!holder)
++		return -ENODEV;
 +
  	sde_rsc_rpmh_register();
  	sde_rsc_register();
  	msm_smmu_driver_init();
-@@ -2394,28 +2453,21 @@ static int __init msm_drm_register(void)
+@@ -2394,28 +2440,22 @@ static int __init msm_drm_register(void)
  	msm_dsi_register();
  	msm_edp_register();
  	msm_hdmi_register();
@@ -246,10 +233,11 @@ index a7cd607..3770e42 100644
 -	dsi_display_unregister();
 -	sde_rsc_unregister();
 -	platform_driver_unregister(&msm_platform_driver);
-+	ret = of_platform_populate(holder->dev.of_node, NULL, NULL, &holder->dev);
++	/* The parent is disabled to hide it at boot; its children are not */
++	ret = of_platform_populate(holder, NULL, NULL, NULL);
 +	if (ret)
 +		pr_err("msm_drm: creating the display devices failed: %d\n", ret);
-+	put_device(&holder->dev);
++	of_node_put(holder);
 +
 +	/* The drivers are registered, so the module has to stay in any case */
 +	return 0;
