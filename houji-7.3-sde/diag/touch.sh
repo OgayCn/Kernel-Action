@@ -56,17 +56,29 @@ touch_deltas() {
         }'
 }
 
-touch_signal() {
+touch_trial() {
     local logs
     # Foreground only. Neither stdout nor FD 4 contains individual frames.
     # FD 3 duplicates the text console before stdout is redirected.
-    if limited 26 "$H/tcmtest" 3>&1 >/tmp/tcm-counts 4>/tmp/tcm-levels &&
-       logs=$(touch_deltas </tmp/tcm-counts); then
-        cat /tmp/tcm-levels >>"$G"
-        printf 'TOUCH-TEST: coexist preflight v1\n%s\n' "$logs" >>"$G"
-    else
-        printf 'LEVEL: unavailable\nTOUCH-TEST: coexist preflight v1\nTOUCH-TEST: unavailable\n' >>"$G"
+    limited 26 "$H/tcmtest" "$1" 3>&1 >/tmp/tcm-counts 4>/tmp/tcm-levels &&
+        logs=$(touch_deltas </tmp/tcm-counts) || return 1
+    { cat /tmp/tcm-levels &&
+        printf 'TOUCH-TEST: coexist preflight v1\n%s\n' "$logs"; } >/tmp/tcm-trial
+}
+
+touch_signal() {
+    # Separate processes reset the estimator and close the sensor in the
+    # break. Never reuse control records as if they were active records.
+    printf 'SENSOR: watch then press v1\n' >>"$G"
+    if touch_trial --watch &&
+       sed -e 's/^LEVEL:/QL:/' -e 's/^TOUCH-TEST:/QT:/' -e 's/^PAIR:/QP:/' /tmp/tcm-trial >>"$G"; then
+        printf '\n First round done. Keep hands off. Next round starts in 4 seconds.\n'
+        if sleep 4 && touch_trial --press; then
+            cat /tmp/tcm-trial >>"$G"
+            return
+        fi
     fi
+    printf 'LEVEL: unavailable\nTOUCH-TEST: coexist preflight v1\nTOUCH-TEST: unavailable\n' >>"$G"
 }
 
 touch_test() {

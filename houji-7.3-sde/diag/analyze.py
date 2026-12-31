@@ -528,6 +528,68 @@ def touch_levels(pre, touch):
                 contacts="unverified")
 
 
+def touch_comparison(pre, dmesg, levels):
+    """Two consecutive trials with independent calibration and the same cues."""
+    invalid = {"status": "incomplete"}
+    marker = "SENSOR: watch then press v1"
+    rows = pre.splitlines()
+    tags = ("SENSOR:", "QP:", "QL:", "QT:", "PAIR:", "LEVEL:", "TOUCH-TEST:")
+    starts = [i for i, row in enumerate(rows) if START in row]
+    if (len(starts) != 1 or rows.count(marker) != 1 or not levels or
+            any(tag in dmesg for tag in tags)):
+        return invalid
+    a, b = rows.index(marker), starts[0]
+    if ([i for i, line in enumerate(rows) if line.startswith(tags)] != list(range(a, b))
+            or b-a != 25):
+        return invalid
+    quiet = rows[a+1:a+13]
+    active = rows[a+13:b]
+    if ([x.partition(":")[0] for x in quiet] != ["QP"]*2 + ["QL"]*6 + ["QT"]*4 or
+            [x.partition(":")[0] for x in active] != ["PAIR"]*2 + ["LEVEL"]*6 + ["TOUCH-TEST"]*4):
+        return invalid
+    renamed = {"QL": "LEVEL", "QT": "TOUCH-TEST"}
+    ctrl = "\n".join(renamed[line.split(":")[0]] + line[2:] for line in quiet[2:]) + "\n" + rows[b]
+    counts = touch_preflight(ctrl, dmesg)
+    control = touch_levels(ctrl, counts)
+    if any("windows" not in trial for trial in (control, levels)):
+        return invalid
+
+    parsed = {}
+    for label, tag, data in (("watch", "QP", quiet), ("press", "PAIR", active)):
+        result = {}
+        for idx, name in enumerate(("single", "double")):
+            keys = ("pre", "on", "off", "tail", "pair", "common")
+            pattern = tag + ": " + name + "".join(" " + k + r"=([0-9]|1[0-5])" for k in keys)
+            match = re.fullmatch(pattern, data[idx])
+            if not match:
+                return invalid
+            group = dict(zip(keys, map(int, match.groups())))
+            on, off = group["on"], group["off"]
+            if (max(group["pair"], group["common"]) > 4 or
+                    any(group[k] in (8, 12) for k in keys[:4]) or
+                    bool(group["pair"]) != bool(on & 3) or
+                    (group["pair"] >= 3 and not ((on & 1 and off & 2) or (on & 2 and off & 1)))):
+                return invalid
+            result[name] = group
+        parsed[label] = result
+    # Keep the B32 broad/rest verdict even when some groups look reversible.
+    status = "inconclusive"
+    if (control["status"] != "inconclusive" or
+            any(any(v.values()) for v in parsed["watch"].values()) or
+            any(max(w[f] for f in ("pos", "neg", "broad", "common")) > w["frames"] * 0.005
+                for w in control["windows"].values())):
+        status = "control_not_quiet"
+    elif levels["status"] in ("unstable_rest", "broad_or_common_change"):
+        status = "distributed_or_persistent_change"
+    elif (levels["status"] == "sparse_change_in_both_windows" and
+          not any(v["broad"] or v["common"] for v in levels["windows"].values()) and
+          parsed["press"]["single"]["on"] == parsed["press"]["double"]["on"] and
+          all(g["pair"] == 4 and not (g["pre"] or g["tail"] or g["common"])
+              and (g["on"], g["off"]) in ((1, 2), (2, 1)) for g in parsed["press"].values())):
+        status = "reversible_change_in_both_windows"
+    return dict(status=status, control=control, groups=parsed, contacts="unverified")
+
+
 def signals(log):
     # Use the kernel copy of fault counters only. The first part of report.txt
     # also contains kmstest stdout and, on older builds, a deferred-probe list.
@@ -554,6 +616,8 @@ def signals(log):
         extra["touch"] = touch_preflight(pre, dmesg)
     if "LEVEL:" in pre:
         extra["touch_levels"] = touch_levels(pre, extra.get("touch"))
+    if any(tag in pre for tag in ("SENSOR:", "QP:", "QL:", "QT:", "PAIR:")):
+        extra["touch_comparison"] = touch_comparison(pre, dmesg, extra.get("touch_levels"))
     atomic = combined and (ATOMIC_START in log or "KMS-TEST: ATOMIC" in log)
     if atomic or RD_MARK in log or "HOUJI-RD:" in log:
         extra["read_pointer"] = read_pointer(dmesg, checks, counts, combined)
@@ -650,6 +714,8 @@ def analyze(folder):
         s["touch"] = {"status": "incomplete"}
         if "touch_levels" in s:
             s["touch_levels"] = {"status": "incomplete"}
+        if "touch_comparison" in s:
+            s["touch_comparison"] = {"status": "incomplete"}
     s.update(states=state, state_valid=valid, previous_stages=sorted({k for k, _ in previous}),
              previous_panic=any(v for _, v in previous),
              readonly_disks=int(protection[0][0]) if len(protection) == 1 else None,

@@ -48,11 +48,18 @@ static void set32(unsigned char *p, uint32_t v)
 static int fake_print(int fd, const char *fmt, ...)
 {
 	if (fd == 3) {
-		assert(strstr(fmt, "TOUCH ") || strstr(fmt, "Hands off"));
+		const char *cue[] = { "REST ", "ONE ", "LIFT ", "TWO ", "LIFT " };
+		assert(prompts < 5 && strstr(fmt, cue[prompts]));
+		if (!prompts) {
+			va_list title;
+			va_start(title, fmt);
+			assert(strstr(va_arg(title, const char *), is("noise") ? "WATCH ONLY" : "FOLLOW NOW"));
+			va_end(title);
+		}
 		prompts++;
 		return 1;
 	}
-	assert(fd == 4 && !strncmp(fmt, "LEVEL: ", 7));
+	assert(fd == 4 && (!strncmp(fmt, "LEVEL: ", 7) || !strncmp(fmt, "PAIR: ", 6)));
 	va_list ap;
 	va_start(ap, fmt);
 	int rc = vprintf(fmt, ap);
@@ -165,7 +172,10 @@ int main(int argc, char **argv)
 {
 	assert(argc == 2);
 	scenario = argv[1];
-	int rc = run_test();
+	char *args[] = { "sensor", is("noise") ? "--watch" : "--press", NULL };
+	char *invalid[] = { "sensor", "--unknown", NULL };
+	assert(run_test(1, args) == 2 && run_test(2, invalid) == 2 && !prompts && !opened);
+	int rc = run_test(2, args);
 	if (is("absent") || is("disconnected") || is("overflow")) {
 		assert(rc && prompts == 1 && closed == !is("absent"));
 		return 0;

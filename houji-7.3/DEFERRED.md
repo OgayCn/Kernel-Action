@@ -15,7 +15,7 @@ Google GKI 的配置比对只检查内核选项。下表同时记录机型驱动
 
 | 功能 | 状态 |
 | --- | --- |
-| 原生显示 | B31 在 N3 上验证了线性 XR24 单平面、CPU 写入和 PRIME 导入。Android 合成器首次接管、GPU 生产的缓冲、旋转、亮度、刷新率切换及熄屏唤醒仍需实测。 |
+| 原生显示 | B31 在 N3 上验证了线性 XR24 单平面、CPU 写入和 PRIME 导入。[B32](https://github.com/OgayCn/Kernel-Action/issues/9#issuecomment-8259322574) 同一路径的原子提交和标准输出栅栏已通过。Android 合成器首次接管、GPU 生产的缓冲、旋转、亮度、刷新率切换及熄屏唤醒仍需实测。 |
 | GPU | [KGSL 补丁 0004](kgsl/patches/0004-kgsl-gen7.9-only-use-features-available-on-7.3.patch) 中 Gen7.9.1 尚未启用保护缓冲、LPAC、L3 投票、硬件栅栏、抢占、AQE、BCL 和 ACD。DRM 的标准输出栅栏不能证明 KGSL 硬件栅栏可用。 |
 | 功耗与休眠 | [KGSL 补丁 0007](kgsl/patches/0007-kgsl-keep-the-upstream-SMMU-powered.patch) 为 GMU 运行保持 SMMU 供电。需要分别检查 GPU 空闲、系统休眠和唤醒后的功耗与显示，不能只看 KGSL 关电日志。 |
 | 光线传感器 | 虚拟 ALS 补丁（0023）依赖参考项目的用户态服务，未移植 |
