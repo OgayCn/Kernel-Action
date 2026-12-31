@@ -1,0 +1,32 @@
+Subject: [PATCH] drm/msm: use write combining for local dumb scanout
+
+N3 displays the initial full-screen bars but leaves short fragments
+of earlier lines after partial CPU updates. A cached mmap and a reused
+IOVA leave dirty cache lines invisible to non-coherent scanout.
+
+Use MSM's existing local WC path for CREATE_DUMB only. Its initial
+DMA mapping cleans the backing pages, mmap uses pgprot_writecombine
+and put_pages owns the unmap. Preserve PRIME exporter ownership and
+the normal userspace dma-buf CPU access protocol.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/msm_gem.c b/msm/msm_gem.c
+index d8bace2..1fbd2ab 100644
+--- a/msm/msm_gem.c
++++ b/msm/msm_gem.c
+@@ -725,8 +725,13 @@ int msm_gem_dumb_create(struct drm_file *file, struct drm_device *dev,
+ {
+ 	args->pitch = align_pitch(args->width, args->bpp);
+ 	args->size  = PAGE_ALIGN(args->pitch * args->height);
++	/*
++	 * The display CB is non-coherent and the IOVA survives page flips.
++	 * Writes to an mmap of a dumb buffer have no dma-buf CPU_END or GEM
++	 * CPU_FINI handoff. Use the same WC mapping as upstream MSM.
++	 */
+ 	return msm_gem_new_handle(dev, file, args->size,
+-			MSM_BO_SCANOUT | MSM_BO_CACHED, &args->handle, "dumb");
++			MSM_BO_SCANOUT | MSM_BO_WC, &args->handle, "dumb");
+ }
+ 
+ int msm_gem_dumb_map_offset(struct drm_file *file, struct drm_device *dev,

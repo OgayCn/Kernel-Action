@@ -150,6 +150,13 @@ class TestDisplay(unittest.TestCase):
         vendor = dict(both["trace"])["trig"]
         self.assertEqual((vendor["phy_err_defined"], vendor["phy_err_other"]), (0x11111, 0x88888))
 
+    def test_flip_reference_errors(self):
+        for msg in ("HOUJI-FLIP: vblank get failed crtc=45 rc=-22", "vblank event overflow",
+                    "crtc-0 vblank enable failed: -5"):
+            result = signals(REPORT + TIMING + "\n" + msg)
+            self.assertEqual(result["stage"], "output_error")
+            self.assertEqual(result["errors"]["vblank"], 1)
+
     def test_event_cadence(self):
         self.assertIsNone(signals(REPORT)["cadence"])
         for report in (REPORT + TIMING, TIMING + REPORT, TIMING + REPORT + TIMING):

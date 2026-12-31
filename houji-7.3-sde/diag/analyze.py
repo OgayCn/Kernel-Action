@@ -48,6 +48,7 @@ FAULTS = {
     "missed_irq": r"dma_tx done but irq not triggered",
     "te": r"TE check failed|TE request_irq failed",
     "wr_ptr": r"wr_ptr_irq wait failed",
+    "vblank": r"HOUJI-FLIP: vblank get failed|vblank event overflow|vblank enable failed",
     "panel_dead": r"esd check failed report PANEL_DEAD",
     "commit": r"wait for commit done failed",
 }

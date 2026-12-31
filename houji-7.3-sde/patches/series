@@ -16,3 +16,5 @@
 0016-sde-balance-direct-CPU-mapping-of-imports.patch
 0017-drm-msm-collect-plane-dependencies-before-swap.patch
 0018-sde-balance-scanout-mappings.patch
+0019-msm-use-write-combining-for-dumb-scanout.patch
+0020-sde-hold-vblank-accounting-until-flip-completion.patch

@@ -4,6 +4,7 @@
 from pathlib import Path
 import os
 import re
+import runpy
 import shlex
 import signal
 import subprocess
@@ -29,6 +30,7 @@ def verify(name, output, status, expected, stages):
         assert lines.index(prefix + "READY") > next(i for i, l in enumerate(lines) if "final_y=300 " in l)
     if expected == 0:
         rounds = 1 if name == "single" else 2
+        assert output.count("first_change_flip=2 last_change_flip=240 same_seq_time=0 ") == rounds
         assert output.count("240 flips in 2.40 s, vblank counter moved by 240") == rounds
         assert output.count("DRM intervals us n=239 ") == rounds
         assert output.count("SETCRTC returned") == 1
@@ -40,11 +42,12 @@ def verify(name, output, status, expected, stages):
 def run(name, status, stages):
     env = dict(os.environ, SCENARIO=name, HOUJI_QEMU_STDOUT_ONLY="1")
     argv = [str(exe)]
-    if name != "single":
+    if name != "single" and not name.startswith("b26"):
         argv.append("--wrong" if name == "usage" else "--coexist")
     result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
     assert not result.stderr, (name, result.stderr)
     verify(name, result.stdout, result.returncode, status, stages)
+    return result.stdout
 
 
 def live():
@@ -91,11 +94,25 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("timeout", "late-command", "interrupt-timeout"):
         run(name, 124, wait + ["WAIT TIMEOUT"])
     run("forward-timeout", 124, forward + ["FORWARD TIMEOUT"])
-    run("bad-forward", 1, forward + ["FORWARD FAILED"])
+    assert "same_seq_time=0 " in run("bad-forward", 1, forward + ["FORWARD FAILED"])
     for name in ("reverse-timeout", "late-event"):
         run(name, 124, reverse + ["REVERSE TIMEOUT"])
     for name in ("stale-cookie", "rollback", "old-time", "bad-reverse"):
         run(name, 1, reverse + ["REVERSE FAILED"])
     print("PASS: 16 KMS cases, single/forward/reverse frames, wrap, stale events, wait and timeouts")
+    signals = runpy.run_path(str(tests.parent / "diag/analyze.py"))["signals"]
+    for name, low, high in (("b26", 8333, 8333), ("b26-jitter", 1333, 15333)):
+        log = run(name, 1, [])
+        assert "240 flips in 2.00 s, vblank counter moved by 241" in log
+        assert ("event counters start=364 end=605 first_change_flip=2 last_change_flip=2 "
+                f"same_seq_time=238 receipt_us n=239 min={low} p50=8333 p95=8333 max={high}") in log
+        assert "DRM sequence first=364 last=365 delta 0=238 1=1 " in log
+        assert "DRM intervals us n=1 mean=8310.0 " in log and "bad_time=238" in log
+        assert log.endswith("DRM sequence or timestamp check FAILED\n")
+        s = signals("HOUJI-SDE: display test START\n"
+                    "HOUJI-SDE: upstream display driver released the hardware\n" + log)
+        assert s["stage"] == "output_error" and s["visual"] == "unverified"
+        assert s["trace_checks"] == ["invalid_cadence"] and s["cadence"]["bad_time"] == 238
+    print("PASS: repeated event metadata fails with regular or jittery receipt times")
     if sys.platform.startswith("linux"):
         live()

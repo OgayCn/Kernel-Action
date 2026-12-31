@@ -396,10 +396,39 @@ static int cadence(const struct drm_event_vblank *events, uint32_t start, uint32
 	return !gaps[0] && !back && !outside && !bad_time;
 }
 
+/* Compare event metadata with userspace receipt times. The latter include
+ * drawing and scheduling delays and cannot establish panel refresh times.
+ * Reuse the two existing snapshots. Extra queries could re-enable counting.
+ */
+static void receipts(const struct drm_event_vblank *events, const double *received,
+		     uint32_t start, uint32_t end)
+{
+	uint64_t gap[FLIPS - 1];
+	unsigned int first = 0, last = 0, same = 0, i;
+
+	for (i = 1; i < FLIPS; i++) {
+		const struct drm_event_vblank *a = &events[i - 1], *b = &events[i];
+
+		gap[i - 1] = (uint64_t)((received[i] - received[i - 1]) * 1e6 + 0.5);
+		if (a->sequence != b->sequence) {
+			if (!first)
+				first = i + 1;
+			last = i + 1;
+		} else if (a->tv_sec == b->tv_sec && a->tv_usec == b->tv_usec)
+			same++;
+	}
+	qsort(gap, FLIPS - 1, sizeof(*gap), compare_us);
+	say("event counters start=%u end=%u first_change_flip=%u last_change_flip=%u "
+	    "same_seq_time=%u receipt_us n=%d min=%" PRIu64 " p50=%" PRIu64
+	    " p95=%" PRIu64 " max=%" PRIu64, start, end, first, last, same, FLIPS - 1,
+	    gap[0], gap[(FLIPS - 2) / 2], gap[((FLIPS - 1) * 95 - 1) / 100], gap[FLIPS - 2]);
+}
+
 static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struct buf b[2],
 		      const uint32_t *rows, int reverse, struct drm_event_vblank *last)
 {
 	struct drm_event_vblank events[FLIPS];
+	double received[FLIPS];
 	union drm_wait_vblank v0 = { 0 }, v1 = { 0 };
 	int n, moved, done = 0;
 	double t0, t, limit, draw_total = 0, draw_max = 0;
@@ -465,7 +494,8 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 				return 1;
 			}
 		}
-		if (now() > limit) {
+		received[n] = now();
+		if (received[n] > limit) {
 			say("flip %d FAILED: took longer than 2 s", n);
 			return 124;
 		}
@@ -480,6 +510,7 @@ static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struc
 	say("%d flips in %.2f s, vblank counter moved by %d", done, t, moved);
 	say("marker row update us mean=%.1f max=%.1f final_y=%u height=%u",
 	    draw_total * 1e6 / done, draw_max * 1e6, b[reverse ? 0 : FLIPS & 1].line, LINE_HEIGHT);
+	receipts(events, received, v0.reply.sequence, v1.reply.sequence);
 	if (!cadence(events, v0.reply.sequence, v1.reply.sequence)) {
 		say("DRM sequence or timestamp check FAILED");
 		return 1;

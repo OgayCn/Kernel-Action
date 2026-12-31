@@ -1,0 +1,207 @@
+Subject: [PATCH] drm/sde: keep vblank accounting active through page flip completion
+
+The N3 command panel completed 240 flips in 2 seconds while 238
+adjacent DRM events repeated the sequence. With immediate disable,
+the first WAIT_VBLANK drops its reference before the first flip.
+A later query can catch up, but send_vblank_event only uses the
+last DRM sample.
+
+Get a reference before kickoff for each physical event CRTC. Track
+successful gets in the atomic state so preclose, a failed wait and
+multiple CRTCs all release the right references. Refresh from the
+encoder counter and timestamp on precise-vsync hardware before
+sending, since the DRM IRQ notification itself runs on a worker.
+Do not synthesize a vblank or wait another refresh period.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/msm_kms.h b/msm/msm_kms.h
+index acfce5e..9291141 100644
+--- a/msm/msm_kms.h
++++ b/msm/msm_kms.h
+@@ -169,6 +169,8 @@ struct msm_kms {
+ struct msm_kms_state {
+ 	struct drm_atomic_state base;
+ 	void *state;
++	/* Owned by this commit, independent of the file's event lifetime. */
++	u32 flip_vblank_mask;
+ };
+ #define to_kms_state(x) container_of(x, struct msm_kms_state, base)
+ 
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index cdfe306..c350e05 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -2956,6 +2956,10 @@ void sde_crtc_complete_flip(struct drm_crtc *crtc,
+ 	struct drm_device *dev = crtc->dev;
+ 	struct drm_pending_vblank_event *event;
+ 	unsigned long flags;
++	bool refresh = !file && dev->vblank_disable_immediate &&
++			sde_crtc_has_flip_vblank(crtc);
++	u64 before = 0, after = 0;
++	u32 sample = 0;
+ 
+ 	spin_lock_irqsave(&dev->event_lock, flags);
+ 	event = sde_crtc->event;
+@@ -2972,11 +2976,28 @@ void sde_crtc_complete_flip(struct drm_crtc *crtc,
+ 		DRM_DEBUG_VBL("%s: send event: %pK\n",
+ 					sde_crtc->name, event);
+ 		SDE_EVT32_VERBOSE(DRMID(crtc));
++		/*
++		 * Pineapple latches the encoder count and timestamp in IRQ
++		 * context, but drm_crtc_handle_vblank() runs on a worker.
++		 * Refresh from that pair before send reads DRM's cached pair.
++		 * A late worker sees zero difference for this same counter.
++		 */
++		if (refresh) {
++			if (sde_crtc->flip_samples < 480)
++				sample = ++sde_crtc->flip_samples;
++			if (sample)
++				before = drm_crtc_vblank_count(crtc);
++			after = drm_crtc_accurate_vblank_count(crtc);
++		}
+ 		drm_crtc_send_vblank_event(crtc, event);
+ 	}
+ 
+ end:
+ 	spin_unlock_irqrestore(&dev->event_lock, flags);
++	if (sample && (sample <= 4 || !(sample % 60)))
++		pr_info("HOUJI-FLIP: crtc=%u n=%u cached=%llu refreshed=%llu\n",
++			crtc->base.id, sample, (unsigned long long)before,
++			(unsigned long long)after);
+ }
+ 
+ enum sde_intf_mode sde_crtc_get_intf_mode(struct drm_crtc *crtc,
+@@ -4978,14 +4999,13 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
+ 	}
+ 	sde_crtc->kickoff_in_progress = false;
+ 
+-	/* store the event after frame trigger */
+-	if (sde_crtc->event) {
+-		WARN_ON(sde_crtc->event);
+-	} else {
+-		spin_lock_irqsave(&dev->event_lock, flags);
++	/* Hand the event to the completion/preclose path exactly once. */
++	spin_lock_irqsave(&dev->event_lock, flags);
++	if (!WARN_ON(sde_crtc->event)) {
+ 		sde_crtc->event = crtc->state->event;
+-		spin_unlock_irqrestore(&dev->event_lock, flags);
++		crtc->state->event = NULL;
+ 	}
++	spin_unlock_irqrestore(&dev->event_lock, flags);
+ 
+ 	SDE_ATRACE_END("crtc_commit");
+ 
+diff --git a/msm/sde/sde_crtc.h b/msm/sde/sde_crtc.h
+index e40487d..79779d9 100644
+--- a/msm/sde/sde_crtc.h
++++ b/msm/sde/sde_crtc.h
+@@ -392,6 +392,7 @@ struct sde_crtc {
+ 	struct sde_crtc_mixer mixers[MAX_MIXERS_PER_CRTC];
+ 
+ 	struct drm_pending_vblank_event *event;
++	u32 flip_samples;
+ 	u32 vsync_count;
+ 
+ 	struct msm_property_info property_info;
+@@ -824,6 +825,16 @@ int sde_crtc_register_custom_event(struct sde_kms *kms,
+ enum sde_intf_mode sde_crtc_get_intf_mode(struct drm_crtc *crtc,
+ 		struct drm_crtc_state *cstate);
+ 
++static inline bool sde_crtc_has_flip_vblank(struct drm_crtc *crtc)
++{
++	enum sde_intf_mode mode;
++
++	if (!crtc->state || !crtc->state->active)
++		return false;
++	mode = sde_crtc_get_intf_mode(crtc, crtc->state);
++	return mode == INTF_MODE_CMD || mode == INTF_MODE_VIDEO;
++}
++
+ /**
+  * sde_crtc_get_fps_mode - get frame rate of the given crtc
+  * @crtc: Pointert to crtc
+diff --git a/msm/sde/sde_kms.c b/msm/sde/sde_kms.c
+index c6a1449..3ada8bd 100644
+--- a/msm/sde/sde_kms.c
++++ b/msm/sde/sde_kms.c
+@@ -20,6 +20,7 @@
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+ 
+ #include <drm/drm_crtc.h>
++#include <drm/drm_vblank.h>
+ #include <drm/drm_fixed.h>
+ #include <drm/drm_panel.h>
+ #include <linux/debugfs.h>
+@@ -1337,6 +1338,48 @@ end:
+ 	SDE_ATRACE_END("prepare_commit");
+ }
+ 
++/*
++ * Like upstream MSM, keep vblank accounting on from flush through
++ * completion. DRM's legacy page_flip callback supplies no such reference.
++ * The first and last WAIT_VBLANK queries do not cover the flips in between.
++ */
++static void sde_kms_flip_vblank_get(struct drm_atomic_state *state,
++		struct drm_crtc *crtc)
++{
++	struct msm_kms_state *commit = to_kms_state(state);
++	u32 bit = drm_crtc_mask(crtc);
++	int ret;
++
++	if (!crtc->state->event || (commit->flip_vblank_mask & bit) ||
++			!sde_crtc_has_flip_vblank(crtc))
++		return;
++
++	ret = drm_crtc_vblank_get(crtc);
++	if (ret) {
++		pr_err_ratelimited("HOUJI-FLIP: vblank get failed crtc=%u rc=%d\n",
++				crtc->base.id, ret);
++		return;
++	}
++	commit->flip_vblank_mask |= bit;
++}
++
++static void sde_kms_flip_vblank_put(struct drm_atomic_state *state)
++{
++	struct msm_kms_state *commit = to_kms_state(state);
++	struct drm_crtc_state *old;
++	struct drm_crtc *crtc;
++	int i;
++
++	for_each_old_crtc_in_state(state, crtc, old, i) {
++		u32 bit = drm_crtc_mask(crtc);
++
++		if (!(commit->flip_vblank_mask & bit))
++			continue;
++		commit->flip_vblank_mask &= ~bit;
++		drm_crtc_vblank_put(crtc);
++	}
++}
++
+ static void sde_kms_commit(struct msm_kms *kms,
+ 		struct drm_atomic_state *old_state)
+ {
+@@ -1358,6 +1401,7 @@ static void sde_kms_commit(struct msm_kms *kms,
+ 	for_each_old_crtc_in_state(old_state, crtc, old_crtc_state, i) {
+ 		if (crtc->state->active) {
+ 			SDE_EVT32(DRMID(crtc), old_state);
++			sde_kms_flip_vblank_get(old_state, crtc);
+ 			sde_crtc_commit_kickoff(crtc, old_crtc_state);
+ 		}
+ 	}
+@@ -1617,7 +1661,13 @@ static void sde_kms_complete_commit(struct msm_kms *kms,
+ 	struct sde_vm_ops *vm_ops;
+ 	int i, rc = 0;
+ 
+-	if (!kms || !old_state)
++	if (!old_state)
++		return;
++	/* Both commit tails reach here, including a failed encoder wait.
++	 * Preclose may already have consumed the event. Drop only our refs.
++	 */
++	sde_kms_flip_vblank_put(old_state);
++	if (!kms)
+ 		return;
+ 	sde_kms = to_sde_kms(kms);
+ 

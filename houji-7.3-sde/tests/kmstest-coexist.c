@@ -183,6 +183,10 @@ static int control(int fd, unsigned long req, void *arg)
 		assert(modeset && flips == (snapshots + 1) / 2 * 240);
 		if (++snapshots == 3 && is("rollback"))
 			sequence--;
+		if (is("b26") || is("b26-jitter")) {
+			assert(snapshots <= 2);
+			sequence = snapshots == 1 ? 364 : 605;
+		}
 		((union drm_wait_vblank *)arg)->reply.sequence = sequence;
 		break;
 	case DRM_IOCTL_MODE_PAGE_FLIP: {
@@ -213,7 +217,14 @@ static int event_ready(struct pollfd *p, int ms)
 	if ((flips == 77 && is("forward-timeout")) || (flips == 241 && is("reverse-timeout")))
 		return 0;
 	p->revents = POLLIN;
-	us += flips == 241 && is("late-event") ? 2100000 : virtual_card() ? 16667 : 10000;
+	if (is("b26") || is("b26-jitter")) {
+		us += 8333;
+		if (is("b26-jitter") && flips == 100)
+			us += 7000;
+		if (is("b26-jitter") && flips == 101)
+			us -= 7000;
+	} else
+		us += flips == 241 && is("late-event") ? 2100000 : virtual_card() ? 16667 : 10000;
 	return 1;
 }
 static int event(void *dest)
@@ -226,6 +237,12 @@ static int event(void *dest)
 	};
 	if (is("stale-cookie") && flips == 241)
 		e.user_data = 1;
+	/* One possible placement of the single advance in the B26 summary. */
+	if (is("b26") || is("b26-jitter")) {
+		e.sequence = flips == 1 ? 364 : 365;
+		e.tv_sec = 3;
+		e.tv_usec = flips == 1 ? 0 : 8310;
+	}
 	if (((is("bad-forward") || is("dma-events")) && flips == 89) || (is("bad-reverse") && flips == 411))
 		e.sequence--;
 	pending_flip = 0;

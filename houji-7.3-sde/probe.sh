@@ -36,6 +36,8 @@ HOSTCC=clang python3 "$here/tests/test-prime-vmap.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-import-cpu.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-fences.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-scanout.py" "$s" "$k"
+HOSTCC=clang python3 "$here/tests/test-flip.py" "$s" "$k"
+HOSTCC=clang python3 "$here/tests/test-dumb.py" "$s"
 # -L 只用于校验，指明 phandle 在属性内的准确位置。产物仍按 -@ 编译。
 build_houji_dtbs() {
   local dt flags
