@@ -28,7 +28,6 @@ cp "$here/dts/$board"-{sde.dts,sde.dtsi,kgsl-sde.dts} "$q/"
 # Replay N3 command lists through the patched C before spending time on the module.
 HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dts "$q/sde"
 HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
-HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
 for dt in "$board"-{sde,kgsl-sde}.dtb; do
   grep -Fq "$dt" "$q/Makefile" || printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$dt" >> "$q/Makefile"
 done
@@ -53,7 +52,9 @@ cp "$q/$board"-{sde,kgsl-sde}.dtb "$out/"; echo '设备树编译通过'
 : > "$out/missing-headers.txt"; : > "$out/attempted.txt"; full=; [ -s "$k/Module.symvers" ] && full=1
 for round in $(seq 1 30); do
   log="$out/build-$round.log"; r=0
-  make -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -k -j"$(nproc)" M="$s/msm" KERNEL_SRC="$k" DISPLAY_ROOT="$s" CONFIG_ARCH_PINEAPPLE=y KBUILD_MODPOST_WARN="$([ "$full" ] || echo 1)" CONFIG_DRM_MSM_DP= CONFIG_DRM_MSM_DP_MST= \
+  # 7.3 scripts/Makefile.modpost 默认用 M 搜索源码版本。msm/ 只是子目录，
+  # setlocalversion 需要整个 Git 项目根目录才能获取真实的提交号。
+  make -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -k -j"$(nproc)" M="$s/msm" module_srcpath="$s" KERNEL_SRC="$k" DISPLAY_ROOT="$s" CONFIG_ARCH_PINEAPPLE=y KBUILD_MODPOST_WARN="$([ "$full" ] || echo 1)" CONFIG_DRM_MSM_DP= CONFIG_DRM_MSM_DP_MST= \
     KCFLAGS="-I$here/compat -I$w/mi -I$compat -I$k/drivers/iommu/arm/arm-smmu -I$stub -include $here/compat/sde-compat.h -Wno-error -ferror-limit=0" modules > "$log" 2>&1 || r=$?
   sed -nE 's/^ +CC \[M\] +([^ ]+\.o)$/\1/p' "$log" | sort -u - "$out/attempted.txt" -o "$out/attempted.txt"
   new=$(sed -nE "s/.*fatal error: '([^']+)' file not found.*/\1/p" "$log" | sort -u)
@@ -83,6 +84,12 @@ comm -23 "$w/need" "$w/have" > "$out/external-symbols.txt"; n=$(comm -23 <(sort 
 echo "== 需要内核或其他模块提供的符号 $(wc -l < "$out/external-symbols.txt") 个（见 external-symbols.txt）$([ "$n" = 0 ] || echo "，有 $n 个文件没有编译出来，这份清单不完整")"
 if [ "$full" ]; then
   [ "$r" = 0 ] && [ "$n" = 0 ] && [ ! -s "$out/link-errors.txt" ] && [ ! -s "$out/missing-headers.txt" ] || { echo "::error::显示驱动没有完整通过（make 返回 $r）"; exit 1; }
-  cp "$s/msm/msm_drm.ko" "$out/"; modinfo "$out/msm_drm.ko" | grep -E 'vermagic|depends|import_ns'; echo '显示驱动编译并链接通过'; exit 0
+  cp "$s/msm/msm_drm.ko" "$out/"
+  modinfo "$out/msm_drm.ko" | grep -E 'vermagic|scmversion|depends|import_ns'
+  if grep -qx 'CONFIG_MODULE_SCMVERSION=y' "$k/.config"; then
+    [[ "$(modinfo -F scmversion "$out/msm_drm.ko")" == "g${SDE_COMMIT:0:12}-dirty" ]] || {
+      echo '::error::显示模块没有记录正确的小米源码版本'; exit 1; }
+  fi
+  echo '显示驱动编译并链接通过'; exit 0
 fi
 echo "最后一轮 make 返回 $r。链接未核验：这里没有完整内核的符号表，要用 external-symbols.txt 与主构建的 Module.symvers 核对，上面的 modpost 输出不作数"
