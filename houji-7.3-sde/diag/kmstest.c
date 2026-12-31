@@ -10,6 +10,7 @@
  * from its supervisor requests a reverse pass with the same CRTC and buffers.
  * --dmabuf imports two ordinary qcom,system allocations via DRM PRIME. This
  * exercises cached CPU writes and scanout, without opening a GPU device.
+ * --coexist-prime holds those same two imports across both CPU-drawn passes.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -582,19 +583,20 @@ int main(int argc, char **argv)
 	uint32_t *rows;
 	struct drm_event_vblank last = { 0 };
 	sigset_t command;
-	int coexist = argc == 2 && !strcmp(argv[1], "--coexist");
-	int dmabuf = argc == 2 && !strcmp(argv[1], "--dmabuf");
+	int coexist_prime = argc == 2 && !strcmp(argv[1], "--coexist-prime");
+	int coexist = coexist_prime || (argc == 2 && !strcmp(argv[1], "--coexist"));
+	int dmabuf = coexist_prime || (argc == 2 && !strcmp(argv[1], "--dmabuf"));
 	int fd = -1, n, rc;
 	char name[64], path[32];
 
 #ifdef HOUJI_TEST_VKMS
-	if (!dmabuf) {
+	if (!dmabuf || coexist) {
 		say("usage: kmstest --dmabuf (VKMS CI only)");
 		return 2;
 	}
 #else
 	if (argc != 1 && !coexist && !dmabuf) {
-		say("usage: kmstest [--coexist|--dmabuf]");
+		say("usage: kmstest [--coexist|--dmabuf|--coexist-prime]");
 		return 2;
 	}
 #endif
@@ -737,6 +739,8 @@ int main(int argc, char **argv)
 		imports.rows = rows;
 		if (import_pictures(mode.hdisplay, mode.vdisplay, rows))
 			return 1;
+		if (coexist_prime)
+			say("PRIME two qcom,system framebuffers ready");
 	} else {
 		for (j = 0; j < 2; j++) {
 			make_buffer(fd, &b[j], mode.hdisplay, mode.vdisplay);
@@ -792,11 +796,12 @@ int main(int argc, char **argv)
 	return 0;
 #else
 	/* The driver may run on a timer when the panel is silent: only eyes can tell */
-	if (dmabuf) {
+	if (dmabuf)
 		say("DMABUF CPU writes and DRM events only. No GPU rendering. Check the panel by eye.");
-		say("DMABUF PASSED");
-	} else if (coexist)
+	if (coexist)
 		say("COEXIST PASSED");
+	else if (dmabuf)
+		say("DMABUF PASSED");
 	else
 		say("PASSED: DRM events only. Check panel colours and motion by eye.");
 	for (;;)

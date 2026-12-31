@@ -73,7 +73,8 @@ union drm_wait_vblank { struct { uint32_t type; } request; struct { uint32_t seq
 static uint32_t image[2][400][65], sequence = UINT32_MAX - 241;
 static int opened, allocated, modeset, snapshots, flips, waiting;
 static uint64_t us;
-static int is(const char *name) { return !strcmp(getenv("SCENARIO"), name); }
+static int prime_case(void) { return !strncmp(getenv("SCENARIO"), "prime-", 6); }
+static int is(const char *name) { return !strcmp(getenv("SCENARIO") + (prime_case() ? 6 : 0), name); }
 static int virtual_card(void) { return !strncmp(getenv("SCENARIO"), "dma-vkms", 8); }
 #include "kmstest-dmabuf.h"
 static int device(const char *path, int flags)
@@ -83,6 +84,12 @@ static int device(const char *path, int flags)
 	if (opened && !strncmp(path, "/dev/dri/card", 13))
 		return -1;
 	assert(!strcmp(path, "/dev/dri/card0") && ++opened == 1);
+#ifdef __linux__
+	if (prime_case()) {
+		sigset_t mask;
+		assert(!sigprocmask(SIG_BLOCK, NULL, &mask) && sigismember(&mask, SIGUSR1) == 1);
+	}
+#endif
 	if (dma_case())
 		assert(!atexit(check_cleanup));
 	return 9;
@@ -91,7 +98,7 @@ static int device(const char *path, int flags)
 static void picture(int n)
 {
 	if (dma_case()) {
-		dma_picture(n & 1, n);
+		dma_picture(n & 1, n > 240 ? 480 - n : n);
 		return;
 	}
 	/* Width 64, height 400: the marker moves exactly one row per flip. */
@@ -259,13 +266,19 @@ static int wait_command(const sigset_t *set, const struct timespec *ts)
 {
 	assert(sigismember(set, SIGUSR1) && snapshots == 2 && flips == 240);
 	picture(240);
+	if (prime_case()) {
+		assert(!heap_open && !pending_flip && !card_closed);
+		for (int i = 0; i < 2; i++)
+			assert(external[i].fd && external[i].gem && external[i].fb && external[i].ends == 121);
+		dma_picture(1, 239);
+	}
 	assert(ts->tv_sec == 180 - 30 * waiting && !ts->tv_nsec);
 	waiting++;
 #ifdef __linux__
 	if (is("live"))
 		return sigtimedwait(set, NULL, ts);
 #endif
-	if (is("timeout")) {
+	if (is("timeout") || is("cleanup")) {
 		us += 180000000;
 		errno = EAGAIN;
 		return -1;
@@ -283,8 +296,10 @@ static void held(void)
 {
 	assert(opened == 1 && allocated == 2 && modeset == 1);
 	if (dma_case()) {
-		assert(flips == 240 && snapshots == 2 && !waiting && !pending_flip);
-		assert(external[0].ends == 121 && external[1].ends == 121);
+		int rounds = prime_case() ? 2 : 1;
+		assert(flips == 240 * rounds && snapshots == 2 * rounds && !pending_flip);
+		assert(waiting == (prime_case() ? (is("interrupt") ? 2 : 1) : 0));
+		assert(external[0].ends == 1 + 120 * rounds && external[1].ends == 1 + 120 * rounds);
 		assert(external[0].fb && external[1].fb && !heap_open);
 		picture(flips);
 		exit(0);

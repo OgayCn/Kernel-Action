@@ -2,7 +2,7 @@
 
 使用 Google [android18-7.3-lts 的 7.3.6 源码](https://android.googlesource.com/kernel/common/+/eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7/)，基线和工具链版本见 [PINS.env](PINS.env)。
 
-**2026-12-30，7.3.6 首次在小米 14 真机启动**（N3 屏、OS4.0.2.0）。上游显示驱动能点亮文字界面，UFS 可读。[B25 真机反馈](https://github.com/OgayCn/Kernel-Action/issues/9#issuecomment-8253974996)确认切换到小米 SDE 后可见彩条和移动白线，240 次翻页完成，当次报告未见内核 WARNING 或 panic。照片显示部分颜色异常，白线移动时有撕裂感。颜色、帧节奏、HyperOS 原生合成与日常功能需要分别验证。已知缺项见 [DEFERRED.md](DEFERRED.md)。
+**2026-12-30，7.3.6 首次在小米 14 真机启动**（N3 屏、OS4.0.2.0）。上游显示驱动能点亮文字界面，UFS 可读。[B25](https://github.com/OgayCn/Kernel-Action/issues/9#issuecomment-8253974996) 首次确认切换到小米 SDE 后可见彩条和移动白线。[B26](https://github.com/OgayCn/Kernel-Action/issues/9#issuecomment-8254974216) 的 RGB 诊断模式已显示正确的八条颜色，240 次翻页用时 2 秒，但相邻事件序号重复 238 次，白线附近有碎段，计时检查失败后关屏。HyperOS 原生合成和日常功能仍需分别验证。已知缺项见 [DEFERRED.md](DEFERRED.md)。
 
 编译时对照 Google 的 `gki_defconfig` 与 [机型配置](houji.config)。日志会列出显式差异，包括把 `CFG80211`、`MAC80211` 和 `RFKILL` 从模块改为内建。配置检查无法验证真机功能。6.1 的厂商模块需要逐项核对接口，并针对当前内核重新编译。
 
@@ -18,6 +18,8 @@
 * 独立点屏测试按键后 5 分钟还没有重新出盘，请按下方说明恢复。先检查日志和照片中的隐私信息，原始日志只通过私有渠道提供。
 
 ### 显示与 GPU 联合测试
+
+本分支的联合模式从 `qcom,system` 分配两块线性图像缓冲，经 DRM PRIME 导入，CPU 在每次写入前后同步缓存。首轮 240 次翻页和时序检查都通过后，才加载 KGSL。两轮复用同一对缓冲区，检查 GPU 启停前后的显示是否正常。画面由 CPU 绘制，不能据此认定 GPU 已渲染到屏幕或 HyperOS 已接入显示驱动。
 
 只在 [#9](https://github.com/OgayCn/Kernel-Action/issues/9) 明确指定联合测试时使用。文件名仍以 `DISPLAY-DIAG.zip` 结尾，内层包另含 `fw.sha256`，安装时从本机读取并核对 GPU 固件。固件校验失败请停止，不要替换文件。开机和恢复流程与独立点屏相同。
 

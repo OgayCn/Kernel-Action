@@ -20,6 +20,11 @@ cases = {
     "kms_exit": "kmstest exited",
     "kms_wait": "coexist READY HANGS",
     "kms_dupe": "inconsistent kmstest log",
+    "prime_missing": "coexist PRIME sequence FAILED",
+    "prime_one": "coexist PRIME sequence FAILED",
+    "prime_dupe": "coexist PRIME sequence FAILED",
+    "prime_pitch": "coexist PRIME sequence FAILED",
+    "prime_order": "coexist PRIME sequence FAILED",
     "kms_lost": "KMS lost before open",
     "insmod_error": "coexist insmod returned 2",
     "insmod_hang": "coexist insmod HANGS",
@@ -86,6 +91,27 @@ kill() {
                 kms_wait:*) return 0;;
             esac
             if [ "$stage" = first ]; then
+                {
+                    echo "KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384"
+                    for j in 5 8; do
+                        echo "KMS-TEST: $j DMABUF allocate"
+                        if [ "$name" != prime_one ] || [ "$j" = 5 ]; then
+                            echo "KMS-TEST: $((j+1)) DMABUF import PRIME"
+                        fi
+                        echo "KMS-TEST: $((j+2)) DMABUF add linear framebuffer"
+                    done
+                    msg="KMS-TEST: PRIME two qcom,system framebuffers ready"
+                    case "$name" in
+                        prime_missing|prime_order) :;;
+                        prime_dupe) echo "$msg"; echo "$msg";;
+                        *) echo "$msg";;
+                    esac
+                    pitch=4800
+                    [ "$name" != prime_pitch ] || pitch=4864
+                    echo "KMS-TEST: XR24 pitch=$pitch,$pitch bars: white yellow cyan green magenta red blue dark-grey"
+                    [ "$name" != prime_order ] || echo "$msg"
+                    echo "KMS-TEST: SETCRTC returned, panel output still needs visual confirmation"
+                } >>"$G"
                 echo "KMS-TEST: COEXIST FORWARD" >>"$G"
                 echo "KMS-TEST: 240 flips in 2.00 s, vblank counter moved by 240" >>"$G"
                 echo "KMS-TEST: COEXIST READY" >>"$G"
@@ -148,7 +174,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (soc / "gmu@3d6a000/status").write_bytes(b"disabled\0")
     (soc / "qcom,kgsl-3d0@3d00000/compatible").write_bytes(b"qcom,adreno-gpu-gen7-9-1\0qcom,kgsl-3d0\0")
     (root / "houji/fw.sha256").write_bytes((hashlib.sha256(b"test").hexdigest() + "  synthetic\n").encode())
-    (root / "houji/kmstest").write_bytes(b'#!/bin/sh\n[ "$1" = --coexist ] || echo "KMS-TEST: args FAILED"\n')
+    (root / "houji/kmstest").write_bytes(b'#!/bin/sh\n[ "$1" = --coexist-prime ] || echo "KMS-TEST: args FAILED"\n')
     (root / "houji/kmstest").chmod(0o755)
     (root / "test.sh").write_bytes(harness.encode())
     result = subprocess.run([shell, "test.sh", *cases], cwd=root, text=True, capture_output=True,
@@ -163,7 +189,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert cases[case] in output and (rc == "0") == (case == "success"), (case, rc, output)
         if case != "success":
             assert "coexist reverse complete" not in output, (case, output)
-        if case in {"review", "bad_fw", "existing_kgsl", "wrong_board", "kms_exit", "kms_wait", "kms_dupe"}:
+        if case.startswith("prime_") or case in {"review", "bad_fw", "existing_kgsl", "wrong_board", "kms_exit", "kms_wait", "kms_dupe"}:
             assert "loading msm_kgsl" not in output
     assert seen == list(cases)
     print(f"PASS {len(seen)} combined KMS and KGSL shell replays")

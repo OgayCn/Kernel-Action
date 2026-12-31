@@ -35,7 +35,7 @@ gpu_selftest() {
     display_selftest
     [ "$model" = linux,dummy-virt ] || return
     local rc=0
-    HOUJI_QEMU_STDOUT_ONLY=1 "$H/kmstest" --coexist || rc=$?
+    HOUJI_QEMU_STDOUT_ONLY=1 "$H/kmstest" --coexist-prime || rc=$?
     echo "HOUJI-INIT: coexist no display returns $rc firmware $fw state $gpu"
 }
 
@@ -97,31 +97,41 @@ coexist_gpu() {
     grep -Fxq 'KGSL-TEST: close device: ok' "$G" || { mark "coexist no close record FAILED"; return 1; }
 }
 
+# The first round must have used two imported, linear N3 framebuffers
+# before we do anything with KGSL. Revalidate the full log after phase 2.
 coexist_series() {
-    awk '
+    awk -v expected="$1" '
         function step(i) { if (i != ++n) bad++ }
-        /^KMS-TEST: COEXIST FORWARD$/ { step(1) }
-        /^KMS-TEST: 240 flips in / { step(n == 1 ? 2 : 6) }
-        /^KMS-TEST: COEXIST READY$/ { step(3) }
-        /^KGSL-TEST: close device: ok$/ { step(4) }
-        /^KMS-TEST: COEXIST REVERSE$/ { step(5) }
-        /^KMS-TEST: COEXIST PASSED$/ { step(7) }
-        END { exit (n != 7 || bad) }
+        /^KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384$/ { step(1) }
+        /^KMS-TEST: [0-9]+ DMABUF allocate$/ { step(n == 1 ? 2 : 5) }
+        /^KMS-TEST: [0-9]+ DMABUF import PRIME$/ { step(n == 2 ? 3 : 6) }
+        /^KMS-TEST: [0-9]+ DMABUF add linear framebuffer$/ { step(n == 3 ? 4 : 7) }
+        /^KMS-TEST: PRIME two qcom,system framebuffers ready$/ { step(8) }
+        /^KMS-TEST: XR24 pitch=4800,4800 bars: / { step(9) }
+        /^KMS-TEST: SETCRTC returned,/ { step(10) }
+        /^KMS-TEST: COEXIST FORWARD$/ { step(11) }
+        /^KMS-TEST: 240 flips in / { step(n == 11 ? 12 : 16) }
+        /^KMS-TEST: COEXIST READY$/ { step(13) }
+        /^KGSL-TEST: close device: ok$/ { step(14) }
+        /^KMS-TEST: COEXIST REVERSE$/ { step(15) }
+        /^KMS-TEST: COEXIST PASSED$/ { step(17) }
+        END { exit (n != expected || bad) }
     ' "$G"
 }
 
 coexist_rounds() {
     local kms_pid
-    mark "coexist KMS start"
-    "$H/kmstest" --coexist >>"$G" 2>&1 & kms_pid=$!
+    mark "coexist KMS start PRIME"
+    "$H/kmstest" --coexist-prime >>"$G" 2>&1 & kms_pid=$!
     coexist_wait READY || return 1
+    coexist_series 13 || { mark "coexist PRIME sequence FAILED"; return 1; }
     mark "coexist forward complete"
     coexist_gpu || return 1
     if grep -Fxq 'KMS-TEST: COEXIST REVERSE' "$G" || ! kill -USR1 "$kms_pid" 2>/dev/null; then
         mark "coexist resume failed"; return 1
     fi
     coexist_wait PASSED || return 1
-    coexist_series || { mark "coexist sequence FAILED"; return 1; }
+    coexist_series 17 || { mark "coexist sequence FAILED"; return 1; }
     mark "coexist reverse complete"
 }
 display_test() {

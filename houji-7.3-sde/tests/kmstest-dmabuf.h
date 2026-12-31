@@ -15,7 +15,7 @@ static struct imported {
 	int fd, sync, ends, gem, fb, writes;
 } external[2];
 static int heap_open, card_closed, pending_flip, retries;
-static int dma_case(void) { return !strncmp(getenv("SCENARIO"), "dma-", 4); }
+static int dma_case(void) { return prime_case() || !strncmp(getenv("SCENARIO"), "dma-", 4); }
 static int fail_io(void) { errno = EIO; return -1; }
 static long page_bytes(void) { return is("dma-page") ? -1 : is("dma-16k") ? 16384 : 4096; }
 static size_t length(void)
@@ -51,8 +51,10 @@ static int mock_close(int fd)
 	if (fd == 8) {
 		assert(heap_open);
 		heap_open = 0;
+		if (is("heap-close"))
+			return fail_io();
 	} else if (fd == 9) {
-		assert(++card_closed == 1);
+		assert(++card_closed == 1 && !external[0].fd && !external[1].fd && !heap_open);
 	} else {
 		struct imported *b = &external[slot(fd)];
 		assert(b->fd && !b->map && !b->sync && !b->gem && !b->fb);
@@ -130,6 +132,8 @@ static int dma_control(int fd, unsigned long req, void *arg)
 		int end = flags == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 		assert(end || flags == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE));
 		assert(b->map && b->sync == end && !pending_flip);
+		if (modeset)
+			assert(slot(fd) != (flips & 1) && b->ends == 1 + flips / 2);
 		if (modeset && is("dma-retry") && retries < 2 && retries == end) {
 			retries++;
 			errno = end ? EAGAIN : EINTR;
@@ -141,14 +145,20 @@ static int dma_control(int fd, unsigned long req, void *arg)
 			return -1;
 		}
 		if (!end) {
-			if ((is("dma-start") && slot(fd)) || (is("dma-update-start") && modeset))
+			if ((is("dma-start") && slot(fd)) || (is("dma-update-start") && modeset) ||
+			    (is("reverse-start") && flips == 240))
 				return fail_io();
 			b->sync = 1;
 			b->writes = 0;
 		} else {
-			assert(b->writes > 0 && (modeset ? b->writes <= 48 : b->writes >= 2670));
+			/* Flip 241 reuses picture 239 unchanged. It still needs a sync pair. */
+			if (prime_case() && flips == 240)
+				assert(!b->writes);
+			else
+				assert(b->writes > 0 && (modeset ? b->writes <= 48 : b->writes >= 2670));
 			b->sync = 0;
-			if ((is("dma-end") && slot(fd)) || (is("dma-update-end") && modeset))
+			if ((is("dma-end") && slot(fd)) || (is("dma-update-end") && modeset) ||
+			    (is("reverse-end") && flips == 479))
 				return fail_io();
 			b->ends++;
 		}
@@ -190,7 +200,10 @@ static int dma_control(int fd, unsigned long req, void *arg)
 	case DRM_IOCTL_MODE_RMFB: {
 		unsigned i = *(uint32_t *)arg - 1;
 		assert(fd == 9 && i < 2 && external[i].fb);
+		assert(i || !external[1].fd);
 		external[i].fb = 0;
+		if (i && is("cleanup"))
+			return fail_io();
 		break;
 	}
 	case DRM_IOCTL_GEM_CLOSE: {

@@ -39,6 +39,7 @@ with tempfile.TemporaryDirectory() as tmp:
         want = {"exclusive": 2, "timeout": 124}.get(case, int(bool(failure)))
         assert not p.stderr and p.returncode == want, (case, p.returncode, p.stderr, log)
         assert "KMS-TEST: PASSED" not in log and "COEXIST" not in log
+        assert "KMS-TEST: PRIME " not in log
         if failure:
             assert "PASSED" not in log and failure in log, (case, log)
         else:
@@ -58,12 +59,17 @@ with tempfile.TemporaryDirectory() as tmp:
         (virtual, "vkms-switch", ["--dmabuf"], 1, "no connected virtual output FAILED"),
         (virtual, "vkms", [], 2, "usage: kmstest --dmabuf"),
         (virtual, "vkms", ["--coexist"], 2, "usage: kmstest --dmabuf"),
+        (virtual, "vkms", ["--coexist-prime"], 2, "usage: kmstest --dmabuf"),
+        (exe, "normal", ["--coexist-prime", "--dmabuf"], 2, "usage: kmstest"),
+        (exe, "normal", ["--coexist", "--coexist-prime"], 2, "usage: kmstest"),
+        (exe, "normal", ["--coexist-prime", "--coexist-prime"], 2, "usage: kmstest"),
         (virtual, "vkms-rmfb", ["--dmabuf"], 1, "VKMS cleanup FAILED"),
         (virtual, "vkms", ["--dmabuf"], 0, "240 flips in 4.00 s"),
     ]:
         env = dict(os.environ, SCENARIO="dma-" + case, HOUJI_QEMU_STDOUT_ONLY="1")
         p = subprocess.run([str(binary), *args], env=env, text=True, capture_output=True, timeout=10)
         assert not p.stderr and p.returncode == code and message in p.stdout, (case, p)
+        assert "KMS-TEST: PRIME " not in p.stdout and "COEXIST" not in p.stdout
         assert ("DMABUF PASSED" in p.stdout) == (code == 0)
         if code == 0:
             check = runpy.run_path(str(tests.parents[1] / "houji-7.3/ci/check-vkms.py"))["check"]

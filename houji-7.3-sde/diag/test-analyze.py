@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from analyze import analyze, signals
+from analyze import analyze, cadence, signals
 
 PROTECTION = "write protection: read-only disks 6, rejected commands 0\n"
 BEGIN = """HOUJI-SDE: display test START
@@ -37,6 +37,18 @@ TIMING = """KMS-TEST: marker row update us mean=29.1 max=79.8 final_y=2570 heigh
 KMS-TEST: DRM sequence first=4294967280 last=228 delta 0=0 1=236 2=2 3=0 4+=1 back=0 outside=0 extra_vblanks=5
 KMS-TEST: DRM intervals us n=239 mean=8511.2 min=8221 p50=8333 p95=8391 max=33327 bad_time=0
 """
+EVENT = ("KMS-TEST: event counters start=4294967279 end=235 first_change_flip=2 last_change_flip=240 "
+         "same_seq_time=0 receipt_us n=239 min=7600 p50=8300 p95=8625 max=33000\n")
+SECOND = EVENT.replace("4294967279 end=235", "299 end=552").replace("8625", "8750")
+SAMPLE = "HOUJI-FLIP: crtc=50 n=60 cached=43 refreshed=44\n"
+
+
+def measured(rows):
+    return (rows.replace("KMS-TEST: DRM sequence first=429", EVENT + "KMS-TEST: DRM sequence first=429")
+            .replace("KMS-TEST: DRM sequence first=300", SECOND + "KMS-TEST: DRM sequence first=300"))
+
+
+ROUND = BEGIN + END.replace("KMS-TEST: PASSED:", measured(TIMING) + "KMS-TEST: PASSED:")
 
 
 COMBINED = "KMS events PASSED before and after KGSL open, check both phases by eye"
@@ -80,6 +92,31 @@ def combined(rows=BOTH, off=OFF, boot=BOOT):
 
 
 class TestDisplay(unittest.TestCase):
+    def test_combined_prime(self):
+        prefix = """KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384
+KMS-TEST: 5 DMABUF allocate
+KMS-TEST: 6 DMABUF import PRIME
+KMS-TEST: 7 DMABUF add linear framebuffer
+KMS-TEST: 8 DMABUF allocate
+KMS-TEST: 9 DMABUF import PRIME
+KMS-TEST: 10 DMABUF add linear framebuffer
+KMS-TEST: PRIME two qcom,system framebuffers ready
+"""
+        end = "KMS-TEST: DMABUF CPU writes and DRM events only. No GPU rendering. Check the panel by eye.\n"
+        rows = (BOTH.replace("coexist KMS start", "coexist KMS start PRIME")
+                .replace("KMS-TEST: XR24", prefix + "KMS-TEST: XR24")
+                .replace("KMS-TEST: COEXIST PASSED", end + "KMS-TEST: COEXIST PASSED"))
+        self.assertNotEqual(signals(combined(rows))["stage"], "coexist_events_only")
+        report = measured(rows)
+        result = analyze(self.export(combined(report), BOTH_DONE))
+        self.assertEqual(result["stage"], "coexist_events_only")
+        self.assertEqual(result["coexist"]["prime"],
+                         dict(sequence_verified=True, gpu_rendering="unverified"))
+        for item in prefix.splitlines(keepends=True) + [end, "HOUJI-SDE: coexist KMS start PRIME\n", "4800,4800"]:
+            for replacement in ("", item * 2):
+                bad = report.replace(item, replacement, 1)
+                self.assertNotEqual(signals(combined(bad))["stage"], "coexist_events_only", item)
+
     def test_combined_two_distinct_passes(self):
         s = analyze(self.export(combined(), BOTH_DONE))
         self.assertEqual((s["stage"], s["visual"], s["trace_checks"]), ("coexist_events_only", "unverified", []))
@@ -173,6 +210,79 @@ class TestDisplay(unittest.TestCase):
             TIMING + REPORT + TIMING.replace("p50=8333", "p50=8334"))["trace_checks"])
         self.assertIn("incomplete_cadence", signals(REPORT + TIMING + TIMING)["trace_checks"])
         self.assertIn("invalid_cadence", signals(REPORT.replace("252", "240") + TIMING)["trace_checks"])
+
+    def test_event_stats_single_and_standalone(self):
+        self.assertNotIn("event_counters", signals(REPORT + TIMING)["cadence"])
+        s = analyze(self.export(PROTECTION + ROUND + "=== dmesg\n" + TRACE + SAMPLE + ROUND))
+        self.assertEqual((s["stage"], s["visual"]), ("kms_events_only", "unverified"))
+        counters = s["cadence"]["event_counters"]
+        self.assertEqual(counters, dict(start=4294967279, end=235, first=4294967280, last=228,
+                                        first_change_flip=2, last_change_flip=240, same_seq_time=0,
+                                        receipt_us=dict(n=239, min=7600, p50=8300, p95=8625, max=33000)))
+        # Same one-source interface used by the VKMS serial checker.
+        self.assertEqual(cadence(ROUND.replace("\n", "\r\n"), "", 252), (s["cadence"], None))
+        jitter = signals(PROTECTION + "=== dmesg\n" + TRACE + ROUND.replace("max=33000", "max=90000"))
+        self.assertEqual((jitter["stage"], jitter["visual"]), ("kms_events_only", "unverified"))
+
+    def test_missing_and_conflicting_event_stats(self):
+        legacy = ROUND.replace(EVENT, "")
+        kernel = "=== dmesg\n" + TRACE + ROUND
+        for broken in (legacy, ROUND.replace(EVENT, EVENT * 2), ROUND.replace(EVENT, "") + EVENT,
+                       ROUND.replace(EVENT, EVENT[:-8] + "\n"), ROUND.replace("p95=8625", "p95=8626"),
+                       ROUND.replace("max=33000", "max=33000 PRIVATE_MARKER")):
+            s = signals(broken + kernel)
+            self.assertEqual(s["stage"], UNCERTAIN)
+            self.assertNotIn("PRIVATE_MARKER", json.dumps(s))
+        self.assertEqual(signals("=== dmesg\n" + TRACE + SAMPLE + legacy)["stage"], UNCERTAIN)
+        for old, new in [("start=4294967279", "start=4294967296"), ("end=235", "end=236"),
+                         ("4294967279 end=235", "4294967281 end=237"),
+                         ("4294967279 end=235", "4294967271 end=227"),
+                         ("first_change_flip=2", "first_change_flip=3"), ("flip=240", "flip=239"),
+                         ("same_seq_time=0", "same_seq_time=1"), ("receipt_us n=239", "receipt_us n=238"),
+                         ("min=7600", "min=8301"), ("p95=8625", "p95=8299"), ("max=33000", "max=8624"),
+                         ("max=33000", "max=900000"), ("min=7600", "min=-1"), ("end=235", "end=" + "9"*5000)]:
+            with self.subTest(field=old):
+                self.assertEqual(signals(kernel.replace(old, new))["stage"], UNCERTAIN)
+
+    def test_stale_event_metadata(self):
+        row = (EVENT.replace("4294967279 end=235", "364 end=605").replace("last_change_flip=240", "last_change_flip=2")
+               .replace("same_seq_time=0", "same_seq_time=238"))
+        log = BEGIN + END.splitlines()[0].replace("252", "241") + "\n" + TIMING.splitlines()[0] + "\n" + row
+        log += """KMS-TEST: DRM sequence first=364 last=365 delta 0=238 1=1 2=0 3=0 4+=0 back=0 outside=0 extra_vblanks=0
+KMS-TEST: DRM intervals us n=1 mean=8310.0 min=8310 p50=8310 p95=8310 max=8310 bad_time=238
+KMS-TEST: DRM sequence or timestamp check FAILED
+HOUJI-SDE: display test FAILED
+"""
+        s = signals(log)
+        self.assertEqual((s["stage"], s["visual"]), ("output_error", "unverified"))
+        self.assertIn("invalid_cadence", s["trace_checks"])
+        self.assertEqual(s["cadence"]["event_counters"]["same_seq_time"], 238)
+        self.assertIn("invalid_event_counters", signals(log.replace("bad_time=238", "bad_time=237"))["trace_checks"])
+        frozen = (log.replace("last=365 delta 0=238 1=1", "last=364 delta 0=239 1=0")
+                  .replace("change_flip=2", "change_flip=0").replace("same_seq_time=238", "same_seq_time=239")
+                  .replace("us n=1 mean=8310.0 min=8310 p50=8310 p95=8310 max=8310 bad_time=238",
+                           "unavailable, bad_time=239"))
+        s = signals(frozen)
+        self.assertEqual(s["stage"], "output_error")
+        self.assertIsNone(s["cadence"]["mean_us"])
+        self.assertEqual(s["cadence"]["event_counters"]["same_seq_time"], 239)
+
+    def test_two_event_windows(self):
+        rows = measured(BOTH)
+        report = combined(rows)
+        s = analyze(self.export(report, BOTH_DONE))
+        self.assertEqual((s["stage"], s["visual"]), ("coexist_events_only", "unverified"))
+        for key, p95 in (("forward", 8625), ("reverse", 8750)):
+            counters = s["coexist"][key]["cadence"]["event_counters"]
+            self.assertEqual(counters["receipt_us"]["p95"], p95)
+        self.assertEqual(signals(report.replace("p95=8750", "p95=8751", 1))["stage"],
+                         "multiple_or_conflicting_reports")
+        for bad in (rows.replace(EVENT, ""), rows.replace(SECOND, ""), rows.replace(SECOND, EVENT),
+                    rows.replace(EVENT, EVENT * 2), rows + SECOND, rows.replace("end=552", "end=553")):
+            self.assertNotEqual(signals(combined(bad))["stage"], "coexist_events_only")
+        rollback = rows.replace("299 end=552", "234 end=487").replace("300 last=544", "235 last=479")
+        self.assertIn("coexist_counter_discontinuity", signals(combined(rollback))["trace_checks"])
+        self.assertEqual(signals(report + "HOUJI-FLIP: vblank get failed")["stage"], "output_error")
 
     def test_retained_and_collapsed_bus(self):
         evidence = """HOUJI-MSM: first-transfer done=1 int=2 ctrl=0x1f5 status=0 fifo=0

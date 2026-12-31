@@ -59,6 +59,11 @@ VBIF = re.compile(
     + r"req=(0x[\da-f]{1,8}|0) ack=(0x[\da-f]{1,8}|0) clk=(0x[\da-f]{1,8}|0) rc=(-?\d{1,6})\b"
 )
 FLIPS = re.compile(r"KMS-TEST: (\d{1,9}) flips in (\d{1,6}\.\d{1,3}) s, vblank counter moved by (-?\d{1,10})\b")
+EVENT = re.compile(
+    r"KMS-TEST: event counters start=([0-9]{1,10}) end=([0-9]{1,10}) "
+    r"first_change_flip=([0-9]{1,3}) last_change_flip=([0-9]{1,3}) same_seq_time=([0-9]{1,3}) "
+    r"receipt_us n=([0-9]{1,3}) min=([0-9]{1,20}) p50=([0-9]{1,20}) "
+    r"p95=([0-9]{1,20}) max=([0-9]{1,20})\r?$", re.M)
 CARD = re.compile(r"KMS-TEST: /dev/dri/card[0-9]+ is msm_drm\b")
 START = "display test START"
 RELEASED = "upstream display driver released the hardware"
@@ -138,11 +143,48 @@ def trace_records(dmesg):
     return records, sorted(checks)
 
 
+def has_event_stats(*sources):
+    # B28 also introduced the in-kernel sample. Do not treat a damaged
+    # new report as legacy just because its userspace summary is missing.
+    return any(re.search(r"KMS-TEST: event|first_change_flip=|receipt_us n=|HOUJI-FLIP: crtc=", s)
+               for s in sources)
+
+
+def event_stats(row, elapsed, moved, first, last, zero, bad):
+    """Userspace receipt gaps include drawing and scheduling, not just scanout."""
+    start, end, a, b, same, n, low, p50, p95, high = map(int, row)
+    # Changes are numbered by the later flip of each adjacent pair, starting at 2.
+    changes = 239 - zero
+    positions = ((a == b == 0) if changes == 0 else
+                 (2 <= a <= b <= 240 and 1 <= changes <= b - a + 1 and (a == b) == (changes == 1)))
+    # Lower bound on the sum of 239 sorted gaps from the printed order statistics
+    # at indices 0, 119, 227 and 238. Allow 5 ms for elapsed and 0.5 us per gap.
+    minimum_us = 119 * low + 108 * p50 + 11 * p95 + high
+    if not (max(start, first, last, end) < 2**32 and (end - start) % 2**32 == moved
+            and (first - start) % 2**32 + (last - first) % 2**32 + (end - last) % 2**32 == moved
+            and positions and same <= min(zero, bad) and n == 239 and low <= p50 <= p95 <= high
+            and minimum_us <= round(float(elapsed) * 1e6) + 5000 + 120):
+        return None
+    return dict(start=start, end=end, first=first, last=last, first_change_flip=a, last_change_flip=b,
+                same_seq_time=same, receipt_us=dict(n=n, min=low, p50=p50, p95=p95, max=high))
+
+
 def cadence(pre, dmesg, moved):
     """Keep one copy of each complete kmstest summary. Never join split reports."""
     rows = []
+    measured = has_event_stats(pre, dmesg)
     for section in (pre, dmesg):
-        if not re.search(r"KMS-TEST: (?:XR24 pitch|marker row|DRM sequence|DRM intervals)", section):
+        event = elapsed = None
+        if measured:
+            if "KMS-TEST:" not in section:
+                continue  # A standalone QEMU transcript has just one source.
+            markers = re.findall(r"KMS-TEST: ([0-9]+ flips|marker row|event|DRM sequence first|DRM intervals)", section)
+            flips, sample = FLIPS.search(section), EVENT.search(section)
+            if (markers != ["240 flips", "marker row", "event", "DRM sequence first", "DRM intervals"]
+                    or not flips or not sample or int(flips[3]) != moved):
+                return None, "incomplete_cadence"
+            event, elapsed = sample.groups(), flips[2]
+        elif not re.search(r"KMS-TEST: (?:XR24 pitch|marker row|DRM sequence|DRM intervals)", section):
             continue  # Older clients do not report event timing.
         seq = re.findall(
             r"KMS-TEST: DRM sequence first=(\d+) last=(\d+) delta 0=(\d+) 1=(\d+) 2=(\d+) 3=(\d+) "
@@ -150,23 +192,34 @@ def cadence(pre, dmesg, moved):
         times = re.findall(
             r"KMS-TEST: DRM intervals us n=(\d+) mean=(\d+\.\d) min=(\d+) p50=(\d+) p95=(\d+) "
             r"max=(\d+) bad_time=(\d+)\b", section)
+        if measured and not times:
+            # A frozen event clock can leave zero usable DRM intervals.
+            times = [("0", "0", "0", "0", "0", "0", bad) for bad in re.findall(
+                r"KMS-TEST: DRM intervals unavailable, bad_time=([0-9]{1,3})\r?$", section, re.M)]
         draw = re.findall(
             r"KMS-TEST: marker row update us mean=(\d+\.\d) max=(\d+\.\d) final_y=(\d+) height=(\d+)\b", section)
         if not (len(seq) == len(times) == len(draw) == 1) or any(
                 len(field) > 20 for match in (seq, times, draw) for field in match[0]):
             return None, "incomplete_cadence"
-        rows.append((seq[0], times[0], draw[0]))
+        rows.append((seq[0], times[0], draw[0], event, elapsed))
     if not rows:
         return None, None
     if len(set(rows)) != 1:
         return None, "conflicting_cadence"
-    seq, times, draw = rows[0]
+    seq, times, draw, event, elapsed = rows[0]
     first, last, zero, one, two, three, more, back, outside, extra = map(int, seq)
     n, mean, low, p50, p95, high, bad = [float(t) if "." in t else int(t) for t in times]
     draw_mean, draw_max = map(float, draw[:2])
     result = dict(gaps=[zero, one, two, three, more], extra_vblanks=extra, backwards=back,
                   outside=outside, bad_time=bad, intervals=n, mean_us=mean, min_us=low,
                   p50_us=p50, p95_us=p95, max_us=high, draw_mean_us=draw_mean, draw_max_us=draw_max)
+    if event:
+        if not n:
+            result.update(mean_us=None, min_us=None, p50_us=None, p95_us=None, max_us=None)
+        stats = event_stats(event, elapsed, moved, first, last, zero, bad)
+        if not stats:
+            return result, "invalid_event_counters"
+        result["event_counters"] = stats
     # Adjacent completions exclude vblanks before the first and after the last.
     valid = (n == one + two + three + more == 239 and not (zero or back or outside or bad)
              and first < 2**32 and last < 2**32 and (last - first) % 2**32 == n + extra
@@ -200,20 +253,38 @@ def coexist(pre, dmesg, checks, counts):
     pattern = (r"(?:^== [0-9.]+ |HOUJI-SDE: )((?:display test START|upstream display driver released|"
                r"insmod returned |coexist |KMS events PASSED).*)|"
                r"(KMS-TEST: (?:/dev/dri/card\d+ is msm_drm|COEXIST |\d+ flips |marker row |"
-               r"DRM sequence |DRM intervals |XR24 pitch=|SETCRTC returned|PASSED:).*|KGSL-TEST: .*)")
+               r"event|DRM sequence |DRM intervals |XR24 pitch=|SETCRTC returned|PASSED:|"
+               r"PRIME |(?:\d+ )?DMABUF ).*|KGSL-TEST: .*)")
     copies = [[a or b for a, b in re.findall(pattern, s, re.M)] for s in sources]
     phase = [FLIPS.pattern, r"KMS-TEST: marker row .*", r"KMS-TEST: DRM sequence .*",
              r"KMS-TEST: DRM intervals .*"]
+    if has_event_stats(*sources):
+        phase.insert(2, EVENT.pattern)
+    prime = any("coexist KMS start PRIME" in s or "KMS-TEST: PRIME " in s
+                or "KMS-TEST: DMABUF " in s for s in sources)
+    buffers = []
+    drawing = []
+    pitch = r"\d+,\d+"
+    if prime:
+        pitch = "4800,4800"
+        sequence = [r"KMS-TEST: \d+ DMABUF " + op for op in
+                    ("allocate", "import PRIME", "add linear framebuffer")]
+        buffers = ["KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384",
+                   *sequence, *sequence, "KMS-TEST: PRIME two qcom,system framebuffers ready"]
+        drawing = [re.escape("KMS-TEST: DMABUF CPU writes and DRM events only. No GPU rendering. Check the panel by eye.")]
+        if not has_event_stats(*sources):
+            checks.append("missing_prime_event_counters")
     order = [
-        START + r" .+", RELEASED, "insmod returned 0", "coexist KMS start", CARD.pattern,
-        r"KMS-TEST: XR24 pitch=\d+,\d+ bars: .+", r"KMS-TEST: SETCRTC returned, .+",
+        START + r" .+", RELEASED, "insmod returned 0",
+        "coexist KMS start PRIME" if prime else "coexist KMS start", CARD.pattern, *buffers,
+        "KMS-TEST: XR24 pitch=" + pitch + " bars: .+", r"KMS-TEST: SETCRTC returned, .+",
         COEXIST + "FORWARD", *phase, COEXIST + "READY", "coexist forward complete",
         r"coexist loading msm_kgsl\.ko", "coexist insmod returned 0", OPEN,
         "KGSL-TEST: opening the device starts the GPU", "KGSL-TEST: 1 open device: ok",
         "KGSL-TEST: 2 read properties: ok",
         r"KGSL-TEST: chip 0x43051401, gpu id \d{1,10}, gmem \d{1,10} KB, mmu [1-9]\d{0,9}",
         "KGSL-TEST: close device: ok", "coexist open returned 0", POWER + r"1 [1-9]\d{0,8} 0",
-        COEXIST + "REVERSE", *phase, COEXIST + "PASSED", "coexist reverse complete", COMBINED,
+        COEXIST + "REVERSE", *phase, *drawing, COEXIST + "PASSED", "coexist reverse complete", COMBINED,
     ]
     duplicate = (any(s.count(START) > 1 or s.count(OPEN) > 1 or len(FLIPS.findall(s)) > 2 or
                      "KMS-TEST: PASSED:" in s or any(s.count(COEXIST + m) > 1 for m in ("READY", "PASSED"))
@@ -222,8 +293,10 @@ def coexist(pre, dmesg, checks, counts):
                 all(re.fullmatch(rule, line) for rule, line in zip(order, copies[0])))
     if not complete:
         checks.append("incomplete_coexist_sequence")
+    if prime:
+        data["prime"] = dict(sequence_verified=complete, gpu_rendering="unverified")
 
-    previous = None
+    previous = previous_end = None
     for label, stop, y in (("forward", "READY", 2570), ("reverse", "PASSED", 60)):
         parts = [s.partition(COEXIST + label.upper())[2].partition(COEXIST + stop)[0] for s in sources]
         flips = FLIPS.search(parts[0])
@@ -238,6 +311,10 @@ def coexist(pre, dmesg, checks, counts):
             if previous is not None and not 0 < (int(span[1]) - previous) % 2**32 < 2**31:
                 checks.append("coexist_sequence_discontinuity")
             previous = int(span[2])
+        if timing and (stats := timing.get("event_counters")):
+            if previous_end is not None and (stats["start"] - previous_end) % 2**32 >= 2**31:
+                checks.append("coexist_counter_discontinuity")
+            previous_end = stats["end"]
         data[label] = dict(flips=int(flips[1]) if flips else None, vblank_delta=moved, cadence=timing)
 
     # Power-off can precede or follow the close() message. Count all kernel
