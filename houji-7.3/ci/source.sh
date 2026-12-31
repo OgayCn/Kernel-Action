@@ -8,6 +8,7 @@ git checkout -q FETCH_HEAD
 while read -r p; do git apply --whitespace=nowarn "$here/patches/$p" || { echo "::error::补丁失败 $p"; exit 1; }; done < "$here/patches/series"
 # Keep the baseline independent of the board patch series.
 git diff --exit-code "$KERNEL_COMMIT" -- arch/arm64/configs/gki_defconfig
+python3 -B "$here/ci/test-config.py"
 python3 -B "$here/ci/test-touch-lifetime.py" .
 python3 -B "$here/ci/test-touch-report.py" .
 cp "$here"/dts/* arch/arm64/boot/dts/qcom/

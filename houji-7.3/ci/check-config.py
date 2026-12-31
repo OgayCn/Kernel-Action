@@ -1,7 +1,10 @@
-"""Check the board fragment and every explicit entry of the pinned GKI defconfig."""
+"""Check explicit settings and compare the expanded, unpatched GKI configuration."""
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 
 def load(path):
@@ -21,13 +24,13 @@ def load(path):
     return result
 
 
-def check(source, wanted, actual):
+def check(source, wanted, actual, *, level="error"):
     bad = []
     for name, value in wanted.items():
         present = actual.get(name, "n")
         if value != present:
             bad.append(name)
-            print(f"::error::{source} {name} requires {value}, found {present}")
+            print(f"::{level}::{source} {name} requires {value}, found {present}")
     print(f"{source} checked {len(wanted)} entries, {len(bad)} mismatches")
     return bad
 
@@ -48,6 +51,74 @@ def expected(gki, board):
     return wanted
 
 
+def differences(base, actual):
+    for key in sorted(base.keys() | actual.keys()):
+        old, new = base.get(key, "n"), actual.get(key, "n")
+        if old == new:
+            continue
+        if old in ("m", "y") and new not in ("m", "y"):
+            kind = "lost"
+        elif old == "y" and new == "m":
+            kind = "modularized"
+        elif old == "m" and new == "y":
+            kind = "built-in"
+        elif old == "n" and new in ("m", "y"):
+            kind = "added"
+        else:
+            kind = "value"
+        yield kind, key, old, new
+
+
+def export_reference(source, pin, clean):
+    # source.sh applies patches to the working tree only. A separate checkout
+    # of the verified index leaves both the board build and its .config intact.
+    if not re.fullmatch("[0-9a-f]{40}", pin):
+        raise ValueError("invalid KERNEL_COMMIT")
+    git = ["git", "-C", str(source)]
+    if subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != pin:
+        raise ValueError("unexpected kernel revision")
+    subprocess.run([*git, "diff", "--cached", "--quiet", pin, "--"], check=True)
+    subprocess.run([*git, "checkout-index", "--all", "--prefix=" + clean.as_posix() + "/"],
+                   check=True)
+
+
+def audit(board, config, out):
+    pins = (board.parent / "PINS.env").read_text(encoding="utf-8")
+    pin, = re.findall(r"^KERNEL_COMMIT=([0-9a-f]{40})$", pins, re.M)
+    actual, fragment = load(config), load(board)
+    with tempfile.TemporaryDirectory(prefix="houji-gki-") as tmp:
+        clean = Path(tmp).resolve()
+        export_reference(config.parent.resolve(), pin, clean)
+        subprocess.run(["make", "-s", "ARCH=arm64", "LLVM=1", "gki_defconfig"],
+                       cwd=clean, check=True)
+        ref = clean / ".config"
+        baseline = load(ref)
+        for key in ("CONFIG_CC_VERSION_TEXT", "CONFIG_CLANG_VERSION", "CONFIG_LLD_VERSION",
+                    "CONFIG_RUSTC_VERSION", "CONFIG_ARM64"):
+            if key not in baseline or baseline[key] != actual.get(key):
+                raise ValueError(f"mismatched GKI build environment: {key}")
+        # Audit upstream defaults separately. The shipping config still has to
+        # meet every explicit GKI requirement, even if upstream drops one.
+        check("unpatched GKI", load(clean / "arch/arm64/configs/gki_defconfig"),
+              baseline, level="warning")
+        out.mkdir(exist_ok=True, parents=True)
+        (out / "gki.config").write_bytes(ref.read_bytes())
+
+    rows = ["change\tsymbol\tgki\thouji\torigin"]
+    totals = dict.fromkeys(("lost", "modularized", "built-in", "added", "value"), 0)
+    for kind, key, old, new in differences(baseline, actual):
+        totals[kind] += 1
+        origin = "fragment" if key in fragment else "implicit"
+        rows.append("\t".join((kind, key, old, new, origin)))
+        if kind in ("lost", "modularized", "value"):
+            prefix = "::warning::" if kind != "value" else ""
+            print(f"{prefix}GKI {kind} {key} {old} -> {new} ({origin})")
+    (out / "gki-diff.tsv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    enabled = sum(v in ("y", "m") for v in baseline.values())
+    print(f"Expanded GKI {pin}: {len(baseline)} entries ({enabled} enabled), {totals}")
+    return totals
+
+
 def main(board, config):
     gki = load(config.parent / "arch/arm64/configs/gki_defconfig")
     enabled = sum(v in ("y", "m") for v in gki.values())
@@ -61,4 +132,8 @@ def main(board, config):
 
 
 if __name__ == "__main__":
-    sys.exit(main(*map(Path, sys.argv[1:])))
+    board, config = map(Path, sys.argv[1:])
+    if main(board, config):
+        sys.exit(1)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        audit(board, config, Path(os.environ["GITHUB_WORKSPACE"]) / "out/ci-only")
