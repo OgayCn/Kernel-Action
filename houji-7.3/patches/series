@@ -87,3 +87,4 @@
 0087-drm-msm-balance-fbdev-and-DSI-TX-pins.patch
 0088-drm-mipi-dsi-avoid-double-managed-detach.patch
 0089-drm-msm-sample-the-first-houji-DSI-completion.patch
+0090-input-houji-arm-recovery-before-enabling-touch-IRQ.patch

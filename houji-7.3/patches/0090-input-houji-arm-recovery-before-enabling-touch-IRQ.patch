@@ -1,0 +1,86 @@
+Subject: [PATCH] input: houji: arm recovery cleanup before enabling touch IRQ
+
+A low level can trigger the threaded handler as soon as the IRQ is
+requested. Keep the line masked until the IRQ number and recovery
+teardown are ready. Publish optional debugfs entries last so devres
+removes them first. Drain the remaining IRQ and retry work before
+freeing the interrupt or removing power, including a nested recovery
+disable if a delayed retry was cancelled.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/drivers/input/touchscreen/houji_tcm.c b/drivers/input/touchscreen/houji_tcm.c
+index 238d835..afb4cb6 100644
+--- a/drivers/input/touchscreen/houji_tcm.c
++++ b/drivers/input/touchscreen/houji_tcm.c
+@@ -569,7 +569,18 @@ static void houji_tcm_cancel_recovery(void *data)
+ {
+ 	struct houji_tcm_probe *t = data;
+ 
+-	cancel_delayed_work_sync(&t->recover_work);
++	/*
++	 * Debugfs is already gone. Mask and drain the IRQ before draining
++	 * the last possible recovery, including any delayed retry.
++	 */
++	disable_irq(t->irq_number);
++	disable_delayed_work_sync(&t->recover_work);
++	/*
++	 * Drop only a cancelled recovery's nested disable. Keep the line
++	 * masked until devres frees the IRQ.
++	 */
++	if (test_and_clear_bit(0, &t->recovering))
++		enable_irq(t->irq_number);
+ }
+ 
+ static int houji_tcm_setup_input(struct houji_tcm_probe *t)
+@@ -599,17 +610,8 @@ static int houji_tcm_setup_input(struct houji_tcm_probe *t)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "enable touch reports\n");
+ 	irq = gpiod_to_irq(t->irq);
+-	if (irq < 0)
+-		return irq;
+-	debug = debugfs_create_dir("houji-touch", NULL);
+-	if (IS_ERR(debug))
+-		return PTR_ERR(debug);
+-	debugfs_create_file("raw_frame", 0400, debug, t, &houji_tcm_raw_fops);
+-	debugfs_create_file("recover", 0200, debug, t, &houji_tcm_recover_fops);
+-	debugfs_create_u32("recoveries", 0400, debug, &t->recoveries);
+-	ret = devm_add_action_or_reset(dev, houji_tcm_debug_remove, debug);
+-	if (ret)
+-		return ret;
++	if (irq <= 0)
++		return dev_err_probe(dev, irq ?: -EINVAL, "touch interrupt mapping\n");
+ 	t->stream_device.minor = MISC_DYNAMIC_MINOR;
+ 	t->stream_device.name = "houji-touch-raw";
+ 	t->stream_device.fops = &houji_stream_fops;
+@@ -622,15 +624,26 @@ static int houji_tcm_setup_input(struct houji_tcm_probe *t)
+ 	if (ret)
+ 		return ret;
+ 	ret = devm_request_threaded_irq(dev, irq, NULL, houji_tcm_irq,
+-					IRQF_ONESHOT | IRQF_TRIGGER_LOW,
++					IRQF_ONESHOT | IRQF_TRIGGER_LOW | IRQF_NO_AUTOEN,
+ 					dev_name(dev), t);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "touch interrupt\n");
+-	t->irq_number = irq;
+-	/* Registered after the IRQ, so it is cancelled before the IRQ is freed. */
+-	ret = devm_add_action_or_reset(dev, houji_tcm_cancel_recovery, t);
++
++	/* Neither the IRQ nor debugfs can queue work until cleanup is armed. */
++	ret = devm_add_action(dev, houji_tcm_cancel_recovery, t);
+ 	if (ret)
+ 		return ret;
++	t->irq_number = irq;
++	enable_irq(irq);
++
++	/* Optional diagnostics are the first resource removed on unbind. */
++	debug = debugfs_create_dir("houji-touch", NULL);
++	if (!IS_ERR_OR_NULL(debug) &&
++	    !devm_add_action_or_reset(dev, houji_tcm_debug_remove, debug)) {
++		debugfs_create_file("raw_frame", 0400, debug, t, &houji_tcm_raw_fops);
++		debugfs_create_file("recover", 0200, debug, t, &houji_tcm_recover_fops);
++		debugfs_create_u32("recoveries", 0400, debug, &t->recoveries);
++	}
+ 	dev_info(dev, "Houji TCM Linux input ready on IRQ %d\n", irq);
+ 	return 0;
+ }
