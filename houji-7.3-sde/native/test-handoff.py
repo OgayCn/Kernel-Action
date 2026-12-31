@@ -311,31 +311,32 @@ def verify(log):
     print(f"PASS {len(CASES)} BusyBox handoffs, {len(CASES)} duplicate refusals, {len(PHASES)} bounded stages")
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def run(description, build_guest, read_tree, check):
+    p = argparse.ArgumentParser(description=description)
     p.add_argument("--qemu", type=Path, default=shutil.which("qemu-system-aarch64"))
     p.add_argument("--dtb", type=Path, required=True)
     p.add_argument("--kernel", type=Path, required=True)
     p.add_argument("--ramdisk", type=Path, required=True)
+    p.add_argument("--cpu", choices=("cortex-a76", "max"), default="cortex-a76")
     args = p.parse_args()
     if not args.qemu:
         p.error("qemu-system-aarch64 not found")
     with tempfile.TemporaryDirectory() as temp:
         rd = Path(temp) / "guest.cpio.gz"
-        rd.write_bytes(guest(busybox(args.ramdisk), device_tree(args.dtb)))
+        rd.write_bytes(build_guest(busybox(args.ramdisk), read_tree(args.dtb)))
         env = dict(os.environ)
         for k in ("HOME", "TEMP", "TMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
             env[k] = temp
         cmd = [args.qemu.resolve(), "-no-user-config", "-nodefaults", "-display", "none", "-monitor", "none",
                "-nic", "none", "-serial", "stdio", "-no-reboot", "-accel", "tcg", "-machine", "virt,gic-version=3",
-               "-cpu", "cortex-a76", "-smp", "2", "-m", "2G", "-kernel", args.kernel.resolve(), "-initrd", rd,
+               "-cpu", args.cpu, "-smp", "2", "-m", "2G", "-kernel", args.kernel.resolve(), "-initrd", rd,
                "-append", "console=ttyAMA0 rdinit=/init panic=-1 loglevel=3"]
         proc = subprocess.run(cmd, cwd=temp, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=300, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         log = proc.stdout.decode(errors="replace").replace("\r", "")
         assert proc.returncode == 0, log[-2400:]
-        verify(log)
+        check(log)
 
 
 if __name__ == "__main__":
-    main()
+    run(__doc__, guest, device_tree, verify)
