@@ -25,7 +25,7 @@ stage1() {
     [ "$fw" = ok ] || return 1
     echo -n $H/fw >/sys/module/firmware_class/parameters/path; mark "firmware path $(cat /sys/module/firmware_class/parameters/path)"
     gpu_state "before the driver" >>$G 2>&1
-    mark "loading msm_kgsl.ko"; insmod $H/msm_kgsl.ko >>$G 2>&1; r=$?; mark "insmod returned $r"; [ $r = 0 ] || return 1
+    mark "loading msm_kgsl.ko"; insmod $H/msm_kgsl.ko houji_skip_snapshot=1 >>$G 2>&1; r=$?; mark "insmod returned $r"; [ $r = 0 ] || return 1
     i=0; while [ ! -e /dev/kgsl-3d0 ] && [ $i -lt 5 ]; do sleep 1; i=$((i+1)); done
     [ -c /dev/kgsl-3d0 ] || { mark "no /dev/kgsl-3d0"; return 1; }
     gpu_state "driver loaded" >>$G 2>&1
@@ -53,10 +53,14 @@ gpu_key() {
         mode=; make_disk && usb_start disk && mode=disk;; # 失败时主循环会继续重试
     esac
 }
+last_steps() { # 上次停在哪里：优先看内核日志，没有才看 pmsg
+    l=$(cat /sys/fs/pstore/console-* 2>/dev/null | grep -E 'KGSL-ST|HOUJI-GPU' | tail -n 4); [ -n "$l" ] || l=$(cat /sys/fs/pstore/pmsg-* 2>/dev/null | grep HOUJI-GPU | tail -n 4)
+    echo "$l" | sed -E 's/\[ *T?[0-9]+\]//; s/^/ /' | cut -c1-72
+}
 gpu_help() {
     echo " GPU firmware: $fw    last result: ${result:-none}"
     case $gpu in
-    review) echo " Logs of the previous GPU test were found."; echo " 1. Copy ALL files from the HOUJI73 drive to the PC first"; echo " 2. Volume Up: delete the old record and unlock the test";;
+    review) echo " Logs of the previous GPU test were found. It ended at:"; last_steps; echo " 1. Copy ALL files from the HOUJI73 drive to the PC first"; echo " 2. Volume Up: delete the old record and unlock the test";;
     ready) echo " Volume Up: start the GPU once (stage 1)";;
     stage2) echo " Copy all files to the PC, then"; echo " Volume Up: let the GPU write memory (stage 2)";;
     done) echo " Finished. Copy all files to the PC, then restore the phone";;

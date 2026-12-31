@@ -5,13 +5,26 @@ driver data of the attached device. With a default DMA domain that would
 happen at probe time, before KGSL has provided it, and dereference NULL.
 The upstream GPU nodes are listed here for the same reason.
 
+Also give them the translation cache settings of the upstream GPU nodes.
+
 Origin: new for android18-7.3-lts
 ---
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
-index 795e8ec7e8faf32ecfe1ff1ed06b98b05649361e..fd14515d76c8ccba72b5acf4b9325e52733ec94d 100644
+index 795e8ec7e8faf32ecfe1ff1ed06b98b05649361e..2292d175c6adac4404e5f7aff754a2e158731f64 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
-@@ -406,6 +406,8 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+@@ -39,6 +39,10 @@ static const struct of_device_id qcom_smmu_actlr_client_of_match[] = {
+ 			.data = (const void *) (PREFETCH_DEEP | CPRE | CMTLB) },
+ 	{ .compatible = "qcom,adreno-smmu",
+ 			.data = (const void *) (PREFETCH_DEEP | CPRE | CMTLB) },
++	{ .compatible = "qcom,gen7-gmu",
++			.data = (const void *) (PREFETCH_DEEP | CPRE | CMTLB) },
++	{ .compatible = "qcom,smmu-kgsl-cb",
++			.data = (const void *) (PREFETCH_DEEP | CPRE | CMTLB) },
+ 	{ .compatible = "qcom,fastrpc-compute-cb",
+ 			.data = (const void *) (PREFETCH_DEEP | CPRE | CMTLB) },
+ 	{ .compatible = "qcom,glymur-mdss",
+@@ -406,6 +410,8 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
  static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
  	{ .compatible = "qcom,adreno" },
  	{ .compatible = "qcom,adreno-gmu" },
@@ -20,7 +33,7 @@ index 795e8ec7e8faf32ecfe1ff1ed06b98b05649361e..fd14515d76c8ccba72b5acf4b9325e52
  	{ .compatible = "qcom,glymur-mdss" },
  	{ .compatible = "qcom,mdp4" },
  	{ .compatible = "qcom,mdss" },
-@@ -426,6 +428,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
+@@ -426,6 +432,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
  	{ .compatible = "qcom,sm8150-mdss" },
  	{ .compatible = "qcom,sm8250-mdss" },
  	{ .compatible = "qcom,sm8450-mdss" },

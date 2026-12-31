@@ -1,0 +1,150 @@
+Subject: [PATCH] kgsl: gen7: start the GPU the way upstream does
+
+The phone reset without a trace on the first CP command. The upstream driver
+gets past that point on the same phone and kernel, so follow it where the two
+differ: set the SMMU aperture and release the bus halt with the GPU on, use no
+trusted address range, keep the CPU's bandwidth vote until the GPU is up, and
+do not run the GMU fast before it controls its voltage.
+---
+diff --git a/adreno_gen7.c b/adreno_gen7.c
+index 0f70074..8a1ef48 100644
+--- a/adreno_gen7.c
++++ b/adreno_gen7.c
+@@ -789,6 +789,15 @@ static void _llc_gpuhtw_slice_activate(struct adreno_device *adreno_dev)
+ static void _set_secvid(struct kgsl_device *device)
+ {
+ 	kgsl_regwrite(device, GEN7_RBBM_SECVID_TSB_CNTL, 0x0);
++
++	/* Without secure buffers there is no trusted range, as upstream */
++	if (!kgsl_mmu_is_secured(&device->mmu)) {
++		kgsl_regwrite(device, GEN7_RBBM_SECVID_TSB_TRUSTED_BASE_LO, 0x0);
++		kgsl_regwrite(device, GEN7_RBBM_SECVID_TSB_TRUSTED_BASE_HI, 0x0);
++		kgsl_regwrite(device, GEN7_RBBM_SECVID_TSB_TRUSTED_SIZE, 0x0);
++		return;
++	}
++
+ 	kgsl_regwrite(device, GEN7_RBBM_SECVID_TSB_TRUSTED_BASE_LO,
+ 		lower_32_bits(KGSL_IOMMU_SECURE_BASE32));
+ 	kgsl_regwrite(device, GEN7_RBBM_SECVID_TSB_TRUSTED_BASE_HI,
+diff --git a/adreno_gen7_hwsched.c b/adreno_gen7_hwsched.c
+index b7da45f..1e5f122 100644
+--- a/adreno_gen7_hwsched.c
++++ b/adreno_gen7_hwsched.c
+@@ -173,7 +173,11 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = gmu_core_enable_clks(device, device->gmu_core.num_freqs - 1);
++	/*
++	 * Start slow: the vendor clock driver raises the CX voltage with the
++	 * rate, the upstream one leaves that to the GMU, which is not up yet.
++	 */
++	ret = gmu_core_enable_clks(device, 0);
+ 	if (ret)
+ 		goto gdsc_off;
+ 
+@@ -219,8 +223,8 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 
+ 	gen7_gmu_irq_enable(adreno_dev);
+ 
+-	/* Vote for minimal DDR BW for GMU to init */
+-	level = pwr->pwrlevels[pwr->default_pwrlevel].bus_min;
++	/* As upstream, vote for plenty of DDR BW until the GPU is up */
++	level = pwr->ddr_table_count - 1;
+ 
+ 	/* From this GMU FW all RBBM interrupts are handled at GMU */
+ 	if (device->gmu_core.ver.core >= GMU_VERSION(5, 01, 06))
+@@ -231,7 +235,12 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 		FAC_FORCE_RETIRE_COMMAND))
+ 		set_bit(ADRENO_HWSCHED_FORCE_RETIRE_GMU, &adreno_dev->hwsched.flags);
+ 
+-	icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
++	ret = icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
++	if (ret) {
++		dev_err(device->dev, "Unable to vote for DDR bandwidth: %d\n", ret);
++		gen7_gmu_irq_disable(adreno_dev);
++		goto clks_gdsc_off;
++	}
+ 
+ 	/* Clear any hwsched faults that might have been left over */
+ 	adreno_clear_gpu_fault(adreno_dev);
+@@ -269,8 +278,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 		adreno_dev->gmu_ab = false;
+ 	}
+ 
+-	icc_set_bw(pwr->icc_path, 0, 0);
+-
++	/* The CPU vote is dropped in gen7_hwsched_first_boot() */
+ 	device->gmu_fault = false;
+ 
+ 	kgsl_pwrctrl_set_state(device, KGSL_STATE_AWARE);
+@@ -311,7 +319,11 @@ static int gen7_hwsched_gmu_boot(struct adreno_device *adreno_dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = gmu_core_enable_clks(device, device->gmu_core.num_freqs - 1);
++	/*
++	 * Start slow: the vendor clock driver raises the CX voltage with the
++	 * rate, the upstream one leaves that to the GMU, which is not up yet.
++	 */
++	ret = gmu_core_enable_clks(device, 0);
+ 	if (ret)
+ 		goto gdsc_off;
+ 
+@@ -495,6 +507,7 @@ static void gen7_hwsched_init_ucode_regs(struct adreno_device *adreno_dev)
+ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+ {
+ 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
++	u32 halt;
+ 	int ret;
+ 
+ 	ret = kgsl_mmu_start(device);
+@@ -505,6 +518,20 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+ 	if (ret)
+ 		goto err;
+ 
++	/*
++	 * The call at probe time ran with the GPU off, which may not last.
++	 * Upstream repeats it on every start, with the GPU on.
++	 */
++	ret = kgsl_set_smmu_aperture(device, &KGSL_IOMMU(device)->user_context);
++	if (ret)
++		goto err;
++
++	/* A failed start may have left the bus halted; read back to post it */
++	kgsl_regwrite(device, GEN7_GBIF_HALT, 0x0);
++	kgsl_regread(device, GEN7_GBIF_HALT, &halt);
++	kgsl_regwrite(device, GEN7_RBBM_GBIF_HALT, 0x0);
++	kgsl_regread(device, GEN7_RBBM_GBIF_HALT, &halt);
++
+ 	/* Clear the busy_data stats - we're starting over from scratch */
+ 	memset(&adreno_dev->busy_data, 0, sizeof(adreno_dev->busy_data));
+ 
+@@ -762,8 +789,26 @@ static int gen7_hwsched_first_boot(struct adreno_device *adreno_dev)
+ 		return ret;
+ 
+ 	ret = gen7_hwsched_gpu_boot(adreno_dev);
+-	if (ret)
++	if (ret) {
++		icc_set_bw(device->pwrctrl.icc_path, 0, 0);
+ 		return ret;
++	}
++
++	/*
++	 * The GMU votes for bandwidth from here on. Firmware that cannot vote
++	 * for the average leaves that to the CPU: keep some until the next
++	 * update, and forget the cached value so that it is really sent.
++	 */
++	if (test_bit(ADRENO_DEVICE_GMU_AB, &adreno_dev->priv)) {
++		ret = icc_set_bw(device->pwrctrl.icc_path, 0, 0);
++	} else {
++		ret = icc_set_bw(device->pwrctrl.icc_path,
++			kBps_to_icc(device->pwrctrl.ddr_table[1]), 0);
++		/* Matches no real vote, not even 0 */
++		device->pwrctrl.cur_ab = U32_MAX;
++	}
++	if (ret)
++		dev_err(device->dev, "Unable to update the DDR bandwidth vote: %d\n", ret);
+ 
+ 	adreno_get_bus_counters(adreno_dev);
+ 

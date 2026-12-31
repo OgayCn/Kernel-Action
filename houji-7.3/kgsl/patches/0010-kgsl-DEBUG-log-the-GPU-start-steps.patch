@@ -3,10 +3,10 @@ Subject: [PATCH] kgsl: DEBUG: log the GPU start steps
 Bring-up only, to be dropped. houji_step() is in compat/kgsl-compat.h.
 ---
 diff --git a/adreno_gen7.c b/adreno_gen7.c
-index 0f70074..38c974c 100644
+index 8a1ef48..8f4bb5c 100644
 --- a/adreno_gen7.c
 +++ b/adreno_gen7.c
-@@ -1007,10 +1007,13 @@ int gen7_start(struct adreno_device *adreno_dev)
+@@ -1016,10 +1016,13 @@ int gen7_start(struct adreno_device *adreno_dev)
  			0xFF, 0x20);
  	kgsl_regwrite(device, GEN7_GMU_CX_GMU_POWER_COUNTER_ENABLE, 0x1);
  
@@ -20,7 +20,7 @@ index 0f70074..38c974c 100644
  	_llc_gpuhtw_slice_activate(adreno_dev);
  
  	kgsl_regwrite(device, GEN7_CP_APRIV_CNTL, GEN7_BR_APRIV_DEFAULT);
-@@ -1050,12 +1053,14 @@ int gen7_start(struct adreno_device *adreno_dev)
+@@ -1059,12 +1062,14 @@ int gen7_start(struct adreno_device *adreno_dev)
  		}
  	}
  
@@ -35,8 +35,20 @@ index 0f70074..38c974c 100644
  	gen7_hwcg_set(adreno_dev, true);
  
  	/*
+@@ -1127,6 +1132,11 @@ void gen7_spin_idle_debug(struct adreno_device *adreno_dev,
+ 
+ 	dev_err(device->dev, str);
+ 
++	if (houji_skip_snapshot) {
++		kgsl_device_snapshot(device, NULL, NULL, false);
++		return;
++	}
++
+ 	kgsl_regread(device, GEN7_CP_RB_RPTR, &rptr);
+ 	kgsl_regread(device, GEN7_CP_RB_WPTR, &wptr);
+ 
 diff --git a/adreno_gen7_gmu.c b/adreno_gen7_gmu.c
-index 743e471..27538e7 100644
+index 743e471..53290c2 100644
 --- a/adreno_gen7_gmu.c
 +++ b/adreno_gen7_gmu.c
 @@ -365,8 +365,10 @@ int gen7_gmu_device_start(struct adreno_device *adreno_dev)
@@ -50,8 +62,28 @@ index 743e471..27538e7 100644
  	gmu_ao_sync_event(adreno_dev);
  
  	/* Bring GMU out of reset */
+@@ -1374,10 +1376,18 @@ void gen7_gmu_send_nmi(struct kgsl_device *device, bool force,
+ {
+ 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+ 	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+-	u64 ticks = gpudev->read_alwayson(adreno_dev);
++	u64 ticks;
+ 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
+ 	u32 result;
+ 
++	if (houji_skip_snapshot) {
++		printk(KERN_EMERG "KGSL-STEP: NMI from %pS skipped\n",
++			__builtin_return_address(0));
++		return;
++	}
++
++	ticks = gpudev->read_alwayson(adreno_dev);
++
+ 	/*
+ 	 * Do not send NMI if the SMMU is stalled because GMU will not be able
+ 	 * to save cm3 state to DDR.
 diff --git a/adreno_gen7_hwsched.c b/adreno_gen7_hwsched.c
-index b7da45f..3c3843c 100644
+index 1e5f122..028b0a3 100644
 --- a/adreno_gen7_hwsched.c
 +++ b/adreno_gen7_hwsched.c
 @@ -153,7 +153,9 @@ void gen7_hwsched_snapshot(struct adreno_device *adreno_dev,
@@ -64,7 +96,7 @@ index b7da45f..3c3843c 100644
  	adreno_hwsched_reset_hfi_mem(adreno_dev);
  }
  
-@@ -167,12 +169,15 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -167,8 +169,10 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  
  	kgsl_pwrctrl_request_state(device, KGSL_STATE_AWARE);
  
@@ -75,12 +107,15 @@ index b7da45f..3c3843c 100644
  	ret = kgsl_pwrctrl_enable_cx_gdsc(device);
  	if (ret)
  		return ret;
- 
+@@ -177,6 +181,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 	 * Start slow: the vendor clock driver raises the CX voltage with the
+ 	 * rate, the upstream one leaves that to the GMU, which is not up yet.
+ 	 */
 +	houji_step("gmu_core_enable_clks");
- 	ret = gmu_core_enable_clks(device, device->gmu_core.num_freqs - 1);
+ 	ret = gmu_core_enable_clks(device, 0);
  	if (ret)
  		goto gdsc_off;
-@@ -182,15 +187,19 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -186,15 +191,19 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  	 * time before NOC timeout gets detected. Enable this logic before any
  	 * register access which happens to be just after enabling clocks.
  	 */
@@ -100,7 +135,7 @@ index b7da45f..3c3843c 100644
  	ret = gen7_gmu_itcm_shadow(adreno_dev);
  	if (ret)
  		goto clks_gdsc_off;
-@@ -204,12 +213,15 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -208,12 +217,15 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  		set_bit(GMU_PRIV_PDC_RSC_LOADED, &gmu->flags);
  	}
  
@@ -116,20 +151,24 @@ index b7da45f..3c3843c 100644
  	ret = gen7_gmu_version_info(adreno_dev);
  	if (ret)
  		goto clks_gdsc_off;
-@@ -217,6 +229,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -221,6 +233,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  	if (GMU_VER_MINOR(device->gmu_core.ver.hfi) < 2)
  		set_bit(ADRENO_HWSCHED_CTX_BAD_LEGACY, &adreno_dev->hwsched.flags);
  
 +	houji_step("gen7_gmu_irq_enable");
  	gen7_gmu_irq_enable(adreno_dev);
  
- 	/* Vote for minimal DDR BW for GMU to init */
-@@ -231,21 +244,27 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 	/* As upstream, vote for plenty of DDR BW until the GPU is up */
+@@ -235,6 +248,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  		FAC_FORCE_RETIRE_COMMAND))
  		set_bit(ADRENO_HWSCHED_FORCE_RETIRE_GMU, &adreno_dev->hwsched.flags);
  
 +	houji_step("icc_set_bw");
- 	icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
+ 	ret = icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
+ 	if (ret) {
+ 		dev_err(device->dev, "Unable to vote for DDR bandwidth: %d\n", ret);
+@@ -243,18 +257,23 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 	}
  
  	/* Clear any hwsched faults that might have been left over */
 +	houji_step("adreno_clear_gpu_fault");
@@ -152,15 +191,7 @@ index b7da45f..3c3843c 100644
  	ret = gmu_core_clock_set_rate(device, 0);
  	if (ret) {
  		gen7_hwsched_hfi_stop(adreno_dev);
-@@ -269,6 +288,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
- 		adreno_dev->gmu_ab = false;
- 	}
- 
-+	houji_step("icc_set_bw");
- 	icc_set_bw(pwr->icc_path, 0, 0);
- 
- 	device->gmu_fault = false;
-@@ -278,6 +298,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+@@ -286,6 +305,7 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
  	return 0;
  
  err:
@@ -168,7 +199,7 @@ index b7da45f..3c3843c 100644
  	gen7_gmu_irq_disable(adreno_dev);
  
  	/*
-@@ -285,14 +306,18 @@ err:
+@@ -293,14 +313,18 @@ err:
  	 * before its memory is cleared and the power is cut, not only when a
  	 * fault was flagged.
  	 */
@@ -187,7 +218,7 @@ index b7da45f..3c3843c 100644
  	kgsl_pwrctrl_disable_cx_gdsc(device);
  
  	gmu_core_rdpm_cx_freq_update(device, 0);
-@@ -417,46 +442,59 @@ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
+@@ -429,46 +453,59 @@ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
  	}
  
  	/* Wait for the lowest idle level we requested */
@@ -247,8 +278,8 @@ index b7da45f..3c3843c 100644
  	gen7_hwsched_gmu_suspend(adreno_dev, false);
  
  	return ret;
-@@ -497,10 +535,12 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
- 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+@@ -510,10 +547,12 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+ 	u32 halt;
  	int ret;
  
 +	houji_step("kgsl_mmu_start");
@@ -260,7 +291,23 @@ index b7da45f..3c3843c 100644
  	ret = gen7_gmu_oob_set(device, oob_gpu);
  	if (ret)
  		goto err;
-@@ -508,6 +548,7 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+@@ -522,19 +561,23 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+ 	 * The call at probe time ran with the GPU off, which may not last.
+ 	 * Upstream repeats it on every start, with the GPU on.
+ 	 */
++	houji_step("kgsl_set_smmu_aperture");
+ 	ret = kgsl_set_smmu_aperture(device, &KGSL_IOMMU(device)->user_context);
+ 	if (ret)
+ 		goto err;
+ 
+ 	/* A failed start may have left the bus halted; read back to post it */
+ 	kgsl_regwrite(device, GEN7_GBIF_HALT, 0x0);
++	houji_step("kgsl_regread");
+ 	kgsl_regread(device, GEN7_GBIF_HALT, &halt);
+ 	kgsl_regwrite(device, GEN7_RBBM_GBIF_HALT, 0x0);
++	houji_step("kgsl_regread");
+ 	kgsl_regread(device, GEN7_RBBM_GBIF_HALT, &halt);
+ 
  	/* Clear the busy_data stats - we're starting over from scratch */
  	memset(&adreno_dev->busy_data, 0, sizeof(adreno_dev->busy_data));
  
@@ -268,7 +315,7 @@ index b7da45f..3c3843c 100644
  	gen7_start(adreno_dev);
  
  	/* Re-initialize the coresight registers if applicable */
-@@ -516,12 +557,16 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+@@ -543,12 +586,16 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
  	adreno_perfcounter_start(adreno_dev);
  
  	/* Clear FSR here in case it is set from a previous pagefault */
@@ -285,7 +332,7 @@ index b7da45f..3c3843c 100644
  	ret = gen7_hwsched_boot_gpu(adreno_dev);
  	if (ret) {
  		adreno_llcc_slice_deactivate(adreno_dev);
-@@ -545,6 +590,7 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
+@@ -572,6 +619,7 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
  	 */
  	clear_bit(GMU_FORCE_COLDBOOT, &device->gmu_core.flags);
  err:
@@ -293,7 +340,7 @@ index b7da45f..3c3843c 100644
  	gen7_gmu_oob_clear(device, oob_gpu);
  
  err_power:
-@@ -737,30 +783,37 @@ static int gen7_hwsched_first_boot(struct adreno_device *adreno_dev)
+@@ -764,30 +812,37 @@ static int gen7_hwsched_first_boot(struct adreno_device *adreno_dev)
  	if (test_bit(GMU_PRIV_FIRST_BOOT_DONE, &gmu->flags))
  		return gen7_hwsched_boot(adreno_dev);
  
@@ -329,9 +376,9 @@ index b7da45f..3c3843c 100644
  
 +	houji_step("gen7_hwsched_gpu_boot");
  	ret = gen7_hwsched_gpu_boot(adreno_dev);
- 	if (ret)
- 		return ret;
-@@ -874,7 +927,7 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
+ 	if (ret) {
+ 		icc_set_bw(device->pwrctrl.icc_path, 0, 0);
+@@ -919,7 +974,7 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
  {
  	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
  	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
@@ -340,7 +387,7 @@ index b7da45f..3c3843c 100644
  
  	if (!test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags))
  		return 0;
-@@ -899,7 +952,8 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
+@@ -944,7 +999,8 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
  no_gx_power:
  	kgsl_pwrctrl_irq(device, false);
  
@@ -351,10 +398,31 @@ index b7da45f..3c3843c 100644
  	/*
  	 *  Check if GMU has sent all hw fences to TxQueue and drain any un-sent hw fences via cpu
 diff --git a/adreno_gen7_hwsched_hfi.c b/adreno_gen7_hwsched_hfi.c
-index e841656..47ec05d 100644
+index e841656..2a0fe67 100644
 --- a/adreno_gen7_hwsched_hfi.c
 +++ b/adreno_gen7_hwsched_hfi.c
-@@ -2052,19 +2052,23 @@ static int gen7_hwsched_coldboot_gpu(struct adreno_device *adreno_dev)
+@@ -1333,16 +1333,20 @@ int gen7_hfi_send_cmd_async(struct adreno_device *adreno_dev, void *data, u32 si
+ 
+ 	add_waiter(hfi, *cmd, &pending_ack);
+ 
++	houji_step("write to the GMU queue");
+ 	rc = gen7_hfi_cmdq_write(adreno_dev, cmd, size_bytes);
+ 	if (rc)
+ 		goto done;
+ 
++	houji_step("wait for the GMU to answer");
+ 	rc = adreno_hwsched_wait_ack_completion(adreno_dev,
+ 			GMU_PDEV_DEV(device), &pending_ack, gen7_hwsched_process_msgq);
++	houji_result("GMU answer", rc);
+ 	if (rc)
+ 		goto done;
+ 
+ 	rc = check_ack_failure(adreno_dev, &pending_ack);
++	houji_result("command", rc);
+ 
+ done:
+ 	del_waiter(hfi, &pending_ack);
+@@ -2052,19 +2056,23 @@ static int gen7_hwsched_coldboot_gpu(struct adreno_device *adreno_dev)
  	struct pending_cmd ack = {0};
  	int ret = 0;
  
@@ -378,7 +446,7 @@ index e841656..47ec05d 100644
  	ret = gen7_hwsched_hfi_send_warmboot_cmd(adreno_dev, gmu->gpu_boot_scratch,
  		HFI_WARMBOOT_QUERY_SCRATCH, true, &ack);
  	if (ret)
-@@ -2147,8 +2151,10 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2147,8 +2155,10 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  	struct pending_cmd ack = {0};
  	int ret;
  
@@ -389,7 +457,7 @@ index e841656..47ec05d 100644
  	ret = gen7_gmu_hfi_start(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2162,45 +2168,55 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2162,45 +2172,55 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  			gmu_core->warmboot_enabled = true;
  	}
  
@@ -445,7 +513,7 @@ index e841656..47ec05d 100644
  	ret = gen7_hfi_send_feature_ctrl(adreno_dev, HFI_FEATURE_KPROF, 1, 0);
  	if (ret)
  		goto err;
-@@ -2212,10 +2228,12 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2212,10 +2232,12 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  			goto err;
  	}
  
@@ -458,7 +526,7 @@ index e841656..47ec05d 100644
  	ret = gen7_hfi_send_dms_feature_ctrl(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2228,6 +2246,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2228,6 +2250,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  			goto err;
  	}
  
@@ -466,7 +534,7 @@ index e841656..47ec05d 100644
  	enable_gmu_stats(adreno_dev);
  
  	if (gmu->log_stream_enable)
-@@ -2238,6 +2257,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2238,6 +2261,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  		gen7_hfi_send_set_value(adreno_dev,
  			HFI_VALUE_LOG_GROUP, 0, gmu->log_group_mask);
  
@@ -474,7 +542,7 @@ index e841656..47ec05d 100644
  	ret = gen7_hfi_send_core_fw_start(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2249,14 +2269,17 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2249,14 +2273,17 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  	if (!test_bit(GMU_PRIV_FIRST_BOOT_DONE, &gmu->flags))
  		_context_queue_hw_fence_enable(adreno_dev);
  
@@ -492,7 +560,7 @@ index e841656..47ec05d 100644
  	ret = gen7_hfi_send_lpac_feature_ctrl(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2267,6 +2290,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2267,6 +2294,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  			goto err;
  	}
  
@@ -500,7 +568,7 @@ index e841656..47ec05d 100644
  	ret = send_start_msg(adreno_dev);
  	if (ret)
  		goto err;
-@@ -2276,15 +2300,18 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2276,15 +2304,18 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  	 * This message will be recorded and on a warmboot this will trigger the
  	 * sequence to replay memory allocation requests and ECP task setup
  	 */
@@ -519,7 +587,7 @@ index e841656..47ec05d 100644
  	ret = gen7_hwsched_hfi_send_warmboot_cmd(adreno_dev, gmu->gmu_init_scratch,
  		HFI_WARMBOOT_QUERY_SCRATCH, true, &ack);
  	if (ret)
-@@ -2293,6 +2320,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
+@@ -2293,6 +2324,7 @@ int gen7_hwsched_hfi_start(struct adreno_device *adreno_dev)
  	if (gmu_core->warmboot_enabled)
  		set_bit(GMU_PRIV_WARMBOOT_GMU_INIT_DONE, &gmu->flags);
  
@@ -527,12 +595,55 @@ index e841656..47ec05d 100644
  	ret = kgsl_pwrctrl_setup_default_votes(KGSL_DEVICE(adreno_dev));
  
  err:
-@@ -2380,10 +2408,12 @@ int gen7_hwsched_cp_init(struct adreno_device *adreno_dev)
+@@ -2311,8 +2343,10 @@ static int submit_raw_cmds(struct adreno_device *adreno_dev, void *cmds, u32 siz
+ 	if (ret)
+ 		return ret;
+ 
++	houji_step("wait for the GPU to finish");
+ 	ret = gmu_core_timed_poll_check(KGSL_DEVICE(adreno_dev),
+ 			GEN7_GPU_GMU_AO_GPU_CX_BUSY_STATUS, 0, 200, BIT(23));
++	houji_result("GPU idle", ret);
+ 	if (ret)
+ 		gen7_spin_idle_debug(adreno_dev, str);
+ 
+@@ -2380,10 +2414,44 @@ int gen7_hwsched_cp_init(struct adreno_device *adreno_dev)
  	const struct adreno_gen7_core *gen7_core = to_gen7_core(adreno_dev);
  	int ret;
  
++	/*
++	 * The first command the GPU runs itself. Log the state it starts from,
++	 * then wait: a reset during the wait was not caused by the command.
++	 */
++	if (!test_bit(GMU_PRIV_FIRST_BOOT_DONE, &to_gen7_gmu(adreno_dev)->flags)) {
++		struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
++		u32 v[6] = {0};
++
++		if (!gen7_gmu_gx_is_on(adreno_dev)) {
++			printk(KERN_EMERG "KGSL-STATE: gx is OFF\n");
++			return -EIO;
++		}
++		kgsl_regread(device, GEN7_RBBM_STATUS, &v[0]);
++		kgsl_regread(device, GEN7_CP_SQE_INSTR_BASE_LO, &v[1]);
++		kgsl_regread(device, GEN7_CP_SQE_INSTR_BASE_HI, &v[2]);
++		kgsl_regread(device, GEN7_RBBM_GBIF_HALT_ACK, &v[3]);
++		kgsl_regread(device, GEN7_GBIF_HALT_ACK, &v[4]);
++		printk(KERN_EMERG "KGSL-STATE: rbbm %08x sqe %08x%08x want %llx halt ack gx %x cx %x\n",
++			v[0], v[2], v[1], ADRENO_FW(adreno_dev, ADRENO_FW_SQE)->memdesc->gpuaddr,
++			v[3], v[4]);
++		printk(KERN_EMERG "KGSL-STATE: reglist %llx gmu ab %d bus level %u\n",
++			adreno_dev->pwrup_reglist->gpuaddr, adreno_dev->gmu_ab,
++			device->pwrctrl.cur_buslevel);
++		houji_dump_smmu(device);
++		houji_check_map(device, ADRENO_FW(adreno_dev, ADRENO_FW_SQE)->memdesc, "sqe");
++		houji_check_map(device, adreno_dev->pwrup_reglist, "reglist");
++		houji_check_map(device, device->memstore, "memstore");
++		printk(KERN_EMERG "KGSL-STEP: waiting 1 s before the first command\n");
++		msleep(1000);
++	}
++
 +	houji_step("cp_init");
  	ret = cp_init(adreno_dev);
++	houji_result("cp_init", ret);
  	if (ret)
  		return ret;
  
@@ -540,6 +651,20 @@ index e841656..47ec05d 100644
  	ret = adreno_zap_shader_load(adreno_dev, gen7_core->zap_name);
  	if (ret)
  		return ret;
+diff --git a/adreno_hwsched.c b/adreno_hwsched.c
+index aea0546..2b0d489 100644
+--- a/adreno_hwsched.c
++++ b/adreno_hwsched.c
+@@ -3039,6 +3039,9 @@ int adreno_hwsched_wait_ack_completion(struct adreno_device *adreno_dev,
+ 		return 0;
+ 	}
+ 
++	/* Before touching any register: this may be the last thing that runs */
++	houji_result("no answer in time, message", MSG_HDR_GET_ID(ack->sent_hdr));
++
+ 	/*
+ 	 * It is possible the ack came, but due to HLOS latencies in processing hfi interrupt
+ 	 * and/or the f2h daemon, the ack isn't processed yet. Hence, process the msgq one last
 diff --git a/kgsl.c b/kgsl.c
 index c035ceb..9aa8285 100644
 --- a/kgsl.c
@@ -570,6 +695,140 @@ index c035ceb..9aa8285 100644
  	if (result) {
  		filep->private_data = NULL;
  		kfree(dev_priv);
+diff --git a/kgsl_device.h b/kgsl_device.h
+index 22ee160..8d7222e 100644
+--- a/kgsl_device.h
++++ b/kgsl_device.h
+@@ -804,6 +804,7 @@ const char *kgsl_pwrstate_to_str(unsigned int state);
+  */
+ void kgsl_device_snapshot_probe(struct kgsl_device *device, u32 size);
+ 
++extern bool houji_skip_snapshot;
+ void kgsl_device_snapshot(struct kgsl_device *device,
+ 			struct kgsl_context *context, struct kgsl_context *context_lpac,
+ 			bool gmu_fault);
+diff --git a/kgsl_gmu_core.c b/kgsl_gmu_core.c
+index 5fc913e..4003fc4 100644
+--- a/kgsl_gmu_core.c
++++ b/kgsl_gmu_core.c
+@@ -183,6 +183,11 @@ void gmu_core_fault_snapshot(struct kgsl_device *device,
+ {
+ 	const struct gmu_dev_ops *ops = GMU_DEVICE_OPS(device);
+ 
++	if (houji_skip_snapshot) {
++		kgsl_device_snapshot(device, NULL, NULL, true);
++		return;
++	}
++
+ 	/* Send NMI first to halt GMU and capture the state close to the point of failure */
+ 	if (ops && ops->send_nmi)
+ 		ops->send_nmi(device, false, gf_policy);
+diff --git a/kgsl_iommu.c b/kgsl_iommu.c
+index 16e495b..22186d1 100644
+--- a/kgsl_iommu.c
++++ b/kgsl_iommu.c
+@@ -3249,3 +3249,54 @@ static const struct kgsl_mmu_pt_ops default_pt_ops = {
+ 	.put_gpuaddr = kgsl_iommu_put_gpuaddr,
+ 	.addr_in_range = kgsl_iommu_addr_in_range,
+ };
++
++/* Walk the page table the GPU uses and compare it with the real memory */
++void houji_check_map(struct kgsl_device *device, struct kgsl_memdesc *md, const char *name)
++{
++	struct iommu_domain *domain = to_iommu_domain(&KGSL_IOMMU(device)->user_context);
++	u64 iova = md->gpuaddr;
++	u32 i, bad = 0;
++
++	if (!md->pages) {
++		printk(KERN_EMERG "KGSL-STATE: %s %llx has no page list\n", name, md->gpuaddr);
++		return;
++	}
++
++	/* As in _iommu_map_sg() */
++	if (iova & (1ULL << 48))
++		iova |= 0xffff000000000000;
++
++	for (i = 0; i < md->page_count; i++)
++		if (iommu_iova_to_phys(domain, iova + ((u64) i << PAGE_SHIFT)) !=
++				page_to_phys(md->pages[i]))
++			bad++;
++
++	printk(KERN_EMERG "KGSL-STATE: %s %llx: %u of %u pages mapped wrong\n",
++		name, md->gpuaddr, bad, md->page_count);
++}
++
++void houji_dump_smmu(struct kgsl_device *device)
++{
++	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
++	struct kgsl_iommu_context *ctx = &iommu->user_context;
++	void __iomem *gr0 = iommu->regbase;
++	/* ID0: stream matching support and number of groups */
++	u32 id0 = readl_relaxed(gr0 + 0x20);
++	int i, streams = (id0 & BIT(27)) ? id0 & 0xff : 0;
++
++	printk(KERN_EMERG "KGSL-STATE: smmu sCR0 %08x sGFSR %08x cb %d\n",
++		readl_relaxed(gr0), readl_relaxed(gr0 + 0x48), ctx->cb_num);
++	for (i = 0; i < min(streams, 6); i++)
++		printk(KERN_EMERG "KGSL-STATE: stream %d smr %08x s2cr %08x\n", i,
++			readl_relaxed(gr0 + 0x800 + i * 4),
++			readl_relaxed(gr0 + 0xc00 + i * 4));
++	printk(KERN_EMERG "KGSL-STATE: cb sctlr %08x actlr %08x tcr %08x fsr %08x\n",
++		KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_SCTLR),
++		KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_ACTLR),
++		KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_TCR_LPAE),
++		KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_FSR));
++	printk(KERN_EMERG "KGSL-STATE: cb ttbr0 %llx ttbr1 %llx tcr2 %08x contextidr %08x\n",
++		KGSL_IOMMU_GET_CTX_REG_Q(ctx, KGSL_IOMMU_CTX_TTBR0),
++		KGSL_IOMMU_GET_CTX_REG_Q(ctx, 0x28), KGSL_IOMMU_GET_CTX_REG(ctx, 0x10),
++		KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_CONTEXTIDR));
++}
+diff --git a/kgsl_iommu.h b/kgsl_iommu.h
+index 553cf47..42c919e 100644
+--- a/kgsl_iommu.h
++++ b/kgsl_iommu.h
+@@ -245,6 +245,10 @@ int kgsl_set_smmu_aperture(struct kgsl_device *device,
+ int kgsl_set_smmu_lpac_aperture(struct kgsl_device *device,
+ 		struct kgsl_iommu_context *context);
+ 
++/* Bring-up only: log how the SMMU is set up, and where a buffer is mapped */
++void houji_dump_smmu(struct kgsl_device *device);
++void houji_check_map(struct kgsl_device *device, struct kgsl_memdesc *md, const char *name);
++
+ /* Hold the SMMU on for as long as the GMU or GPU may access memory. */
+ int kgsl_iommu_get_power(struct kgsl_device *device);
+ void kgsl_iommu_put_power(struct kgsl_device *device);
+diff --git a/kgsl_snapshot.c b/kgsl_snapshot.c
+index 8727839..1f03f7b 100644
+--- a/kgsl_snapshot.c
++++ b/kgsl_snapshot.c
+@@ -621,6 +621,12 @@ snapshot:
+ 			atomic_snapshot_phy_addr(device), snapshot->size);
+ }
+ 
++#include <linux/moduleparam.h>
++
++/* Bring-up: reading a hung GPU can take the whole phone down */
++bool houji_skip_snapshot;
++module_param(houji_skip_snapshot, bool, 0400);
++
+ /**
+  * kgsl_device_snapshot() - construct a device snapshot
+  * @device: device to snapshot
+@@ -638,6 +644,14 @@ void kgsl_device_snapshot(struct kgsl_device *device,
+ 	struct kgsl_snapshot *snapshot;
+ 	struct timespec64 boot;
+ 
++	printk(KERN_EMERG "KGSL-STEP: fault reported by %pS, gmu %d%s\n",
++		__builtin_return_address(0), gmu_fault,
++		houji_skip_snapshot ? ", snapshot skipped" : "");
++	if (houji_skip_snapshot) {
++		device->gmu_fault = gmu_fault;
++		return;
++	}
++
+ 	if (device->ftbl->set_isdb_breakpoint_registers)
+ 		device->ftbl->set_isdb_breakpoint_registers(device);
+ 
 diff --git a/kgsl_util.c b/kgsl_util.c
 index fb3ba74..b2bf69f 100644
 --- a/kgsl_util.c

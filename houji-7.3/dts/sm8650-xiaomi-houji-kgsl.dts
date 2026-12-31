@@ -79,7 +79,8 @@
 		/* No secure context: protected buffers need vendor drivers. */
 		gfx3d_user: gfx3d_user {
 			compatible = "qcom,smmu-kgsl-cb";
-			iommus = <&adreno_smmu 0x0 0x0>;
+			/* Upstream gives the GPU both streams */
+			iommus = <&adreno_smmu 0x0 0x0>, <&adreno_smmu 0x1 0x0>;
 		};
 	};
 
@@ -99,8 +100,9 @@
 			 <&gcc GCC_DDRSS_GPU_AXI_CLK>,
 			 <&gcc GCC_GPU_MEMNOC_GFX_CLK>,
 			 <&gpucc GPU_CC_AHB_CLK>,
-			 <&gpucc GPU_CC_HUB_CX_INT_CLK>;
-		clock-names = "gmu_clk", "cxo_clk", "axi_clk", "memnoc_clk", "ahb_clk", "hub_clk";
+			 <&gpucc GPU_CC_HUB_CX_INT_CLK>,
+			 <&gpucc GPU_CC_DEMET_CLK>;
+		clock-names = "gmu_clk", "cxo_clk", "axi_clk", "memnoc_clk", "ahb_clk", "hub_clk", "demet_clk";
 
 		power-domains = <&gpucc GPU_CX_GDSC>, <&gpucc GPU_GX_GDSC>;
 		power-domain-names = "cx", "gx";

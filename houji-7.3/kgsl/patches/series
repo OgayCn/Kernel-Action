@@ -6,4 +6,5 @@
 0006-kgsl-report-GMU-memory-requests.patch
 0007-kgsl-keep-the-upstream-SMMU-powered.patch
 0008-kgsl-fail-cleanly-when-the-GPU-does-not-start.patch
-0009-kgsl-DEBUG-log-the-GPU-start-steps.patch
+0009-kgsl-gen7-start-the-GPU-the-way-upstream-does.patch
+0010-kgsl-DEBUG-log-the-GPU-start-steps.patch
