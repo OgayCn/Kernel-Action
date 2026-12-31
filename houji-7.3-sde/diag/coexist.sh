@@ -9,15 +9,15 @@ test_help='Watch the line move down, pause, then move up.'
 test_pass='KMS events PASSED before and after KGSL open, check both phases by eye'
 
 before_display() {
-    # Keep the text display and its prompts until all three windows end.
+    # Keep the text display until both trials finish. Never offer the old
+    # one-round instructions if the paired program is unavailable.
     # Missing touch evidence is independent of the display verdict.
     if [ "$fw" = ok ] && coexist_board; then
         if [ -x "$H/tcmtest" ]; then
             touch_signal
             return
         fi
-        echo "TOUCH-TEST: coexist preflight v1" >>"$G"
-        limited 30 touch_test || echo "TOUCH-TEST: unavailable" >>"$G"
+        printf 'SENSOR: watch then press v1\nLEVEL: unavailable\nTOUCH-TEST: coexist preflight v1\nTOUCH-TEST: unavailable\n' >>"$G"
     fi
 }
 

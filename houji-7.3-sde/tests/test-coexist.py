@@ -83,6 +83,7 @@ cases = {
 
 harness = r'''
 . ./houji/gpu.sh
+touch_signal() { [ "$name" = success ] || exit 66; echo "window check" >>"$G"; }
 H="$PWD/houji"; G="$PWD/tmp/log"; model="Xiaomi 14"
 sleep() { :; }
 state() { [ -z "$hung" ] || return; echo "read state" >>"$G"; }
@@ -151,14 +152,6 @@ limited() {
     if [ "$2" = small_disk ]; then
         [ "$1" = 40 ] && [ -n "$hung" ] || exit 73
         mark "limited report"; return 0
-    fi
-    if [ "$1" = 30 ]; then
-        test "$2" = touch_test || exit 66
-        case "$name" in
-            success) echo "window check" >>"$G"; return 0;;
-            rd_missing) return 124;;
-        esac
-        return 1
     fi
     [ "$1" = 40 ] || exit 51
     case "$2" in
@@ -280,7 +273,13 @@ for name in "$@"; do
     rc=1
     case "$gpu" in
         ready)
-            if [ "$name" = success ] || [ "$name" = rd_missing ]; then before_display; fi
+            if [ "$name" = success ]; then
+                cp houji/kmstest houji/tcmtest && chmod +x houji/tcmtest || exit 66
+                before_display
+                rm houji/tcmtest
+            elif [ "$name" = rd_missing ]; then
+                before_display
+            fi
             if [ "$name" = lost_script ]; then rm houji/sde-handoff.sh; fi
             display_test; rc=$?; wait
             [ -z "$hung" ] || display_disk;;
