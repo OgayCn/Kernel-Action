@@ -22,6 +22,10 @@ mention=first-stage
 mention=vendor-modprobe
 mention=composer
 mention=direct-firmware-miss
+kgsl-first-bringup=ok
+kgsl-first-client=failed
+n3 fb=32 changed=31 start=31 wr=30 done=30 valid=1 release=31 retire=30 flags=0
+n3 fb=256 changed=205 start=254 wr=252 done=251 valid=0 release=0 retire=0 flags=28
 mention=panic
 """
 old = """NEVER_COPY
@@ -39,7 +43,20 @@ init: init first stage started NEVER_COPY
 init: starting service 'vendor.modprobe'
 init: starting service 'vendor.qti.hardware.display.composer'
 Direct firmware load for gen70900_sqe.fw failed with error -2
+[  23.0] HOUJI-KGSL: first bringup OK
+HOUJI-KGSL: first client FAILED
+HOUJI-KGSL: first client OK NEVER_COPY
+HOUJI-KGSL: first bringup FAILED NEVER_COPY
 """
+sample = "fb=32 changed=31 start=31 wr=30 done=30 valid=1 release=31 retire=30 flags=0"
+for bad in (sample+" NEVER_COPY", sample.replace("fb=32", "fb=33"), sample.replace("changed=31", "changed=33"),
+            sample.replace("start=31", "start=4294967296"), sample.replace("done=30", "done=030"),
+            sample.replace("flags=0", "flags=32"), sample.replace("valid=1", "valid=0"),
+            sample.replace("wr=30", "wr=NEVER_COPY")):
+    old += "HOUJI-N3: " + bad + "\n"
+old += "[   22.1] HOUJI-N3: " + sample + "\n"
+old += "HOUJI-N3: " + sample.replace("wr=30", "wr=31") + "\n"
+old += "HOUJI-N3: fb=256 changed=205 start=254 wr=252 done=251 valid=0 release=0 retire=0 flags=28\n"
 
 def guest(binary, _):
     src = (here / "report.sh").read_text(encoding="utf8")

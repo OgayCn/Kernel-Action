@@ -198,6 +198,10 @@ fixture_unbind() {
     mv dev/dri/card3 gone_node
 }
 fixture_load() {
+    if [ "$case_id" = normal ]; then
+        [ "$#" = 2 ] && [ "$2" = houji_native_report=1 ] || return 64
+        set -- "$1"
+    fi
     [ "$#" = 1 ] && [ "$1" = "$PWD/module" ] && released || return 65
     echo "mock insmod"
     [ "$case_id" != insmod_failure ] || return 1
@@ -259,7 +263,7 @@ run_all() {
         cd "/cases/$case_id" || return 5
         mkfifo stall || return 6
         echo "BEGIN $case_id"
-        sh /handoff
+        if [ "$case_id" = normal ]; then HOUJI_NATIVE_REPORT=1 sh /handoff; else sh /handoff; fi
         echo "END $?"
         sh /handoff
         echo "REPLAY $?"

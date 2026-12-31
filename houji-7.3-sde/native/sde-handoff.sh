@@ -166,7 +166,10 @@ log "upstream $previous-DSI-1"
 bounded 10 console release_console
 bounded 20 unbind unbind_mdss
 bounded 8 release wait_release
-bounded 40 insmod insmod "$module"
+if [ "${HOUJI_NATIVE_REPORT:-}" = 1 ]; then
+    set -- houji_native_report=1
+fi
+bounded 40 insmod insmod "$module" "$@"
 [ -d "$sys/module/msm_drm" ] && [ ! -e "$old" ] || fail "module state"
 bounded 22 vendor wait_panel "$new" 20
 IFS= read -r current < "$once/card" || fail vendor

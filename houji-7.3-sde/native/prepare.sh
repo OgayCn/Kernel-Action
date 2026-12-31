@@ -117,7 +117,7 @@ request || stop no-request
 note attempt || exit 1
 timeout -s KILL 45 sh /houji/guard-storage.sh || stop storage-failed
 note protected || exit 1
-if ! sh /houji/sde-handoff.sh; then
+if ! HOUJI_NATIVE_REPORT=1 sh /houji/sde-handoff.sh; then
     observe
     stop display-failed
 fi

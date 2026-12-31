@@ -1,0 +1,135 @@
+Subject: [PATCH] kgsl: bound the initial client and bringup markers per registration
+
+Use the existing minor and file locks to record two independent first
+attempts. Emit only fixed result labels outside these locks. A client
+may fail before startup or after first_open succeeded. Concurrent clients
+need not reach both boundaries in the same order.
+
+Origin: houji android18-7.3-lts, native client diagnostics
+---
+diff --git a/kgsl.c b/kgsl.c
+index 10f7e30..6f89641 100644
+--- a/kgsl.c
++++ b/kgsl.c
+@@ -923,7 +923,7 @@ struct kgsl_device *kgsl_get_device(int dev_idx)
+ 	return ret;
+ }
+ 
+-static struct kgsl_device *kgsl_get_minor(int minor)
++static struct kgsl_device *kgsl_get_minor(int minor, bool *first_client)
+ {
+ 	struct kgsl_device *ret = NULL;
+ 
+@@ -932,6 +932,10 @@ static struct kgsl_device *kgsl_get_minor(int minor)
+ 
+ 	mutex_lock(&kgsl_driver.devlock);
+ 	ret = kgsl_driver.devp[minor];
++	if (ret && !ret->houji_client_seen) {
++		ret->houji_client_seen = true;
++		*first_client = true;
++	}
+ 	mutex_unlock(&kgsl_driver.devlock);
+ 
+ 	return ret;
+@@ -1495,13 +1499,15 @@ static int kgsl_release(struct inode *inodep, struct file *filep)
+ 
+ static int kgsl_open_device(struct kgsl_device *device)
+ {
++	bool first_bringup = false;
+ 	int result = 0;
+ 
+ 	mutex_lock(&device->file_mutex);
+ 	if (device->open_count == 0) {
++		first_bringup = !device->houji_bringup_seen;
++		device->houji_bringup_seen = true;
+ 		kgsl_mutex_lock(&device->mutex);
+ 		result = device->ftbl->first_open(device);
+-		houji_result("first_open", result);
+ 		kgsl_mutex_unlock(&device->mutex);
+ 
+ 		if (result)
+@@ -1510,31 +1516,33 @@ static int kgsl_open_device(struct kgsl_device *device)
+ 	device->open_count++;
+ out:
+ 	mutex_unlock(&device->file_mutex);
++	if (first_bringup) {
++		if (result)
++			pr_info("HOUJI-KGSL: first bringup FAILED\n");
++		else
++			pr_info("HOUJI-KGSL: first bringup OK\n");
++	}
+ 	return result;
+ }
+ 
+ static int kgsl_open(struct inode *inodep, struct file *filep)
+ {
++	bool first_client = false;
+ 	int result;
+ 	struct kgsl_device_private *dev_priv;
+ 	struct kgsl_device *device;
+ 	unsigned int minor = iminor(inodep);
+ 
+-	device = kgsl_get_minor(minor);
++	device = kgsl_get_minor(minor, &first_client);
+ 	if (device == NULL) {
+ 		pr_err("kgsl: No device found\n");
+ 		return -ENODEV;
+ 	}
+ 
+-	houji_step("open by");
+-	houji_step(current->comm);
+-
+ 	result = pm_runtime_resume_and_get(&device->pdev->dev);
+ 	if (result < 0) {
+-		dev_err(device->dev,
+-			     "Runtime PM: Unable to wake up the device, rc = %d\n",
+-			     result);
+-		return result;
++		pr_err("kgsl: runtime PM resume failed\n");
++		goto done;
+ 	}
+ 	result = 0;
+ 
+@@ -1564,12 +1572,18 @@ static int kgsl_open(struct inode *inodep, struct file *filep)
+ 	}
+ 
+ err:
+-	houji_result("open", result);
+ 	if (result) {
+ 		filep->private_data = NULL;
+ 		kfree(dev_priv);
+ 		pm_runtime_put(&device->pdev->dev);
+ 	}
++done:
++	if (first_client) {
++		if (result)
++			pr_info("HOUJI-KGSL: first client FAILED\n");
++		else
++			pr_info("HOUJI-KGSL: first client OK\n");
++	}
+ 	return result;
+ }
+ 
+@@ -5177,6 +5191,8 @@ static int _register_device(struct kgsl_device *device)
+ 	mutex_lock(&kgsl_driver.devlock);
+ 	for (minor = 0; minor < ARRAY_SIZE(kgsl_driver.devp); minor++) {
+ 		if (kgsl_driver.devp[minor] == NULL) {
++			device->houji_client_seen = false;
++			device->houji_bringup_seen = false;
+ 			kgsl_driver.devp[minor] = device;
+ 			break;
+ 		}
+diff --git a/kgsl_device.h b/kgsl_device.h
+index 8d7222e..726e259 100644
+--- a/kgsl_device.h
++++ b/kgsl_device.h
+@@ -406,6 +406,9 @@ struct kgsl_device {
+ 	struct mutex file_mutex;
+ 	/** @host_based_dcvs: Set when KGSL is in charge of DCVS */
+ 	bool host_based_dcvs;
++	/* Independent first attempts per registration, not per power cycle. */
++	bool houji_client_seen; /* kgsl_driver.devlock */
++	bool houji_bringup_seen; /* file_mutex */
+ };
+ 
+ #define KGSL_MMU_DEVICE(_mmu) \

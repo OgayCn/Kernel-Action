@@ -2,7 +2,7 @@ name: 小米 14 / 7.3 KGSL 编译检查
 # 只检查高通 GPU 驱动能否针对 7.3 编译，不产出可刷的包
 on:
   push:
-    branches: [port/houji-android18-7.3, port/houji-android18-7.3-kgsl]
+    branches: [port/houji-android18-7.3, port/houji-android18-7.3-kgsl, port/houji-7.3-kgsl-check]
     paths: ['houji-7.3/kgsl/**', '.github/workflows/houji-kgsl.yml']
 permissions:
   contents: read
@@ -34,6 +34,14 @@ jobs:
           scripts/config -d RUST -d DEBUG_INFO_BTF -d MODVERSIONS; make -s olddefconfig; make -s -j"$(nproc)" modules_prepare
       - name: 编译 KGSL
         run: MODPOST_WARN=1 bash houji-7.3/kgsl/build.sh "$RUNNER_TEMP/k" out
+      - name: 检查 GPU 首次打开的记录
+        run: |
+          test ! -s out/errors.txt
+          for phase in client bringup; do
+            for result in OK FAILED; do
+              grep -aFq "HOUJI-KGSL: first $phase $result" out/msm_kgsl.ko
+            done
+          done
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: kgsl-build, path: out, retention-days: 7, if-no-files-found: ignore }

@@ -4,7 +4,28 @@ function mark(label) {
     if (!seen[label]++)
         print label
 }
+function n3(sample,   a,i,v,k,n) {
+    if (length(sample)>175 || sample !~ /^fb=(1|32|256|1024|4096|16384) changed=[0-9]+ start=[0-9]+ wr=[0-9]+ done=[0-9]+ valid=[01] release=[0-9]+ retire=[0-9]+ flags=[0-9]+$/)
+        return
+    n=split(sample,a," ")
+    if (n!=9) return
+    for (i=1;i<=9;i++) {
+        if (split(a[i],k,"=")!=2 || length(k[2])>10 || k[2] ~ /^0[0-9]/ || k[2]+0>4294967295) return
+        v[i]=k[2]+0
+    }
+    if (v[2]>v[1] || v[9]>31 || (!v[6] && (v[7] || v[8]))) return
+    if (!point[v[1]]++) mark("n3 " sample)
+}
 {
+    if (/HOUJI-KGSL: first bringup OK$/) mark("kgsl-first-bringup=ok")
+    if (/HOUJI-KGSL: first bringup FAILED$/) mark("kgsl-first-bringup=failed")
+    if (/HOUJI-KGSL: first client OK$/) mark("kgsl-first-client=ok")
+    if (/HOUJI-KGSL: first client FAILED$/) mark("kgsl-first-client=failed")
+    pos=index($0, "HOUJI-N3: ")
+    if (pos) {
+        n3(substr($0, pos+length("HOUJI-N3: ")))
+        next
+    }
     i = index($0, "HOUJI-NATIVE: ")
     if (i) {
         s = substr($0, i+length("HOUJI-NATIVE: "))

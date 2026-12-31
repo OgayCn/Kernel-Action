@@ -79,7 +79,7 @@ def guest(binary, starter, volume, fixture, release, mode):
             "dropped": press+struct.pack("<qqHHi", 0, 0, 0, 3, 0)+release_key,
             "truncated": press+release_key[:-1]}.get(mode, release_key+press+release_key)
     before = 'echo GUARD >/dev/console\nmkdir /dev/.houji-storage || exit 1\necho fixed >/dev/.houji-storage/expected\n'
-    display = 'echo SDE >/dev/console\n'
+    display = '[ "$HOUJI_NATIVE_REPORT" = 1 ] || exit 1\necho SDE >/dev/console\n'
     gpu = 'echo KGSL >/dev/console\n[ "$#" = 1 ] && [ "$1" = --before-init ] || exit 1\n'
     obs = 'echo "HOUJI-OBSERVE: counters=unknown"\n'
     touch = 'echo "HOUJI-TOUCH: passive bound=unknown"\n'
