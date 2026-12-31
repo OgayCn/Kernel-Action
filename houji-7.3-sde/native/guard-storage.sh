@@ -37,7 +37,8 @@ geometry() {
     parent=${path%/*}
     b=/dev/${path##*/}
     device=$(readlink -f "$parent/device") || return 1
-    case "$device" in */1d84000.ufshc/host*/target*/*) ;; *) return 1;; esac
+    case "$device" in /sys/devices/platform/soc/1d84000.ufshc/host*/target*/*) ;; *) return 1;; esac
+    [ "$(readlink -f "${device%/host*}/subsystem")" = /sys/bus/platform ] || return 1
     [ "$parent" = "$device/block/${parent##*/}" ] || return 1
     bus=${device##*/}
     host=${bus%%:*}

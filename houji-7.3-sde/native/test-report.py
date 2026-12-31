@@ -14,6 +14,8 @@ Presence only. Missing markers are inconclusive.
 [current]
 stage=prior-attempt
 [previous]
+stage=starter-unavailable
+stage=prompt-unavailable
 stage=attempt
 stage=protected
 """ + graphics + "\ncounters=unknown\n" + touch + """
@@ -29,6 +31,8 @@ n3 fb=256 changed=205 start=254 wr=252 done=251 valid=0 release=0 retire=0 flags
 mention=panic
 """
 old = """NEVER_COPY
+HOUJI-NATIVE: starter-unavailable
+HOUJI-NATIVE: prompt-unavailable
 HOUJI-NATIVE: attempt
 HOUJI-NATIVE: protected
 HOUJI-NATIVE: protected

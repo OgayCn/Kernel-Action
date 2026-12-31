@@ -80,6 +80,8 @@ android() {
         [ -r /proc/bootconfig ] && [ -r /proc/cmdline ] || return 1
     awk '{
         for (i=1; i<=NF; i++) {
+            if ($i ~ /^androidboot.hardware=/ && $i!="androidboot.hardware=qcom") exit 1
+            if ($i ~ /^androidboot.boot_devices=/ && $i!="androidboot.boot_devices=soc/1d84000.ufshc") exit 1
             if ($i ~ /^androidboot.mode=/ && $i!="androidboot.mode=normal") exit 1
             if ($i ~ /^androidboot.force_normal_boot=/ && $i!="androidboot.force_normal_boot=0") exit 1
             if ($i ~ /^androidboot.fstab_suffix=/ && $i!="androidboot.fstab_suffix=qcom") exit 1
@@ -87,33 +89,57 @@ android() {
     }' /proc/cmdline || return 1
     awk '
         $1=="androidboot.hardware" {hw++; if ($2!="=" || $3!="\"qcom\"" || NF!=3) bad=1}
-        $1=="androidboot.fstab_suffix" && $3!="\"qcom\"" {bad=1}
+        $1=="androidboot.fstab_suffix" {suffix++; if ($2!="=" || $3!="\"qcom\"" || NF!=3) bad=1}
         $1=="androidboot.boot_devices" {dev++; if ($2!="=" || $3!="\"soc/1d84000.ufshc\"" || NF!=3) bad=1}
-        $1=="androidboot.mode" && $3!="\"normal\"" {bad=1}
-        $1=="androidboot.force_normal_boot" && $3!="\"0\"" {bad=1}
-        END {exit (bad || dev!=1 || hw!=1)}
+        $1=="androidboot.mode" {mode++; if ($2!="=" || $3!="\"normal\"" || NF!=3) bad=1}
+        $1=="androidboot.force_normal_boot" {force++; if ($2!="=" || $3!="\"0\"" || NF!=3) bad=1}
+        END {exit (bad || dev!=1 || hw!=1 || suffix>1 || mode>1 || force>1)}
     ' /proc/bootconfig
 }
 
-# Only a fresh volume-up press and release on gpio-keys can request this
-# test. No touch input. There is no background reader after this step.
-request() {
-    local item event=
+console_ready() {
+    local v name
+    [ -c /dev/tty1 ] && [ -r /sys/class/graphics/fb0/name ] &&
+        [ "$(cat /sys/class/graphics/fb0/name)" = msmdrmfb ] || return 1
+    for v in /sys/class/vtconsole/vtcon*; do
+        [ -d "$v" ] || continue
+        IFS= read -r name < "$v/name" || return 1
+        case "$name" in *"frame buffer"*) ;; *) continue;; esac
+        [ "$(cat "$v/bind")" = 1 ] && return 0
+    done
+    return 1
+}
+
+find_key() {
+    local item
+    event=
     for item in /sys/class/input/event*; do
         [ -r "$item/device/name" ] && [ "$(cat "$item/device/name")" = gpio-keys ] || continue
         [ -z "$event" ] || return 1
         event=/dev/input/${item##*/}
     done
-    [ -n "$event" ] && [ -c "$event" ] && [ -c /dev/tty1 ] || return 1
+    [ -n "$event" ] && [ -c "$event" ]
+}
+
+# A tty alone does not mean that the screen can display the prompt.
+# Both the framebuffer console and the key can finish probing late.
+prompt() {
+    local tries=0
+    until console_ready && find_key; do
+        [ "$tries" -lt 10 ] || return 1
+        tries=$((tries+1))
+        sleep 1 || return 1
+    done
     printf '\033[2J\033[HHouji 7.3.6  |  Native display test\n\nVolume Up once to start Android.\nNo press: stop after 60s.\n' > /dev/tty1 || return 1
-    /houji/volume < "$event"
 }
 
 board || exit 1
 previous
 android || stop prerequisites
 note prepared || exit 1
-request || stop no-request
+prompt || stop prompt-unavailable
+# Only a fresh press and release can request Android. No background reader.
+/houji/volume < "$event" || stop no-request
 note attempt || exit 1
 timeout -s KILL 45 sh /houji/guard-storage.sh || stop storage-failed
 note protected || exit 1

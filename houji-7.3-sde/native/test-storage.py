@@ -68,8 +68,11 @@ def guest(binary, mode):
     script = (HERE / "guard-storage.sh").read_text(encoding="utf-8")
     # This guest has a PCI UFS host. Keep the phone-only guard in one test.
     if mode != "foreign":
-        assert script.count("*/1d84000.ufshc/host*") == 1
-        script = script.replace("*/1d84000.ufshc/host*", "*/pci*/host*")
+        host = "/sys/devices/platform/soc/1d84000.ufshc/host*"
+        assert script.count(host) == script.count("/sys/bus/platform") == 1
+        script = script.replace(host, "*/pci*/host*")
+        if mode != "wrong_bus":
+            script = script.replace("/sys/bus/platform", "/sys/bus/pci")
     if mode == "short_read":
         assert script.count("count=256") == 1
         script = script.replace("count=256", "count=255")
@@ -168,6 +171,7 @@ if __name__ == "__main__":
         parser.error("QEMU unavailable")
     for case, want in {"normal": "READY masks=2 samples=6", "duplicate": "STOP duplicate",
                        "disabled": "STOP overlay", "foreign": "STOP geometry", "short": "STOP geometry",
+                       "wrong_bus": "STOP geometry",
                        "previous": "STOP previous", "overlap": "STOP overlap", "short_read": "STOP samples",
                        "nonzero": "STOP samples", "missing": "STOP missing"}.items():
         run(args, case, want)

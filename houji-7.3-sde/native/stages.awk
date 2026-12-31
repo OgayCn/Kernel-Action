@@ -29,7 +29,7 @@ function n3(sample,   a,i,v,k,n) {
     i = index($0, "HOUJI-NATIVE: ")
     if (i) {
         s = substr($0, i+length("HOUJI-NATIVE: "))
-        if (s ~ /^(preparing|prepared|attempt|protected|display-registered|gpu-registered|ready|handoff|prior-dmesg|prior-attempt|prior-unreadable|prerequisites|no-request|storage-failed|display-failed|gpu-failed|storage-changed|mount-failed|cleanup-failed|exec-failed|stopped|observe-unavailable|touch-passive-unavailable)$/)
+        if (s ~ /^(preparing|prepared|attempt|protected|display-registered|gpu-registered|ready|handoff|prior-dmesg|prior-attempt|prior-unreadable|prerequisites|starter-unavailable|prompt-unavailable|no-request|storage-failed|display-failed|gpu-failed|storage-changed|mount-failed|cleanup-failed|exec-failed|stopped|observe-unavailable|touch-passive-unavailable)$/)
             mark("stage=" s)
         if (s ~ /^HOUJI-OBSERVE: drm=(registered|unknown) panel=(connected|disconnected|unknown) enabled=(enabled|disabled|unknown) gpu=(registered|unknown) gmu=(bound|unknown) heap=(registered|unknown)$/)
             mark(substr(s, length("HOUJI-OBSERVE: ")+1))

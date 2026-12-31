@@ -20,6 +20,11 @@ cases = {
     "missing_config": "prerequisites", "wrong_device": "prerequisites", "extra_device": "prerequisites",
     "recovery": "prerequisites", "missing_fstab": "prerequisites", "no_init": "prerequisites",
     "wrong_hardware": "prerequisites", "wrong_suffix": "prerequisites", "cmd_charger": "prerequisites",
+    "cmd_other_device": "prerequisites", "cmd_other_board": "prerequisites", "cmd_valid": "init",
+    "missing_device": "prerequisites", "multi_device": "prerequisites", "multi_mode": "prerequisites",
+    "multi_suffix": "prerequisites", "multi_force": "prerequisites", "bootloader": "init",
+    "wrong_fb": "prompt-unavailable", "dummy_vt": "prompt-unavailable", "no_fbcon": "prompt-unavailable",
+    "no_key": "prompt-unavailable", "two_keys": "prompt-unavailable", "late_prompt": "init",
     "cmd_force": "prerequisites", "recovery_binary": "prerequisites",
     "no_release": "no-request", "repeat": "no-request", "wrong_key": "no-request", "truncated": "no-request",
     "dropped": "no-request", "held": "no-request", "held_repress": "init", "idle": "no-request",
@@ -41,6 +46,34 @@ def event(code, value):
     return struct.pack("<qqHHi", 0, 0, 1, code, value)
 
 
+def add_bootconfig(rd, mode):
+    # Let the tested kernel, including its XBC parser and procfs formatter,
+    # supply the actual input seen by prepare.sh. Synthetic bootloader fields.
+    if mode == "missing_config":
+        return rd
+    config = "androidboot.hardware=qcom\nandroidboot.load_modules_parallel=true\n"
+    if mode != "missing_device":
+        config += "androidboot.boot_devices=soc/1d84000.ufshc\n"
+    if mode != "bootloader":
+        config += "androidboot.force_normal_boot=0\n"
+    if mode == "wrong_hardware":
+        config = config.replace("qcom", "other")
+    if mode == "wrong_device":
+        config = config.replace("1d84000", "1d84001")
+    config += {
+        "wrong_suffix": "androidboot.fstab_suffix=other\n",
+        "extra_device": "androidboot.boot_devices=other\n",
+        "multi_device": "androidboot.boot_devices+=other\n",
+        "multi_mode": "androidboot.mode=normal,charger\n",
+        "multi_suffix": "androidboot.fstab_suffix=qcom,other\n",
+        "multi_force": "androidboot.force_normal_boot+=1\n",
+        "recovery": "androidboot.mode=recovery\n",
+    }.get(mode, "")
+    data = config.encode("ascii")
+    data += bytes(-(len(rd)+len(data)) % 4)
+    return rd + data + struct.pack("<II", len(data), sum(data)) + b"#BOOTCONFIG\n"
+
+
 def guest(binary, starter, volume, fixture, release, mode):
     prep = (HERE / "prepare.sh").read_text(encoding="utf8")
     if mode != "foreign":
@@ -48,9 +81,18 @@ def guest(binary, starter, volume, fixture, release, mode):
         begin, end = prep.index("board() {"), prep.index("android() {")
         prep = prep[:begin] + 'board() { grep -q linux,dummy-virt /sys/firmware/devicetree/base/compatible; }\n' + prep[end:]
         prep = prep.replace("pstore=/sys/fs/pstore", "pstore=/fixtures/old")
-        prep = prep.replace("/proc/bootconfig", "/fixtures/config")
-        prep = prep.replace("/proc/cmdline", "/fixtures/cmdline")
         prep = prep.replace("/dev/pmsg0", "/dev/console")
+        prep = prep.replace("/sys/class/graphics/", "/fixtures/graphics/")
+        prep = prep.replace("/sys/class/vtconsole/", "/fixtures/vtconsole/")
+        assert 'sleep 1 || return 1' in prep
+        delay = "sleep 0.1 || return 1"
+        if mode == "late_prompt":
+            delay = """case "$tries" in
+                2) echo msmdrmfb >/fixtures/graphics/fb0/name ;;
+                3) echo 1 >/fixtures/vtconsole/vtcon7/bind ;;
+                4) echo gpio-keys >/fixtures/input/event1/device/name ;;
+                esac"""
+        prep = prep.replace("sleep 1 || return 1", delay)
         prep = prep.replace("for item in /sys/class/input/event*; do", "for item in /fixtures/input/event*; do")
         assert "event=/dev/input/" in prep
         prep = prep.replace("event=/dev/", "event=/fixtures/dev/")
@@ -60,19 +102,6 @@ def guest(binary, starter, volume, fixture, release, mode):
         if mode != "not_evdev":
             arg = "held" if mode in ("held", "held_repress") else mode
             prep = prep.replace("/houji/volume <", f"/houji/test-volume {arg} <")
-    config = 'androidboot.boot_devices = "soc/1d84000.ufshc"\nandroidboot.force_normal_boot = "0"\n'
-    config += 'androidboot.hardware = "qcom"\n'
-    if mode == "wrong_hardware":
-        config = config.replace("qcom", "other")
-    if mode == "wrong_suffix":
-        config += 'androidboot.fstab_suffix = "other"\n'
-    cmdline = {"cmd_charger": "androidboot.mode=charger", "cmd_force": "androidboot.force_normal_boot=1"}.get(mode, "bootconfig")
-    if mode == "wrong_device":
-        config = config.replace("1d84000", "1d84001")
-    if mode == "extra_device":
-        config += 'androidboot.boot_devices = "other"\n'
-    if mode == "recovery":
-        config += 'androidboot.mode = "recovery"\n'
     press, release_key = event(115, 1), event(115, 0)
     feed = {"no_release": press, "repeat": event(115, 2) + release_key, "wrong_key": event(114, 1)+release_key,
             "held": press+release_key, "held_repress": press+release_key+press+release_key,
@@ -95,15 +124,23 @@ def guest(binary, starter, volume, fixture, release, mode):
         obs = "exit 1\n"
     blobs = {"dev/null": (1, 3), "dev/console": (5, 1), "init": init, "houji/start": starter,
              "houji/bin/busybox": binary, "houji/prepare.sh": prep,
-             "houji/volume": volume, "houji/test-volume": fixture, "fixtures/cmdline": cmdline+"\n",
+             "houji/volume": volume, "houji/test-volume": fixture,
              "houji/guard-storage.sh": before, "houji/sde-handoff.sh": display,
              "houji/graphics-ready.sh": gpu, "houji/observe.sh": obs, "houji/touch-passive.sh": touch,
              "houji/msm_drm.ko": "fixture", "houji/msm_kgsl.ko": "fixture",
              "first_stage_ramdisk/fstab.qcom": "fixture",
              f"lib/modules/{release}/modules.load": "fixture", f"lib/modules/{release}/modules.dep": "fixture",
-             "fixtures/old": None, "fixtures/config": config, "fixtures/input/event1/device/name": "gpio-keys\n",
+             "fixtures/old": None,
+             "fixtures/graphics/fb0/name": "other\n" if mode in ("wrong_fb", "late_prompt") else "msmdrmfb\n",
+             "fixtures/vtconsole/vtcon0/name": "(S) dummy device\n", "fixtures/vtconsole/vtcon0/bind": "1\n",
+             "fixtures/vtconsole/vtcon7/name": "(S) dummy device\n" if mode == "dummy_vt" else "(M) frame buffer device\n",
+             "fixtures/vtconsole/vtcon7/bind": "0\n" if mode in ("no_fbcon", "late_prompt") else "1\n",
+             "fixtures/input/event1/device/name": "other\n" if mode in ("no_key", "late_prompt") else "gpio-keys\n",
              "fixtures/dev/input/event1": feed, "fixtures/ufs/houji_overlay": "Y\n",
              "fixtures/ufs/houji_blocked_writes": "0\n", "fixtures/ufs/houji_blank": "other\n" if mode == "changed" else "fixed\n"}
+    if mode == "two_keys":
+        blobs["fixtures/input/event2/device/name"] = "gpio-keys\n"
+        blobs["fixtures/dev/input/event2"] = feed
     if mode == "old_attempt":
         blobs["fixtures/old/pmsg-ramoops-0"] = b"\0HOUJI-NATIVE: attempt\n"
     if mode == "binary":
@@ -116,8 +153,7 @@ def guest(binary, starter, volume, fixture, release, mode):
         blobs["fixtures/old/dmesg-ramoops-0"] = "fixture"
     if mode == "bad_interpreter":
         blobs["init"] = "#!/absent/interpreter\n"
-    for which, path in [("missing_fstab", "first_stage_ramdisk/fstab.qcom"), ("no_init", "init"),
-                        ("missing_config", "fixtures/config")]:
+    for which, path in [("missing_fstab", "first_stage_ramdisk/fstab.qcom"), ("no_init", "init")]:
         if mode == which:
             del blobs[path]
     entries = {}
@@ -131,13 +167,17 @@ def guest(binary, starter, volume, fixture, release, mode):
 def run(args, mode, expected, binary, starter, release):
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
-        (path / "ramdisk").write_bytes(guest(binary, starter, args.volume.read_bytes(),
-                                             args.test_volume.read_bytes(), release, mode))
+        rd = guest(binary, starter, args.volume.read_bytes(), args.test_volume.read_bytes(), release, mode)
+        (path / "ramdisk").write_bytes(add_bootconfig(rd, mode))
+        extra = {"cmd_charger": "androidboot.mode=charger", "cmd_force": "androidboot.force_normal_boot=1",
+                 "cmd_other_device": "androidboot.boot_devices=soc/1d84001.ufshc",
+                 "cmd_other_board": "androidboot.hardware=other",
+                 "cmd_valid": "androidboot.mode=normal androidboot.fstab_suffix=qcom"}.get(mode, "")
         env = dict(os.environ, HOME=temp, USERPROFILE=temp, TEMP=temp, TMP=temp, APPDATA=temp, LOCALAPPDATA=temp)
         cmd = [args.qemu.resolve(), "-no-user-config", "-nodefaults", "-display", "none", "-monitor", "none",
                "-nic", "none", "-serial", "stdio", "-no-reboot", "-accel", "tcg", "-machine", "virt,gic-version=3",
                "-cpu", "max", "-smp", "2", "-m", "2G", "-kernel", args.kernel.resolve(), "-initrd", "ramdisk",
-               "-append", "console=ttyAMA0 rdinit=/houji/start panic=-1 loglevel=3"]
+               "-append", "console=ttyAMA0 rdinit=/houji/start panic=-1 loglevel=3 bootconfig " + extra]
         out = path / "output"
         with out.open("wb") as stream, subprocess.Popen(cmd, cwd=temp, env=env, stdin=subprocess.DEVNULL,
                 stdout=stream, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as p:
