@@ -157,6 +157,8 @@ jobs:
         with: { name: wp-test, path: 'wp-test-*.log', retention-days: 14 }
   package:
     name: AK3 测试包
+    # Validation branches ending in -ci stop after the full kernel and guest tests.
+    if: ${{ !endsWith(github.ref_name, '-ci') }}
     needs: [dtb, qemu, writeprotect]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
