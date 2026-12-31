@@ -21,3 +21,4 @@
 0021-sde-pair-command-flips-with-read-pointer-samples.patch
 0022-sde-observe-command-progress-without-events.patch
 0023-sde-read-only-n3-fence-counters.patch
+0024-sde-record-bounded-n3-boot-samples.patch

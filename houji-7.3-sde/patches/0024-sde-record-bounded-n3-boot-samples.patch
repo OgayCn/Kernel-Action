@@ -1,0 +1,80 @@
+Subject: [PATCH] drm/sde: record six optional N3 progress samples during boot
+
+Leave this off by default. With an explicit boot diagnostic parameter,
+take independent counters in the existing N3 commit hook, including the
+two timeline completion counts. Only observe bound objects in the caller.
+Avoid new locks, object traversal, workers and console flushes in the
+submission path. The counts can race, and do not prove per-frame timing.
+
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index 5608476..4d1a33d 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -19,6 +19,8 @@
+ 
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+ #include <linux/sort.h>
++#include <linux/moduleparam.h>
++#include <linux/printk.h>
+ #include <linux/debugfs.h>
+ #include <linux/ktime.h>
+ #include <drm/sde_drm.h>
+@@ -4879,6 +4881,49 @@ int sde_crtc_reset_hw(struct drm_crtc *crtc, struct drm_crtc_state *old_state,
+ 	return !recovery_events ? 0 : -EAGAIN;
+ }
+ 
++static bool houji_native_report;
++module_param_named(houji_native_report, houji_native_report, bool, 0444);
++
++/* The current bind holds both DRM objects. Their fence contexts live
++ * until teardown. No locks, worker, buffer inspection or fence walking.
++ * Independent cumulative samples before kickoff, NOT per-frame proofs.
++ */
++static void sde_cmd_boot_sample(struct sde_cmd_progress *p, struct drm_crtc *crtc,
++		struct drm_connector *conn)
++{
++	struct sde_fence_context *out, *ret;
++	u32 fb, valid, release = 0, retire = 0, faults = 0;
++
++	if (!houji_native_report)
++		return;
++	fb = (u32)atomic_read(&p->fb);
++	if (fb != 1 && fb != 32 && fb != 256 && fb != 1024 &&
++	    fb != 4096 && fb != 16384)
++		return;
++	out = to_sde_crtc(crtc)->output_fence;
++	ret = to_sde_connector(conn)->retire_fence;
++	valid = !IS_ERR_OR_NULL(out) && !IS_ERR_OR_NULL(ret) &&
++		out->drm_id == crtc->base.id && ret->drm_id == conn->base.id;
++	if (valid) {
++		release = READ_ONCE(out->done_count);
++		retire = READ_ONCE(ret->done_count);
++		if (READ_ONCE(out->signal_error_count) || READ_ONCE(ret->signal_error_count))
++			faults |= 1;
++		if (READ_ONCE(out->reset_count) || READ_ONCE(ret->reset_count))
++			faults |= 2;
++	}
++	if (atomic_read(&p->wr_expired) || atomic_read(&p->done_expired))
++		faults |= 4;
++	if (atomic_read(&p->replay) || atomic_read(&p->idle))
++		faults |= 8;
++	if (atomic_read(&p->reset) || atomic_read(&p->route_change))
++		faults |= 16;
++	printk_deferred(KERN_NOTICE "HOUJI-N3: fb=%u changed=%u start=%u wr=%u done=%u valid=%u release=%u retire=%u flags=%u\n",
++			fb, (u32)atomic_read(&p->changed), (u32)atomic_read(&p->start),
++			(u32)atomic_read(&p->wr), (u32)atomic_read(&p->done),
++			valid, release, retire, faults);
++}
++
+ /* After swap the old state retains the transaction. A plane on the current
+  * CRTC can be absent from this transaction, or retain the same framebuffer.
+  * Compare objects only, without inspecting any pixels or saving the objects.
+@@ -4931,6 +4976,8 @@ static void sde_cmd_note_commit(struct drm_encoder *enc, struct drm_crtc *crtc,
+ 	if (changed)
+ 		atomic_inc(&p->changed);
+ 	atomic_inc(fb ? &p->fb : &p->empty);
++	if (fb)
++		sde_cmd_boot_sample(p, crtc, conn);
+ }
+ 
+ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,

@@ -31,6 +31,9 @@ assert "DEFINE_SHOW_ATTRIBUTE(sde_cmd_progress)" in enc
 assert "sde_enc->ctl_done_supported && sde_enc->num_phys_encs == 1" in enc
 hook = extract(crtc, "sde_cmd_note_commit")
 assert "event" not in hook
+report = extract(crtc, "sde_cmd_boot_sample")
+assert 'module_param_named(houji_native_report, houji_native_report, bool, 0444)' in crtc
+assert all(s not in report for s in ("spin_lock", "mutex", "plane", "fence_list", "schedule_work"))
 debug = extract(enc, "sde_cmd_progress_show")
 assert "ops." not in debug and "lock" not in debug and "printk" not in debug
 with tempfile.TemporaryDirectory() as tmp:
@@ -39,7 +42,7 @@ with tempfile.TemporaryDirectory() as tmp:
         re.search(r"^struct sde_cmd_progress \{.*?^\};", h, re.S | re.M)[0] + "\n",
         encoding="utf-8")
     (target / "replay.inc").write_text(
-        hook + debug + statements(enc, "sde_encoder_helper_trigger_start sde_encoder_helper_wait_for_irq")
+        report + hook + debug + statements(enc, "sde_encoder_helper_trigger_start sde_encoder_helper_wait_for_irq")
         + statements(cmd, "_sde_encoder_phys_signal_frame_done sde_encoder_phys_cmd_ctl_done_irq "
                     "sde_encoder_phys_cmd_wr_ptr_irq _sde_encoder_phys_cmd_is_scheduler_idle "
                     "sde_encoder_phys_cmd_trigger_start"), encoding="utf-8")

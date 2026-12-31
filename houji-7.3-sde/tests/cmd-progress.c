@@ -25,9 +25,20 @@ struct drm_crtc_state {
 	void *state;
 	struct { int hdisplay, vdisplay, clock; } mode;
 };
-struct drm_crtc { struct object base; struct drm_crtc_state *state; struct drm_plane *planes; };
+struct sde_fence_context { u32 drm_id, done_count, signal_error_count, reset_count; };
+struct drm_crtc { struct object base; struct drm_crtc_state *state; struct drm_plane *planes;
+	struct sde_fence_context *output_fence; };
 struct binding { struct drm_crtc *crtc; struct drm_encoder *best_encoder; };
-struct drm_connector { struct object base; int connector_type; struct binding *state; };
+struct drm_connector { struct object base; int connector_type; struct binding *state;
+	struct sde_fence_context *retire_fence; };
+#define to_sde_crtc(c) (c)
+#define to_sde_connector(c) (c)
+#define IS_ERR_OR_NULL(p) (!(p) || (uintptr_t)(p) >= (uintptr_t)-4095)
+static bool houji_native_report;
+static int reports;
+static char message[256];
+#define KERN_NOTICE ""
+#define printk_deferred(...) do { ++reports; snprintf(message, sizeof(message), __VA_ARGS__); } while (0)
 struct sde_crtc_state {
 	struct drm_crtc_state base;
 	unsigned num_connectors;
@@ -126,9 +137,9 @@ int main(void)
 	struct sde_cmd_progress *p = &v.progress;
 	struct drm_crtc_state old = { .state = buf };
 	struct sde_crtc_state s = { .base = {true, true, 8, NULL, {1200,2670,150000}}, .num_connectors=1 };
-	struct drm_crtc crtc = { {36}, &s.base, NULL };
+	struct drm_crtc crtc = { {36}, &s.base, NULL, NULL };
 	struct binding link = { &crtc, &v.base };
-	struct drm_connector conn = { {52}, DRM_MODE_CONNECTOR_DSI, &link };
+	struct drm_connector conn = { {52}, DRM_MODE_CONNECTOR_DSI, &link, NULL };
 	struct drm_plane_state a = { &crtc, &buf[0], 8,8,8,8 }, b = a;
 	struct drm_plane plane = { &a, &b, NULL };
 	struct sde_hw_ctl ctl = { .ops={trigger, idle, NULL} };
@@ -201,5 +212,32 @@ int main(void)
 	assert(!sde_cmd_progress_show(&file,NULL));
 	assert(strstr(file.buf,"enc=45 connector=52 crtc=37 wr_idx=51 done_idx=30"));
 	assert(strstr(file.buf,"wr_expired=1 done_expired=2 replay=2"));
+	assert(!reports);
+	struct sde_fence_context release = {37, 30, 0, 0}, retire = {52, 28, 0, 0};
+	crtc.output_fence = &release;
+	conn.retire_fence = &retire;
+	houji_native_report = true;
+	memset(p, 0, sizeof(*p));
+	for (int i=1; i<=32768; ++i) {
+		int before = reports;
+		NOTE();
+		assert(reports == before + (i==1 || i==32 || i==256 ||
+					   i==1024 || i==4096 || i==16384));
+	}
+	assert(reports==6 && strstr(message, "fb=16384 ") &&
+	       strstr(message, "valid=1 release=30 retire=28 flags=0\n"));
+	p->fb=31; p->start=29; p->wr=28; p->done=27;
+	p->wr_expired=p->replay=p->route_change=1;
+	retire.signal_error_count=release.reset_count=1;
+	NOTE();
+	assert(strstr(message, "start=29 wr=28 done=27 valid=1 release=30 retire=28 flags=31\n"));
+	p->fb=31; release.drm_id++; NOTE();
+	assert(strstr(message, "valid=0 release=0 retire=0 flags=28\n"));
+	p->fb=31; crtc.output_fence = NULL; NOTE();
+	assert(strstr(message, "valid=0 release=0 retire=0 flags=28\n"));
+	p->fb=31; crtc.output_fence = &release; release.drm_id--;
+	conn.retire_fence = (void *)(uintptr_t)-22; NOTE();
+	assert(strstr(message, "valid=0 release=0 retire=0 flags=28\n"));
+	assert(reports==10);
 	printf("%sPASS synthetic no-event progress replay\n",file.buf);
 }
