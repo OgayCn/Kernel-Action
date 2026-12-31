@@ -6,6 +6,8 @@ git init -q "$dst"; cd "$dst"
 git fetch -q --depth=1 --no-tags https://android.googlesource.com/kernel/common "$KERNEL_COMMIT"
 git checkout -q FETCH_HEAD
 while read -r p; do git apply --whitespace=nowarn "$here/patches/$p" || { echo "::error::补丁失败 $p"; exit 1; }; done < "$here/patches/series"
+# Keep the baseline independent of the board patch series.
+git diff --exit-code "$KERNEL_COMMIT" -- arch/arm64/configs/gki_defconfig
 cp "$here"/dts/* arch/arm64/boot/dts/qcom/
 echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-xiaomi-houji.dtb sm8650-xiaomi-houji-kgsl.dtb' >> arch/arm64/boot/dts/qcom/Makefile
 echo "已套用 $(wc -l < "$here/patches/series") 个补丁"
