@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Build and verify the standalone Houji RGB diagnostic. Leave the stock SPR tree untouched."""
+"""Generate a separate Houji RGB diagnostic from the matching stock SPR tree."""
+import argparse
 import hashlib
 from pathlib import Path
 import runpy
 import struct
-import sys
 
 CI = Path(__file__).resolve().parents[2] / "houji-7.3/ci"
 fdt = runpy.run_path(str(CI / "rename-nodes.py"))
@@ -16,6 +16,12 @@ ON = "qcom,mdss-dsi-on-command"
 VERSION = "qcom,mdss-dsc-version"
 CHROMA = "qcom,src-chroma-format"
 FPS = [120, 60, 40, 30, 24, 120, 120, 90, 120, 120, 120]
+BOARD = "sm8650-xiaomi-houji"
+KGSL = {
+    "kgsl_3d0": "/soc@0/qcom,kgsl-3d0@3d00000",
+    "kgsl_msm_iommu": "/soc@0/qcom,kgsl-iommu@3da0000",
+    "gen7_gmu": "/soc@0/qcom,gmu@3d68000",
+}
 
 # DCS 0x70 takes PPS bytes 0..93. Match SDE's later 128-byte PPS exactly.
 # tests/test-n3-rgb.py recomputes this vector using the actual driver.
@@ -103,9 +109,15 @@ def cell(n):
     return struct.pack(">I", n)
 
 
-def convert(tree):
+def convert(tree, variant="sde"):
     symbols = tree["/__symbols__"]
-    require("kgsl_3d0" not in symbols and "/__local_fixups__" not in tree, "use standalone -@ SDE DTB")
+    require(variant in ("sde", "kgsl-sde") and "/soc@0" in tree and "/__local_fixups__" not in tree,
+            "use the original -@ DTB before node renaming")
+    for label, path in KGSL.items():
+        if variant == "kgsl-sde":
+            require(path in tree and symbols.get(label) == path.encode() + b"\0", f"missing {label}")
+        else:
+            require(path not in tree and label not in symbols, f"unexpected {label} in standalone tree")
     root = symbols[PANEL][:-1].decode()
     panel = tree[root]
     require(panel.pop(SPR) == b"pentile\0" and panel["mi,panel-id"] == bytes.fromhex("00004e3300420d00"),
@@ -136,8 +148,8 @@ def convert(tree):
     return modes
 
 
-def render(modes):
-    yield '#include "sm8650-xiaomi-houji-sde.dts"'
+def render(modes, variant="sde"):
+    yield f'#include "{BOARD}-{variant}.dts"'
     yield f"&{PANEL} {{"
     yield f"\t/delete-property/ {SPR};"
     yield f"\t{TIMINGS} {{"
@@ -155,20 +167,25 @@ def render(modes):
     yield "};"
 
 
-def main(operation, stock, rgb):
+def main(operation, stock, rgb, variant="sde"):
     tree, reserved = read(stock)
-    modes = convert(tree)
+    modes = convert(tree, variant)
     if operation == "generate":
-        require(rgb.name == "sm8650-xiaomi-houji-sde-rgb.dts", "expected distinct -sde-rgb.dts")
-        rgb.write_text("\n".join(render(modes)) + "\n", encoding="utf-8")
+        require(rgb.name == f"{BOARD}-{variant}-rgb.dts", f"expected distinct -{variant}-rgb.dts")
+        rgb.write_text("\n".join(render(modes, variant)) + "\n", encoding="utf-8")
         return
     require(operation == "check", "expected generate or check")
     result, memory = read(rgb)
     require(reserved == memory and list(tree) == list(result), "node order or memory reservations changed")
     for node, attrs in tree.items():
         require(attrs == result[node], f"{node}: unexpected property changes")
-    print("N3 RGB: all 11 timings match DSC 1.1, 10 bpc / 8 bpp. Only SPR, DSC and ON data changed.")
+    print(f"N3 RGB ({variant}): all 11 timings match DSC 1.1, 10 bpc / 8 bpp. Only SPR, DSC and ON data changed.")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("generate", "check"))
+    parser.add_argument("stock", type=Path)
+    parser.add_argument("rgb", type=Path)
+    parser.add_argument("--variant", choices=("sde", "kgsl-sde"), default="sde")
+    main(**vars(parser.parse_args()))

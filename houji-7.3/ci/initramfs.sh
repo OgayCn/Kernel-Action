@@ -4,6 +4,14 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); out=$(realpath -m "$1"); source "$here/PINS.env"; w=$(mktemp -d); cd "$w"
 python3 -B "$here/ci/test-display-diag.py"
 python3 -B "$here/../houji-7.3-sde/diag/test-analyze.py"
+# 在内核编译同时回放两种点屏流程，并提前检查 NDK 的 UAPI 和链接。
+tests="$here/../houji-7.3-sde/tests"
+python3 -B "$tests/test-kmstest.py"
+python3 -B "$tests/test-kmstest-coexist.py"
+python3 -B "$tests/test-coexist.py"
+if [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
+  bash "$tests/../diag/build-kmstest.sh" "$w/kmstest"
+fi
 curl -fsSL --retry 3 -o bb.tar.bz2 "https://busybox.net/downloads/busybox-$BUSYBOX_VERSION.tar.bz2" || \
   curl -fsSL --retry 3 -o bb.tar.bz2 "https://distfiles.gentoo.org/distfiles/busybox-$BUSYBOX_VERSION.tar.bz2"
 echo "$BUSYBOX_SHA256  bb.tar.bz2" | sha256sum -c -

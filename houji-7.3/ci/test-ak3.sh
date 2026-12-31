@@ -4,7 +4,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); img=$(cd "$1" && pwd); shift; SH=("${@:-sh}")
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT; mkdir -p "$w/dev" "$w/sd" "$w/orig"
-for p in boot init_boot vendor_boot dtbo; do head -c 62914560 /dev/urandom > "$w/dev/${p}_a"; done
+for p in boot vendor_boot dtbo; do head -c 62914560 /dev/urandom > "$w/dev/${p}_a"; done
+# 固件追加后也必须适配小米 14 的 8 MiB init_boot 分区。
+head -c 8388608 /dev/urandom > "$w/dev/init_boot_a"
 { printf 'AVB0'; head -c 116 /dev/zero; printf '\000\000\000\001'; head -c 130948 /dev/urandom; } > "$w/dev/vbmeta_a"
 HYPER=; [ -f "$img/ramdisk-houji.lz4" ] && HYPER=1
 if [ "$HYPER" ]; then # 构造一个头部有效的原厂 init_boot
@@ -71,6 +73,7 @@ if [ "$GPU" ]; then # 原 ramdisk 不变，其后是 4 字节对齐的固件段
   python3 - "$img/init_boot.img" "$w/dev/init_boot_a" "$w/fwv" "$w/fwo" "${GPU_RD:-$w/rd}" <<'PY'
 import os, struct, sys
 a, b = (open(p, 'rb').read() for p in sys.argv[1:3]); n, = struct.unpack_from('<I', a, 12); m, = struct.unpack_from('<I', b, 12)
+assert len(b) == 8388608 and 0 < n < m <= len(b) - 4096, 'GPU init_boot size'
 assert a[:12] + a[16:4096 + n] == b[:12] + b[16:4096 + n], 'base changed'; r = b[4096:4096 + m]; i = (n + 3) & ~3; assert not any(r[n:i]); got = {}
 while True:
     assert i % 4 == 0 and r[i:i + 6] == b'070701', i; f = [int(r[i + 6 + 8 * k:i + 14 + 8 * k], 16) for k in range(13)]

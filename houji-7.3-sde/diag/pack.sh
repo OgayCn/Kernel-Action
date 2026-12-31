@@ -3,9 +3,25 @@
 # 用法：pack.sh <in: 内核、诊断 initramfs、msm_drm.ko、设备树和 pack-images.py 的输出> <mkbootimg.py> <输出目录>
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); in=$(realpath "$1"); mk=$(realpath "$2"); out=$(realpath -m "$3"); source "$here/../../houji-7.3/PINS.env"; mkdir -p "$out"; w=$(mktemp -d); mkdir -p "$w/r/houji"
-python3 -B "$here/../tests/test-kmstest.py"
-"${ANDROID_NDK_ROOT:?}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang" -O2 -Wall -Werror -static -s "$here/kmstest.c" -o "$w/r/houji/kmstest"
-install -m644 "$in/msm_drm.ko" "$w/r/houji/"; install -m644 "$here/display.sh" "$w/r/houji/gpu.sh"
+base="$here/../../houji-7.3"
+profile=$(cat "$here/profile")
+python3 -B "$here/check-profile.py" "$profile" "$in/sm8650-xiaomi-houji.dtb" "$in/vendor_boot.img"
+cc="${ANDROID_NDK_ROOT:?}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
+bash "$here/build-kmstest.sh" "$w/r/houji/kmstest"
+install -m644 "$in/msm_drm.ko" "$w/r/houji/"
+[[ ! -e "$out/fw.sha256" ]] || { echo '::error::输出目录已含 GPU 固件清单'; exit 1; }
+case "$profile" in
+  display)
+    install -m644 "$here/display.sh" "$w/r/houji/gpu.sh" ;;
+  coexist)
+    mkdir "$w/r/houji/fw"
+    "$cc" -O2 -Wall -Werror -static -s -D__user= -I"$in" "$base/kgsl/kgsltest.c" -o "$w/r/houji/kgsltest"
+    install -m644 "$here/display.sh" "$in/msm_kgsl.ko" "$base/gpudiag/fw.sha256" "$w/r/houji/"
+    install -m644 "$here/coexist.sh" "$w/r/houji/gpu.sh"
+    install -m644 "$base/gpudiag/fw.sha256" "$out/" ;;
+  *) exit 1 ;;
+esac
+echo "DISPLAY-DIAG profile $profile"
 (cd "$w/r" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet | gzip -9n) > "$w/seg"; cat "$in/initramfs.cpio.gz" "$w/seg" > "$out/display.rd"
 python3 - "$in/init_boot.img" "$out/display.rd" "$out/init_boot.img" <<'PY'
 import struct, sys

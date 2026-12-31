@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Replay the real diagnostic shell in an isolated tree, with fake device IO."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+diag = Path(__file__).resolve().parents[1] / "diag"
+shell = Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe" if os.name == "nt" else shutil.which("sh")
+cases = {
+    "success": "coexist reverse complete",
+    "bad_fw": "coexist firmware check FAILED",
+    "wrong_board": "coexist board check FAILED",
+    "existing_kgsl": "coexist board check FAILED",
+    "review": "saved previous report",
+    "kms_exit": "kmstest exited",
+    "kms_wait": "coexist READY HANGS",
+    "kms_dupe": "inconsistent kmstest log",
+    "kms_lost": "KMS lost before open",
+    "insmod_error": "coexist insmod returned 2",
+    "insmod_hang": "coexist insmod HANGS",
+    "no_card": "no KGSL device",
+    "open_error": "coexist open returned 3",
+    "open_hang": "coexist open HANGS",
+    "no_start": "coexist GPU power FAILED",
+    "no_power": "coexist GPU power FAILED",
+    "two_starts": "coexist GPU power FAILED",
+    "bad_power": "coexist GPU power FAILED",
+    "no_close": "coexist no close record FAILED",
+    "too_early": "coexist resume failed",
+    "no_signal": "coexist resume failed",
+    "no_reverse": "coexist PASSED HANGS",
+    "second_exit": "kmstest exited",
+    "dupe_reverse": "coexist sequence FAILED",
+    "no_flips": "coexist sequence FAILED",
+    "kms_failed": "inconsistent kmstest log",
+}
+
+harness = r'''
+. ./houji/gpu.sh
+H="$PWD/houji"; G="$PWD/tmp/log"; model="Xiaomi 14"
+sleep() { :; }
+state() { :; }
+mark() { echo "HOUJI-SDE: $*" >>"$G"; }
+hang() { hung=1; mark "$1 HANGS"; }
+display_prepare() { mark prepare; }
+dmesg() {
+    echo "KGSL-STEP: GPU power off returned -1"
+    [ "$name" = no_start ] || echo "HOUJI-SDE: coexist KGSL open START"
+    [ "$name" != two_starts ] || echo "HOUJI-SDE: coexist KGSL open START"
+    [ "$name" != no_power ] || return
+    echo "KGSL-STEP: GPU power off returned 0"
+    [ "$name" != bad_power ] || echo "KGSL-STEP: GPU power off returned -5"
+}
+limited() {
+    [ "$1" = 40 ] || exit 51
+    case "$2" in
+        insmod)
+            [ "$3" = "$H/msm_kgsl.ko" ] && [ "$4" = houji_skip_snapshot=1 ] || exit 52
+            case "$name" in
+                insmod_error) return 2;; insmod_hang) return 124;;
+                no_card) return 0;;
+            esac
+            : >dev/kgsl-3d0;;
+        "$H/kgsltest")
+            [ "$3" = open ] && [ "$#" = 3 ] || exit 53
+            case "$name" in
+                open_error) return 3;; open_hang) return 124;;
+                no_close) return 0;;
+                too_early) echo "KMS-TEST: COEXIST REVERSE";;
+            esac
+            echo "KGSL-TEST: close device: ok";;
+        *) exit 54;;
+    esac
+}
+# Use deterministic fake signals. No host processes receive them.
+kill() {
+    case "$1" in
+        -0)
+            case "$name:$stage" in
+                kms_exit:*|second_exit:second|kms_lost:loaded) return 1;;
+                kms_wait:*) return 0;;
+            esac
+            if [ "$stage" = first ]; then
+                echo "KMS-TEST: COEXIST FORWARD" >>"$G"
+                echo "KMS-TEST: 240 flips in 2.00 s, vblank counter moved by 240" >>"$G"
+                echo "KMS-TEST: COEXIST READY" >>"$G"
+                [ "$name" != kms_dupe ] || echo "KMS-TEST: COEXIST READY" >>"$G"
+                stage=held
+            elif [ -f dev/kgsl-3d0 ] && [ "$name" = kms_lost ]; then
+                return 1
+            fi;;
+        -USR1)
+            [ "$name" != no_signal ] || return 1
+            [ "$stage" = held ] && grep -q 'coexist power starts total failed 1 1 0' "$G" || exit 56
+            stage=second
+            [ "$name" != no_reverse ] || return 0
+            echo "KMS-TEST: COEXIST REVERSE" >>"$G"
+            [ "$name" != dupe_reverse ] || echo "KMS-TEST: COEXIST REVERSE" >>"$G"
+            [ "$name" = no_flips ] || echo "KMS-TEST: 240 flips in 2.00 s, vblank counter moved by 240" >>"$G"
+            [ "$name" != kms_failed ] || echo "KMS-TEST: flip 36 FAILED" >>"$G"
+            echo "KMS-TEST: COEXIST PASSED" >>"$G";;
+        -9) :;;
+        *) exit 57;;
+    esac
+    return 0
+}
+
+for name in "$@"; do
+    : >sys/fs/pstore/previous
+    rm -f dev/kgsl-3d0
+    printf 'disabled\000' >sys/firmware/devicetree/base/soc@0/gpu@3d00000/status
+    printf 'test' >houji/fw/synthetic
+    case "$name" in
+        review) echo "HOUJI-SDE" >sys/fs/pstore/previous;;
+        bad_fw) echo other >houji/fw/synthetic;;
+        existing_kgsl) : >dev/kgsl-3d0;;
+        wrong_board) echo okay >sys/firmware/devicetree/base/soc@0/gpu@3d00000/status;;
+    esac
+    result=; stage=first; gpu_boot
+    rc=1
+    case "$gpu" in
+        ready) display_test; rc=$?; wait;;
+        done) ! grep -q prepare "$G" || exit 62;;
+        review) mark "saved previous report";;
+        *) exit 63;;
+    esac
+    echo "CASE $name $rc"
+    cat "$G"
+done
+'''
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    soc = root / "sys/firmware/devicetree/base/soc@0"
+    for sub in ["houji/fw", "tmp", "sys/fs/pstore", "sys/module/firmware_class/parameters",
+                "dev", soc / "gpu@3d00000", soc / "gmu@3d6a000", soc / "qcom,kgsl-3d0@3d00000"]:
+        (root / sub).mkdir(parents=True)
+    for src, dst in [("display.sh", "display.sh"), ("coexist.sh", "gpu.sh")]:
+        s = (diag / src).read_text(encoding="utf-8")
+        s = re.sub(r"(?<![\w.])/(tmp|sys|dev|proc|run|mnt|houji|config)\b", r"./\1", s)
+        s = s.replace("-c ./dev/kgsl-3d0", "-f ./dev/kgsl-3d0")
+        (root / "houji" / dst).write_bytes(s.encode())
+    (soc / "gmu@3d6a000/status").write_bytes(b"disabled\0")
+    (soc / "qcom,kgsl-3d0@3d00000/compatible").write_bytes(b"qcom,adreno-gpu-gen7-9-1\0qcom,kgsl-3d0\0")
+    (root / "houji/fw.sha256").write_bytes((hashlib.sha256(b"test").hexdigest() + "  synthetic\n").encode())
+    (root / "houji/kmstest").write_bytes(b'#!/bin/sh\n[ "$1" = --coexist ] || echo "KMS-TEST: args FAILED"\n')
+    (root / "houji/kmstest").chmod(0o755)
+    (root / "test.sh").write_bytes(harness.encode())
+    result = subprocess.run([shell, "test.sh", *cases], cwd=root, text=True, capture_output=True,
+                            timeout=90, env={**os.environ, "BASH_ENV": "", "LC_ALL": "C"})
+    if result.returncode or result.stderr:
+        raise ValueError((result.returncode, result.stderr, result.stdout[-500:]))
+    seen = []
+    for block in result.stdout.split("CASE ")[1:]:
+        first, _, output = block.partition("\n")
+        case, rc = first.split()
+        seen.append(case)
+        assert cases[case] in output and (rc == "0") == (case == "success"), (case, rc, output)
+        if case != "success":
+            assert "coexist reverse complete" not in output, (case, output)
+        if case in {"review", "bad_fw", "existing_kgsl", "wrong_board", "kms_exit", "kms_wait", "kms_dupe"}:
+            assert "loading msm_kgsl" not in output
+    assert seen == list(cases)
+    print(f"PASS {len(seen)} combined KMS and KGSL shell replays")

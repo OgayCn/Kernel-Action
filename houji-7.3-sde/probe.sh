@@ -34,42 +34,64 @@ HOSTCC=clang python3 "$here/tests/test-crtc.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-prime.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-prime-vmap.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-import-cpu.py" "$s" "$k"
-for dt in "$board"-{sde,kgsl-sde}.dtb; do
-  grep -Fq "$dt" "$q/Makefile" || printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$dt" >> "$q/Makefile"
+# -L 只用于校验，指明 phandle 在属性内的准确位置。产物仍按 -@ 编译。
+build_houji_dtbs() {
+  local dt flags
+  local -a targets=()
+  for dt in "$@"; do
+    grep -Fq "$dt" "$q/Makefile" || printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$dt" >> "$q/Makefile"
+    targets+=("qcom/$dt")
+  done
+  for flags in '-@ -L' '-@'; do
+    make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS="$flags" "${targets[@]}" >> "$out/dtb.log" 2>&1 || {
+      tail -n 60 "$out/dtb.log"; echo '::error::设备树编译失败'; exit 1; }
+    if [[ "$flags" == *-L ]]; then
+      for dt in "$@"; do cp "$q/$dt" "$w/"; done
+    fi
+  done
+}
+
+: > "$out/dtb.log"
+build_houji_dtbs "$board"-{kgsl,sde,kgsl-sde}.dtb
+# 两份原厂树保留 Android 的源端 SPR 配置。各自派生同名 -rgb 树用于独立诊断。
+for variant in sde kgsl-sde; do
+  python3 -E "$here/dts/n3-rgb.py" generate "$q/$board-$variant.dtb" "$q/$board-$variant-rgb.dts" --variant "$variant"
 done
-# -L 只用于校验：记录 phandle 在属性内的准确位置。产物仍按原来的 -@ 编译。
-for flags in '-@ -L' '-@'; do
-  make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS="$flags" "qcom/$board"-{kgsl,sde,kgsl-sde}.dtb > "$out/dtb.log" 2>&1 || {
-    tail -n 60 "$out/dtb.log"; echo '::error::设备树编译失败'; exit 1; }
-  if [[ "$flags" == *-L ]]; then cp "$q/$board"-{kgsl,sde,kgsl-sde}.dtb "$w/"; fi
-done
+build_houji_dtbs "$board"-{sde-rgb,kgsl-sde-rgb}.dtb
 grep -E 'Warning|warning' "$out/dtb.log" | sort | uniq -c | sort -rn | sed -n '1,30p' || true
 ci="$here/../houji-7.3/ci"
-python3 -E "$here/../houji-7.3/kgsl/check-dt.py" "$q/$board-sde.dtb" "$q/$board-kgsl-sde.dtb"
-python3 -E "$here/dts/check-shared.py" "$q/$board-kgsl.dtb" "$q/$board-kgsl-sde.dtb"
-for dt in kgsl kgsl-sde; do
+HOSTCC=clang python3 "$here/tests/test-n3-rgb.py" "$s" "$k"
+for variant in sde kgsl-sde; do
+  stock="$q/$board-$variant.dtb"
+  rgb="$q/$board-$variant-rgb.dtb"
+  python3 -E "$here/dts/n3-rgb.py" check "$stock" "$rgb" --variant "$variant"
+  python3 -E "$here/tests/test-n3-commands.py" "$stock" "$rgb"
+  HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dtb "$rgb"
+  python3 -E "$here/dts/check-shared.py" "$stock" "$rgb"
+  python3 -E "$ci/check-reserved.py" "$rgb" "$ci/reserved-OS4.0.2.0.XNCCN.txt"
+done
+for dt in kgsl kgsl-sde kgsl-sde-rgb; do
   python3 -E "$ci/rename-nodes.py" "$q/$board-$dt.dtb" "$w/$dt.dtb" soc@0=soc usb@a600000=dwc3@a600000
 done
-python3 -E "$here/dts/check-shared.py" "$w/kgsl.dtb" "$w/kgsl-sde.dtb"
-python3 -E "$ci/check-reserved.py" "$w/kgsl-sde.dtb" "$ci/reserved-OS4.0.2.0.XNCCN.txt"
+for suffix in '' '-rgb'; do
+  combined="kgsl-sde$suffix.dtb"
+  python3 -E "$here/../houji-7.3/kgsl/check-dt.py" "$q/$board-sde$suffix.dtb" "$q/$board-$combined"
+  python3 -E "$here/dts/check-shared.py" "$q/$board-kgsl.dtb" "$q/$board-$combined"
+  python3 -E "$here/dts/check-shared.py" "$w/kgsl.dtb" "$w/$combined"
+  python3 -E "$ci/check-reserved.py" "$w/$combined" "$ci/reserved-OS4.0.2.0.XNCCN.txt"
+done
 python3 -E "$here/dts/check-combined.py" "$q" "$w"
-# 原厂组合树仍依赖 Android 配置 SPR。只有独立点屏包使用面板端渲染。
-stock="$q/$board-sde.dtb"
-rgb="$q/$board-sde-rgb.dtb"
-python3 -E "$here/dts/n3-rgb.py" generate "$stock" "$q/$board-sde-rgb.dts"
-grep -Fq "$board-sde-rgb.dtb" "$q/Makefile" || printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$board-sde-rgb.dtb" >> "$q/Makefile"
-make -C "$k" ARCH=arm64 LLVM=1 DTC_FLAGS=-@ "qcom/$board-sde-rgb.dtb" >> "$out/dtb.log" 2>&1 || {
-  tail -n 60 "$out/dtb.log"; echo '::error::N3 独立点屏设备树编译失败'; exit 1; }
-python3 -E "$here/dts/n3-rgb.py" check "$stock" "$rgb"
-python3 -E "$here/tests/test-n3-commands.py" "$stock" "$rgb"
-HOSTCC=clang python3 "$here/tests/test-n3-rgb.py" "$s" "$k"
-HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dtb "$rgb"
-python3 -E "$here/dts/check-shared.py" "$stock" "$rgb"
-python3 -E "$ci/check-reserved.py" "$rgb" "$ci/reserved-OS4.0.2.0.XNCCN.txt"
-cp "$q/$board-kgsl-sde.dtb" "$out/"
-cp "$stock" "$out/$board-sde-stock.dtb"
-cp "$rgb" "$out/$board-sde.dtb"
-echo '设备树编译通过，独立点屏包使用 N3 RGB'
+python3 -E "$here/dts/check-combined.py" "$q" "$w" --rgb
+python3 -E "$here/tests/test-profile.py" "$q"
+cp "$q/$board"-{kgsl-sde,kgsl-sde-rgb}.dtb "$out/"
+cp "$q/$board-sde.dtb" "$out/$board-sde-stock.dtb"
+case "$(cat "$here/diag/profile")" in
+  display) variant=sde ;;
+  coexist) variant=kgsl-sde ;;
+  *) echo '::error::未识别的点屏测试类型'; exit 1 ;;
+esac
+cp "$q/$board-$variant-rgb.dtb" "$out/$board-sde.dtb"
+echo "设备树编译通过，DISPLAY-DIAG 使用 $variant-rgb"
 # 缺失的头文件以实际编译的报错为准：每轮把新发现的用空文件代替，再编译，直到没有新的
 : > "$out/missing-headers.txt"; : > "$out/attempted.txt"; full=; [ -s "$k/Module.symvers" ] && full=1
 for round in $(seq 1 30); do

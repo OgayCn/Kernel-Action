@@ -1,9 +1,14 @@
 # 由诊断 init 载入（文件名沿用 gpu.sh，变量名也沿用）：不启动 HyperOS，首次用高通显示驱动点屏。
 # 状态 $gpu：review 有上次测试的记录 / ready 等按键 / done 结束。驱动不能卸载，每次开机只能测一次
 H=/houji; G=/tmp/gpu.txt; fw=none
+test_title='DISPLAY TEST'
+test_help='Watch the white line. Touch is not tested.'
+test_pass='KMS events PASSED, panel requires visual confirmation'
 mark() { echo "<0>HOUJI-SDE: $*" >/dev/kmsg; echo "HOUJI-SDE $(cut -d' ' -f1 /proc/uptime) $*" >/dev/pmsg0 2>/dev/null; echo "== $(cut -d' ' -f1 /proc/uptime) $*" >>$G; }
-gpu_boot() { gpu=ready; hung=; : >$G; grep -qs 'HOUJI-SDE' /sys/fs/pstore/* && gpu=review; }
-gpu_selftest() { # 只在 QEMU 中运行；再核对一次身份，读不到型号时绝不加载驱动
+gpu_boot() { display_boot; }
+display_boot() { gpu=ready; hung=; : >$G; grep -qs 'HOUJI-SDE' /sys/fs/pstore/* && gpu=review; }
+gpu_selftest() { display_selftest; }
+display_selftest() { # 只在 QEMU 中运行；再核对一次身份，读不到型号时绝不加载驱动
     [ "$model" = linux,dummy-virt ] || { echo "HOUJI-INIT: sde self test skipped on $model"; return; }
     # 没有显示节点时应以“没有设备”拒绝，说明版本、符号和接口校验都已通过
     echo "HOUJI-INIT: sde module: $(insmod $H/msm_drm.ko 2>&1)"
@@ -67,7 +72,7 @@ release_display() { # 让自带驱动关屏并交出硬件
     [ -e "/dev/dri/$card" ] && { mark "$card is still present"; return 1; }
     mark "upstream display driver released the hardware"
 }
-display_test() {
+display_prepare() {
     state before; [ -z "$hung" ] && release_display || return 1
     sleep 1; state released; [ -z "$hung" ] || return 1
     mark "loading msm_drm.ko"; insmod $H/msm_drm.ko >>$G 2>&1 & m=$!; i=0
@@ -78,6 +83,9 @@ display_test() {
     i=0; while ! bound_card "$mdp" >/dev/null && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
     state "vendor driver loaded"; [ -z "$hung" ] || return 1
     bound_card "$mdp" >/dev/null || { mark "no vendor display device appeared"; cat /sys/kernel/debug/devices_deferred >>$G; return 1; }
+}
+display_test() {
+    display_prepare || return 1
     mark "starting kmstest"; $H/kmstest >/tmp/kms.txt 2>&1 & k=$!; i=0
     # 通过后程序会一直保持画面，失败则退出
     while kill -0 $k 2>/dev/null && ! grep -q 'KMS-TEST: PASSED' /tmp/kms.txt && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
@@ -90,10 +98,10 @@ gpu_key() {
     case $gpu in
     review) gpu=ready;; # 只解锁，再次出盘。保留 pstore 原件。
     ready)
-        printf '\033[2J\033[H\n\n DISPLAY TEST\n\n Check colours from left to right:\n White yellow cyan green magenta red blue grey.\n Watch the white line. Touch is not tested.\n Copy all files when HOUJI73 reappears.\n Restore the phone after the test.\n'; sleep 6
+        printf '\033[2J\033[H\n\n %s\n\n Check colours from left to right:\n White yellow cyan green magenta red blue grey.\n %s\n Copy all files when HOUJI73 reappears.\n Restore the phone after the test.\n' "$test_title" "$test_help"; sleep 6
         mode=; echo "" >$g/UDC 2>/dev/null
         echo "7 4 1 7" >/proc/sys/kernel/printk; mark "display test START $(uname -r)"
-        if display_test; then result="KMS events PASSED, panel requires visual confirmation"; else result="display test FAILED"; fi; mark "$result"; gpu=done
+        if display_test; then result="$test_pass"; else result="display test FAILED"; fi; mark "$result"; gpu=done
         make_disk() { display_disk; } # 重绑和定时更新也要限时
         publish_disk;;
     esac

@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The optional combined image installs this file as /houji/gpu.sh. Keep the
+# display-only boot, storage and recovery path shared. Never source GPU-DIAG's
+# other key handler or run its command submission loop here.
+. /houji/display.sh
+test_title='DISPLAY + GPU TEST'
+test_help='Watch the line move down, pause, then move up.'
+test_pass='KMS events PASSED before and after KGSL open, check both phases by eye'
+
+coexist_board() {
+    local soc=/sys/firmware/devicetree/base/soc@0
+    [ "$model" = "Xiaomi 14" ] &&
+        [ "$(tr -d '\000' < "$soc/gpu@3d00000/status")" = disabled ] &&
+        [ "$(tr -d '\000' < "$soc/gmu@3d6a000/status")" = disabled ] &&
+        [ "$(tr '\000' '\n' < "$soc/qcom,kgsl-3d0@3d00000/compatible" | head -n 1)" = qcom,adreno-gpu-gen7-9-1 ] &&
+        [ ! -e /dev/kgsl-3d0 ] && [ ! -d /sys/module/msm_kgsl ]
+}
+
+gpu_boot() {
+    display_boot
+    grep -qs 'HOUJI-GPU' /sys/fs/pstore/* && gpu=review
+    if (cd "$H/fw" && sha256sum -c "$H/fw.sha256") >>"$G" 2>&1; then
+        fw=ok
+    else
+        fw=BAD; gpu=done; result='coexist firmware check FAILED'
+        echo "$result" >>"$G"
+        return
+    fi
+    if ! coexist_board; then
+        gpu=done; result='coexist board check FAILED'; echo "$result" >>"$G"
+    fi
+}
+
+gpu_selftest() {
+    display_selftest
+    [ "$model" = linux,dummy-virt ] || return
+    local rc=0
+    HOUJI_QEMU_STDOUT_ONLY=1 "$H/kmstest" --coexist || rc=$?
+    echo "HOUJI-INIT: coexist no display returns $rc firmware $fw state $gpu"
+}
+
+# Accept exactly one start marker and check all power-off results following
+# that marker. A successful close() alone cannot prove that power-down worked.
+coexist_power() {
+    awk '
+        /HOUJI-SDE: coexist KGSL open START$/ { starts++ }
+        starts && /KGSL-STEP: GPU power off returned / {
+            count++
+            if ($0 !~ / returned 0$/) bad++
+        }
+        END { print starts + 0, count + 0, bad + 0 }
+    '
+}
+
+coexist_wait() {
+    local phase="$1" elapsed=0
+    while [ "$elapsed" -lt 60 ]; do
+        if ! kill -0 "$kms_pid" 2>/dev/null; then
+            mark "coexist $phase FAILED, kmstest exited"; return 1
+        fi
+        if grep -Fxq "KMS-TEST: COEXIST $phase" "$G"; then
+            [ "$(grep -Fxc "KMS-TEST: COEXIST $phase" "$G")" = 1 ] &&
+                ! grep -Eq '^KMS-TEST: .*(FAILED|TIMEOUT)' "$G" &&
+                kill -0 "$kms_pid" 2>/dev/null && return 0
+            mark "coexist $phase FAILED, inconsistent kmstest log"; return 1
+        fi
+        sleep 1; elapsed=$((elapsed+1))
+    done
+    kill -9 "$kms_pid" 2>/dev/null
+    hang "coexist $phase"; return 1
+}
+
+coexist_exec() {
+    local what="$1" rc=0; shift
+    limited 40 "$@" >>"$G" 2>&1 || rc=$?
+    mark "coexist $what returned $rc"
+    if [ "$rc" = 124 ]; then hang "coexist $what"; fi
+    return "$rc"
+}
+
+coexist_gpu() {
+    local path=/sys/module/firmware_class/parameters/path elapsed=0 power
+    [ "$fw" = ok ] && coexist_board || { mark "coexist preflight FAILED"; return 1; }
+    printf %s "$H/fw" >"$path" && [ "$(cat "$path")" = "$H/fw" ] ||
+        { mark "coexist firmware path FAILED"; return 1; }
+    mark "coexist loading msm_kgsl.ko"
+    coexist_exec insmod insmod "$H/msm_kgsl.ko" houji_skip_snapshot=1 || return 1
+    while [ ! -c /dev/kgsl-3d0 ] && [ "$elapsed" -lt 5 ]; do sleep 1; elapsed=$((elapsed+1)); done
+    [ -c /dev/kgsl-3d0 ] || { mark "coexist no KGSL device FAILED"; return 1; }
+    kill -0 "$kms_pid" 2>/dev/null || { mark "coexist KMS lost before open FAILED"; return 1; }
+    mark "coexist KGSL open START"
+    coexist_exec open "$H/kgsltest" open || return 1
+    sleep 3
+    power=$(dmesg | coexist_power)
+    mark "coexist power starts total failed $power"
+    echo "$power" | grep -Eq '^1 [1-9][0-9]* 0$' || { mark "coexist GPU power FAILED"; return 1; }
+    grep -Fxq 'KGSL-TEST: close device: ok' "$G" || { mark "coexist no close record FAILED"; return 1; }
+}
+
+coexist_series() {
+    awk '
+        function step(i) { if (i != ++n) bad++ }
+        /^KMS-TEST: COEXIST FORWARD$/ { step(1) }
+        /^KMS-TEST: 240 flips in / { step(n == 1 ? 2 : 6) }
+        /^KMS-TEST: COEXIST READY$/ { step(3) }
+        /^KGSL-TEST: close device: ok$/ { step(4) }
+        /^KMS-TEST: COEXIST REVERSE$/ { step(5) }
+        /^KMS-TEST: COEXIST PASSED$/ { step(7) }
+        END { exit (n != 7 || bad) }
+    ' "$G"
+}
+
+coexist_rounds() {
+    local kms_pid
+    mark "coexist KMS start"
+    "$H/kmstest" --coexist >>"$G" 2>&1 & kms_pid=$!
+    coexist_wait READY || return 1
+    mark "coexist forward complete"
+    coexist_gpu || return 1
+    if grep -Fxq 'KMS-TEST: COEXIST REVERSE' "$G" || ! kill -USR1 "$kms_pid" 2>/dev/null; then
+        mark "coexist resume failed"; return 1
+    fi
+    coexist_wait PASSED || return 1
+    coexist_series || { mark "coexist sequence FAILED"; return 1; }
+    mark "coexist reverse complete"
+}
+display_test() {
+    [ "$fw" = ok ] && coexist_board && display_prepare || return 1
+    local rc=0
+    coexist_rounds || rc=$?
+    state "after the test"
+    [ -z "$hung" ] && return "$rc"
+    return 1
+}

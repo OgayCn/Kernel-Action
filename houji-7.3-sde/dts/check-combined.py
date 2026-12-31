@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
-"""核对 KGSL + SDE 组合树。参数为普通 DTB 目录和 probe.sh 的校验目录。"""
+"""核对 KGSL + SDE 组合树。默认检查原厂 SPR，--rgb 检查两份 RGB 诊断树。"""
+import argparse
 from pathlib import Path
 import runpy
 import struct
-import sys
 
 
-raw, scratch = map(Path, sys.argv[1:])
-ci = Path(__file__).resolve().parents[2] / 'houji-7.3/ci'
-props = runpy.run_path(str(ci / 'rename-nodes.py'))['props']
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('raw', type=Path)
+parser.add_argument('scratch', type=Path)
+parser.add_argument('--rgb', action='store_true')
+args = parser.parse_args()
+raw, scratch = args.raw, args.scratch
+suffix = '-rgb' if args.rgb else ''
+n3 = runpy.run_path(str(Path(__file__).with_name('n3-rgb.py')))
+reservations = set()
 
 
 def read(path):
-    return {n.decode(): {k.decode(): v for k, v in attrs.items()}
-            for n, attrs in props(path.read_bytes(), {}).items()}
+    tree, reserved = n3['read'](path)
+    reservations.add(reserved)
+    assert len(reservations) == 1, f'{path}: FDT 保留区有变化'
+    return tree
 
 
 def normalized(variant):
@@ -39,7 +47,7 @@ def normalized(variant):
     return tree
 
 
-kgsl, sde, both = map(normalized, ('kgsl', 'sde', 'kgsl-sde'))
+kgsl, sde, both = map(normalized, ('kgsl', 'sde' + suffix, 'kgsl-sde' + suffix))
 assert both.keys() == kgsl.keys() | sde.keys(), '组合树有多余或缺失的节点'
 for node, attrs in both.items():
     left, right = kgsl.get(node, {}), sde.get(node, {})
@@ -53,7 +61,7 @@ for node, attrs in both.items():
 
 
 # 复核 HyperOS 改名后所有别名和符号指向的路径，特别是 USB、UFS 和显示时钟。
-final = read(scratch / 'kgsl-sde.dtb')
+final = read(scratch / f'kgsl-sde{suffix}.dtb')
 for node in ('/aliases', '/__symbols__'):
     for key, value in both[node].items():
         target = value.replace(b'/soc@0', b'/soc').replace(b'/usb@a600000', b'/dwc3@a600000')
@@ -67,6 +75,20 @@ def sym(label):
 
 def cells(*args):
     return struct.pack(f'>{len(args)}I', *args)
+
+
+# 面板节点在 /sde-holder，/soc 改名不应影响这些路径。逐个核对用户态配置
+# 源端 SPR 的原厂树和由屏端处理子像素的 RGB 诊断树，防止错用整组产物。
+panel = both['/__symbols__'][n3['PANEL']][:-1].decode()
+prefix = f"{panel}/{n3['TIMINGS']}/"
+timings = [node for node in sde if node.startswith(prefix)]
+assert len(timings) == 11 and timings == [n for n in final if n.startswith(prefix)]
+assert final[panel].get(n3['SPR']) == (None if args.rgb else b'pentile\0')
+for node in timings:
+    for key in (n3['ON'], n3['CHROMA'], n3['VERSION']):
+        assert sde[node][key] == both[node][key] == final[node][key], f'{node}: {key} 不一致'
+    assert final[node][n3['CHROMA']] == cells(0 if args.rgb else 1)
+    assert final[node][n3['VERSION']] == cells(0x11 if args.rgb else 0x12)
 
 
 assert final['/soc/rsc@17a00000/regulators-0/bob1']['regulator-min-microvolt'] == cells(3296000)
@@ -87,4 +109,4 @@ assert sym('smmu_sde_unsec')['iommus'] == sym('mdss')['iommus'] == sym('apps_smm
 adreno = sym('adreno_smmu')['phandle']
 assert sym('gfx3d_user')['iommus'] == sym('gpu')['iommus'] == adreno + cells(0, 0) + adreno + cells(1, 0)
 assert sym('gen7_gmu')['iommus'] == sym('gmu')['iommus'] == adreno + cells(5, 0)
-print(f'组合树通过，{len(both)} 个节点，{sum(map(len, both.values()))} 个属性，硬件地址和 /soc 路径一致')
+print(f'kgsl-sde{suffix} 通过，{len(both)} 个节点，{sum(map(len, both.values()))} 个属性，11 组面板参数、硬件地址和 /soc 路径一致')
