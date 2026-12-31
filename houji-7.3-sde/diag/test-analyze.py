@@ -33,9 +33,38 @@ DONE = """state: done
  last result: KMS events PASSED, panel requires visual confirmation
 """
 UNCERTAIN = "kms_events_with_unresolved_checks"
+TIMING = """KMS-TEST: marker row update us mean=29.1 max=79.8 final_y=2570 height=24
+KMS-TEST: DRM sequence first=4294967280 last=228 delta 0=0 1=236 2=2 3=0 4+=1 back=0 outside=0 extra_vblanks=5
+KMS-TEST: DRM intervals us n=239 mean=8511.2 min=8221 p50=8333 p95=8391 max=33327 bad_time=0
+"""
 
 
 class TestDisplay(unittest.TestCase):
+    def test_keep_reference_and_sde_separate(self):
+        upstream = "HOUJI-MSM: trig=1 dma=2 len=8 addr_matches=1 lane=1 phy_err=0x88888 timeout=0 clk=1\n"
+        s = signals(REPORT + upstream)
+        self.assertEqual(s["trace_checks"], ["upstream_phy_err_nonzero"])
+        self.assertEqual(s["stage"], UNCERTAIN)
+        both = signals(REPORT.replace("phy_err=0", "phy_err=1") + upstream)
+        self.assertEqual(both["trace_checks"], ["phy_err_nonzero", "upstream_phy_err_nonzero"])
+
+    def test_event_cadence(self):
+        self.assertIsNone(signals(REPORT)["cadence"])
+        for report in (REPORT + TIMING, TIMING + REPORT, TIMING + REPORT + TIMING):
+            s = signals(report)
+            self.assertEqual(s["stage"], "kms_events_only")
+            self.assertEqual(s["cadence"]["gaps"], [0, 236, 2, 0, 1])
+            self.assertEqual(s["cadence"]["p95_us"], 8391)
+            self.assertEqual(s["cadence"]["extra_vblanks"], 5)
+        for old, new in (("last=228", "last=227"), ("n=239", "n=238"), ("p50=8333", "p50=8220"),
+                         ("back=0", "back=1"), ("1=236 2=2", "1=235 2=3"), ("bad_time=0", "bad_time=1"),
+                         ("max=79.8", "max=28.9"), ("intervals us", "intervals unavailable")):
+            self.assertEqual(signals(REPORT + TIMING.replace(old, new))["stage"], UNCERTAIN)
+        self.assertIn("conflicting_cadence", signals(
+            TIMING + REPORT + TIMING.replace("p50=8333", "p50=8334"))["trace_checks"])
+        self.assertIn("incomplete_cadence", signals(REPORT + TIMING + TIMING)["trace_checks"])
+        self.assertIn("invalid_cadence", signals(REPORT.replace("252", "240") + TIMING)["trace_checks"])
+
     def test_retained_and_collapsed_bus(self):
         evidence = """HOUJI-MSM: first-transfer done=1 int=2 ctrl=0x1f5 status=0 fifo=0
 HOUJI-MSM: trig=0x80001004 dma=0x14 len=8 addr_matches=1 lane=0 phy_err=0 timeout=0 clk=1

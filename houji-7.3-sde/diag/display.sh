@@ -90,7 +90,7 @@ gpu_key() {
     case $gpu in
     review) gpu=ready;; # 只解锁，再次出盘。保留 pstore 原件。
     ready)
-        printf '\033[2J\033[H\n\n DISPLAY TEST\n\n The text will disappear now.\n\n Colour bars with a moving white line = it works.\n Black for 3 minutes = it does not. Either way:\n copy all files from the HOUJI73 drive, then hold\n Power + Volume Down to reach fastboot.\n'; sleep 6
+        printf '\033[2J\033[H\n\n DISPLAY TEST\n\n Check colours from left to right:\n White yellow cyan green magenta red blue grey.\n Watch the white line. Touch is not tested.\n Copy all files when HOUJI73 reappears.\n Restore the phone after the test.\n'; sleep 6
         mode=; echo "" >$g/UDC 2>/dev/null
         echo "7 4 1 7" >/proc/sys/kernel/printk; mark "display test START $(uname -r)"
         if display_test; then result="KMS events PASSED, panel requires visual confirmation"; else result="display test FAILED"; fi; mark "$result"; gpu=done

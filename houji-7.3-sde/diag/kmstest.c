@@ -4,11 +4,12 @@
  * flip between two pictures. Plain DRM ioctls, no library, no GPU.
  *
  * Every step is printed before it runs. "KMS-TEST: PASSED" needs the mode to
- * be set, every flip to complete with an event and the vblank counter to move.
+ * be set, every flip to complete and DRM sequence numbers and times to advance.
  * The process then stays, as closing the device would turn the panel off.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -24,6 +25,7 @@
 #include <drm/drm_fourcc.h>
 
 #define FLIPS 240
+#define LINE_HEIGHT 24U
 
 static int kmsg = -1, step;
 
@@ -70,7 +72,7 @@ static double now(void)
 }
 
 struct buf {
-	uint32_t fb, pitch;
+	uint32_t fb, pitch, line;
 	uint64_t size;
 	uint8_t *p;
 };
@@ -82,6 +84,10 @@ static void make_buffer(int fd, struct buf *b, uint32_t w, uint32_t h)
 	struct drm_mode_fb_cmd2 f = { .width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888 };
 
 	run(fd, DRM_IOCTL_MODE_CREATE_DUMB, &c, "allocate a picture");
+	if (c.pitch < w * 4 || c.size < (uint64_t)c.pitch * h) {
+		say("invalid framebuffer pitch or size FAILED");
+		exit(1);
+	}
 	b->pitch = c.pitch;
 	b->size = c.size;
 	f.handles[0] = c.handle;
@@ -97,20 +103,132 @@ static void make_buffer(int fd, struct buf *b, uint32_t w, uint32_t h)
 	}
 }
 
-/* Eight vertical bars, a white frame at the very edge, a white line at @line. */
-static void paint(struct buf *b, uint32_t w, uint32_t h, uint32_t line)
+/* Two immutable source rows. XR24 pixels are B, G, R, X in memory. */
+static void make_rows(uint32_t *rows, uint32_t w)
 {
 	static const uint32_t bar[8] = { 0xffffff, 0xffff00, 0x00ffff, 0x00ff00,
 					 0xff00ff, 0xff0000, 0x0000ff, 0x202020 };
-	uint32_t x, y;
+	uint32_t x;
+
+	for (x = 0; x < w; x++) {
+		rows[x] = x < 8 || x >= w - 8 ? 0xffffff : bar[x * 8 / w];
+		rows[w + x] = 0xffffff;
+	}
+}
+
+static void background(struct buf *b, const uint32_t *rows, uint32_t w, uint32_t h)
+{
+	uint32_t y;
 
 	for (y = 0; y < h; y++) {
-		uint32_t *d = (uint32_t *)(b->p + (size_t)y * b->pitch);
-		int edge = y < 8 || y >= h - 8 || (y >= line && y < line + 24);
+		const uint32_t *src = y < 8 || y >= h - 8 ? rows + w : rows;
 
-		for (x = 0; x < w; x++)
-			d[x] = edge || x < 8 || x >= w - 8 ? 0xffffff : bar[x * 8 / w];
+		memcpy(b->p + (size_t)y * b->pitch, src, w * sizeof(*src));
 	}
+	b->line = 0;
+}
+
+/* Each back buffer contains its own old marker, usually two flips ago. */
+static void move_line(struct buf *b, const uint32_t *rows, uint32_t w, uint32_t h,
+		      uint32_t frame)
+{
+	uint32_t line = 60 + frame * (h - 160) / FLIPS;
+	uint32_t old = b->line, y;
+
+	if (old)
+		for (y = old; y < old + LINE_HEIGHT; y++)
+			if (y < line || y >= line + LINE_HEIGHT)
+				memcpy(b->p + (size_t)y * b->pitch, rows, w * sizeof(*rows));
+	for (y = line; y < line + LINE_HEIGHT; y++)
+		if (!old || y < old || y >= old + LINE_HEIGHT)
+			memcpy(b->p + (size_t)y * b->pitch, rows + w, w * sizeof(*rows));
+	b->line = line;
+}
+
+/* This client only ever has one flip in flight. Ignore other DRM event types. */
+static int completion(const char *data, size_t len, const struct drm_mode_crtc_page_flip *f,
+		      struct drm_event_vblank *out)
+{
+	int found = 0;
+
+	while (len) {
+		struct drm_event e;
+
+		if (len < sizeof(e))
+			return -1;
+		memcpy(&e, data, sizeof(e));
+		if (e.length < sizeof(e) || e.length > len)
+			return -1;
+		if (e.type == DRM_EVENT_FLIP_COMPLETE) {
+			if (found || e.length < sizeof(*out))
+				return -1;
+			memcpy(out, data, sizeof(*out));
+			if (out->user_data != f->user_data || out->crtc_id != f->crtc_id ||
+			    out->tv_usec >= 1000000)
+				return -1;
+			found = 1;
+		}
+		data += e.length;
+		len -= e.length;
+	}
+	return found;
+}
+
+static int compare_us(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+
+	return (x > y) - (x < y);
+}
+
+/* Use the DRM event times, not when poll() happened to wake this process.
+ * A sequence gap counts vblanks between updates, not physical panel drops.
+ */
+static int cadence(const struct drm_event_vblank *events, uint32_t start, uint32_t end)
+{
+	uint64_t dt[FLIPS - 1], last = 0, extra = 0, total = 0;
+	uint32_t gaps[5] = { 0 }, back = 0, outside = 0, bad_time = 0, count = 0, i;
+
+	for (i = 0; i < FLIPS; i++) {
+		const struct drm_event_vblank *q = &events[i];
+		uint64_t us = (uint64_t)q->tv_sec * 1000000 + q->tv_usec;
+
+		/* Unsigned subtraction also handles one 32-bit sequence wrap. */
+		if (q->sequence - start > end - start)
+			outside++;
+		if (i) {
+			uint32_t d = q->sequence - events[i - 1].sequence;
+
+			if (d > INT32_MAX)
+				back++;
+			else {
+				gaps[d < 4 ? d : 4]++;
+				if (d)
+					extra += d - 1;
+			}
+			if (us > last && last) {
+				total += us - last;
+				dt[count++] = us - last;
+			}
+		}
+		if (!us || us <= last)
+			bad_time++;
+		last = us;
+	}
+	say("DRM sequence first=%u last=%u delta 0=%u 1=%u 2=%u 3=%u 4+=%u "
+	    "back=%u outside=%u extra_vblanks=%" PRIu64,
+	    events[0].sequence, events[FLIPS - 1].sequence, gaps[0], gaps[1], gaps[2],
+	    gaps[3], gaps[4], back, outside, extra);
+	if (count) {
+		qsort(dt, count, sizeof(*dt), compare_us);
+		say("DRM intervals us n=%u mean=%.1f min=%" PRIu64 " p50=%" PRIu64 " p95=%" PRIu64
+		    " max=%" PRIu64 " bad_time=%u", count, (double)total / count,
+		    dt[0], dt[(count - 1) / 2],
+		    dt[(count * 95 - 1) / 100], dt[count - 1], bad_time);
+	} else {
+		say("DRM intervals unavailable, bad_time=%u", bad_time);
+	}
+	return !gaps[0] && !back && !outside && !bad_time;
 }
 
 int main(void)
@@ -122,9 +240,11 @@ int main(void)
 	struct drm_mode_modeinfo *modes = NULL, mode;
 	uint32_t cons[16], crtcs[16], encs[16], encoders[8], best, i, j;
 	struct buf b[2];
+	uint32_t *rows;
+	struct drm_event_vblank events[FLIPS];
 	union drm_wait_vblank v0 = { 0 }, v1 = { 0 };
 	int fd = -1, n, done = 0, moved;
-	double t0, t, limit;
+	double t0, t, limit, draw_total = 0, draw_max = 0;
 	char name[64], path[32];
 
 	/* Under QEMU stdout and printk share the same emulated serial port.
@@ -208,10 +328,23 @@ int main(void)
 		return 1;
 	}
 
+	if (mode.hdisplay < 16 || mode.vdisplay <= 160) {
+		say("mode too small for test picture FAILED");
+		return 1;
+	}
+	rows = malloc(2 * mode.hdisplay * sizeof(*rows));
+	if (!rows) {
+		say("allocate test rows FAILED");
+		return 1;
+	}
+	make_rows(rows, mode.hdisplay);
 	for (j = 0; j < 2; j++) {
 		make_buffer(fd, &b[j], mode.hdisplay, mode.vdisplay);
-		paint(&b[j], mode.hdisplay, mode.vdisplay, 100 + j * 100);
+		background(&b[j], rows, mode.hdisplay, mode.vdisplay);
 	}
+	move_line(&b[0], rows, mode.hdisplay, mode.vdisplay, 0);
+	say("XR24 pitch=%u,%u bars: white yellow cyan green magenta red blue dark-grey",
+	    b[0].pitch, b[1].pitch);
 
 	set.crtc_id = crtcs[i];
 	set.fb_id = b[0].fb;
@@ -230,12 +363,18 @@ int main(void)
 	for (n = 0; n < FLIPS; n++) {
 		struct drm_mode_crtc_page_flip f = { .crtc_id = set.crtc_id, .flags = DRM_MODE_PAGE_FLIP_EVENT, .user_data = n + 1 };
 		struct pollfd p = { .fd = fd, .events = POLLIN };
+		struct buf *back = &b[(n + 1) & 1];
 		char ev[256];
-		ssize_t r, o;
+		ssize_t r;
 		int flipped = 0;
+		double draw = now();
 
-		f.fb_id = b[(n + 1) & 1].fb;
-		paint(&b[(n + 1) & 1], mode.hdisplay, mode.vdisplay, 60 + n * (mode.vdisplay - 160) / FLIPS);
+		f.fb_id = back->fb;
+		move_line(back, rows, mode.hdisplay, mode.vdisplay, n + 1);
+		draw = now() - draw;
+		draw_total += draw;
+		if (draw > draw_max)
+			draw_max = draw;
 		limit = now() + 2;
 		if (ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &f)) {
 			say("flip %d FAILED: %s", n, strerror(errno));
@@ -244,27 +383,25 @@ int main(void)
 		while (!flipped) {
 			int left = (limit - now()) * 1000;
 
-			if (left <= 0 || poll(&p, 1, left) != 1) {
+			int ready = left > 0 ? poll(&p, 1, left) : 0;
+
+			if (ready < 0 && errno == EINTR)
+				continue;
+			if (ready != 1 || !(p.revents & POLLIN)) {
 				say("flip %d FAILED: no event within 2 s", n);
 				return 1;
 			}
 			r = read(fd, ev, sizeof(ev));
+			if (r < 0 && (errno == EINTR || errno == EAGAIN))
+				continue;
 			if (r < (ssize_t)sizeof(struct drm_event)) {
 				say("flip %d FAILED: reading the event: %s", n, r < 0 ? strerror(errno) : "too short");
 				return 1;
 			}
-			for (o = 0; o + (ssize_t)sizeof(struct drm_event) <= r;) {
-				struct drm_event *e = (struct drm_event *)(ev + o);
-
-				struct drm_event_vblank *q = (struct drm_event_vblank *)e;
-
-				if (e->length < sizeof(*e) || o + (ssize_t)e->length > r)
-					break;
-				/* Only the flip just asked for, on this controller */
-				if (e->type == DRM_EVENT_FLIP_COMPLETE && e->length >= sizeof(*q) &&
-				    q->user_data == (uint64_t)n + 1 && q->crtc_id == set.crtc_id)
-					flipped = 1;
-				o += e->length;
+			flipped = completion(ev, (size_t)r, &f, &events[n]);
+			if (flipped < 0) {
+				say("flip %d FAILED: malformed or unexpected DRM completion", n);
+				return 1;
 			}
 		}
 		if (now() > limit) {
@@ -279,14 +416,21 @@ int main(void)
 	v1.request.type = _DRM_VBLANK_RELATIVE | (i << _DRM_VBLANK_HIGH_CRTC_SHIFT);
 	run(fd, DRM_IOCTL_WAIT_VBLANK, &v1, "read the vblank counter again");
 	moved = (int32_t)(v1.reply.sequence - v0.reply.sequence);
+	free(rows);
 	say("%d flips in %.2f s, vblank counter moved by %d", done, t, moved);
+	say("marker row update us mean=%.1f max=%.1f final_y=%u height=%u",
+	    draw_total * 1e6 / done, draw_max * 1e6, b[FLIPS & 1].line, LINE_HEIGHT);
+	if (!cadence(events, v0.reply.sequence, v1.reply.sequence)) {
+		say("DRM sequence or timestamp check FAILED");
+		return 1;
+	}
 	/* One vblank per flip at least, and no more than the fastest mode allows */
 	if (moved < FLIPS || moved > (t + 1) * 150) {
 		say("the vblank counter does not fit FAILED");
 		return 1;
 	}
 	/* The driver may run on a timer when the panel is silent: only eyes can tell */
-	say("PASSED: the driver works, please check by eye that the panel is lit");
+	say("PASSED: DRM events only. Check panel colours and motion by eye.");
 	for (;;)
 		pause();
 }

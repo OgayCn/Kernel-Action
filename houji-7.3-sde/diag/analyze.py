@@ -108,12 +108,13 @@ def trace_records(dmesg):
             checks.add("extra_records")
         # Snapshots alone do not prove causality. In particular the first
         # interrupt can precede or follow the first kick's counter reads.
+        prefix = "upstream_" if tag.startswith("MSM ") else ""
         for field, suspect in (("lock", 0), ("addr_matches", 0), ("irq", 0)):
             if data.get(field) == suspect:
-                checks.add(field + "_zero")
+                checks.add(prefix + field + "_zero")
         for field in ("errors", "phy_err", "timeout"):
             if data.get(field):
-                checks.add(field + "_nonzero")
+                checks.add(prefix + field + "_nonzero")
         if data.get("irq", 0) < 0:
             checks.add("invalid_irq")
     tags = {t for t, _ in records}
@@ -124,6 +125,44 @@ def trace_records(dmesg):
     if len({d["irq"] for _, d in records if "irq" in d}) > 1:
         checks.add("irq_mismatch")
     return records, sorted(checks)
+
+
+def cadence(pre, dmesg, moved):
+    """Keep one copy of each complete kmstest summary. Never join split reports."""
+    rows = []
+    for section in (pre, dmesg):
+        if not re.search(r"KMS-TEST: (?:XR24 pitch|marker row|DRM sequence|DRM intervals)", section):
+            continue  # Older clients do not report event timing.
+        seq = re.findall(
+            r"KMS-TEST: DRM sequence first=(\d+) last=(\d+) delta 0=(\d+) 1=(\d+) 2=(\d+) 3=(\d+) "
+            r"4\+=(\d+) back=(\d+) outside=(\d+) extra_vblanks=(\d+)\b", section)
+        times = re.findall(
+            r"KMS-TEST: DRM intervals us n=(\d+) mean=(\d+\.\d) min=(\d+) p50=(\d+) p95=(\d+) "
+            r"max=(\d+) bad_time=(\d+)\b", section)
+        draw = re.findall(
+            r"KMS-TEST: marker row update us mean=(\d+\.\d) max=(\d+\.\d) final_y=(\d+) height=(\d+)\b", section)
+        if not (len(seq) == len(times) == len(draw) == 1) or any(
+                len(field) > 20 for match in (seq, times, draw) for field in match[0]):
+            return None, "incomplete_cadence"
+        rows.append((seq[0], times[0], draw[0]))
+    if not rows:
+        return None, None
+    if len(set(rows)) != 1:
+        return None, "conflicting_cadence"
+    seq, times, draw = rows[0]
+    first, last, zero, one, two, three, more, back, outside, extra = map(int, seq)
+    n, mean, low, p50, p95, high, bad = [float(t) if "." in t else int(t) for t in times]
+    draw_mean, draw_max = map(float, draw[:2])
+    result = dict(gaps=[zero, one, two, three, more], extra_vblanks=extra, backwards=back,
+                  outside=outside, bad_time=bad, intervals=n, mean_us=mean, min_us=low,
+                  p50_us=p50, p95_us=p95, max_us=high, draw_mean_us=draw_mean, draw_max_us=draw_max)
+    # Adjacent completions exclude vblanks before the first and after the last.
+    valid = (n == one + two + three + more == 239 and not (zero or back or outside or bad)
+             and first < 2**32 and last < 2**32 and (last - first) % 2**32 == n + extra
+             and moved is not None and n + extra <= moved and extra >= two + 2*three + 3*more
+             and (more or extra == two + 2*three) and 0 < low <= p50 <= p95 <= high
+             and low <= mean <= high and draw_mean <= draw_max)
+    return result, None if valid else "invalid_cadence"
 
 
 def complete(section):
@@ -160,6 +199,9 @@ def signals(log):
     counts = {k: v for k, v in counts.items() if v}
 
     flips = FLIPS.search(dmesg) or FLIPS.search(pre)
+    timing, problem = cadence(pre, dmesg, int(flips[3]) if flips else None)
+    if problem:
+        checks.append(problem)
     flip_fail = re.search(r"KMS-TEST: flip (\d{1,9}) FAILED", log)
     has_sde = bool(CARD.search(log))
     duplicate = ("=== dmesg" in dmesg or any(s.count(START) > 1 or len(FLIPS.findall(s)) > 1
@@ -189,7 +231,7 @@ def signals(log):
     return dict(stage=result, visual="unverified", warnings=dict(warnings), errors=counts,
                 vendor_card=has_sde, first_failed_flip=int(flip_fail[1]) if flip_fail else None,
                 flips=int(flips[1]) if flips else None, vblank_delta=int(flips[3]) if flips else None,
-                trace=trace, trace_checks=checks)
+                trace=trace, trace_checks=checks, cadence=timing)
 
 
 def read(path):
