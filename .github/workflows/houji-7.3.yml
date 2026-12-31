@@ -121,6 +121,11 @@ jobs:
         with: { pattern: 'houji-*', merge-multiple: true, path: in }
       - run: bash houji-7.3/ci/modules.sh in/modules.tar.zst in/initramfs.cpio.gz
       - run: bash houji-7.3/ci/qemu.sh in/Image in/initramfs.cpio.gz ${{ matrix.cpu }} boot-${{ matrix.cpu }}.log
+      - name: 回放原生显示交接（模拟设备）
+        if: matrix.cpu == 'cortex-a76'
+        run: |
+          python3 -B houji-7.3-sde/native/test-handoff.py --kernel in/Image \
+            --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: 'qemu-${{ matrix.cpu }}', path: 'boot-*.log', retention-days: 14 }
