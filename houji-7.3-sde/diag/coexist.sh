@@ -22,8 +22,9 @@ before_display() {
 }
 
 coexist_board() {
-    local soc=/sys/firmware/devicetree/base/soc@0
+    local soc=/sys/firmware/devicetree/base/soc
     [ "$model" = "Xiaomi 14" ] &&
+        [ -d "$soc/dwc3@a600000" ] && [ ! -e "$soc/usb@a600000" ] && [ ! -e "$soc@0" ] &&
         [ "$(tr -d '\000' < "$soc/gpu@3d00000/status")" = disabled ] &&
         [ "$(tr -d '\000' < "$soc/gmu@3d6a000/status")" = disabled ] &&
         [ "$(tr '\000' '\n' < "$soc/qcom,kgsl-3d0@3d00000/compatible" | head -n 1)" = qcom,adreno-gpu-gen7-9-1 ] &&
@@ -42,15 +43,52 @@ gpu_boot() {
     fi
     if ! coexist_board; then
         gpu=done; result='coexist board check FAILED'; echo "$result" >>"$G"
+    elif [ ! -s "$H/sde-handoff.sh" ]; then
+        gpu=done; result='coexist early script check FAILED'; echo "$result" >>"$G"
     fi
 }
 
 gpu_selftest() {
     display_selftest
     [ "$model" = linux,dummy-virt ] || return
-    local rc=0
+    local rc=0 testlog=/tmp/early-check
+    limited 10 /bin/sh "$H/sde-handoff.sh" >"$testlog" 2>&1 || rc=$?
+    if [ "$rc" = 1 ] && [ "$(cat "$testlog")" = "HOUJI-SDE-EARLY: start board
+HOUJI-SDE-EARLY: FAILED board rc=1" ]; then
+        echo "HOUJI-INIT: coexist early handoff rejects dummy board"
+    else
+        echo "HOUJI-INIT: coexist early handoff selftest FAILED rc=$rc"
+    fi
+    rc=0
     HOUJI_QEMU_STDOUT_ONLY=1 "$H/kmstest" --coexist-prime || rc=$?
     echo "HOUJI-INIT: coexist no display returns $rc firmware $fw state $gpu"
+}
+
+# Never fall back to display_prepare. Capture the child's return code directly,
+# without a pipeline whose reader could block on a stuck worker's inherited fd.
+coexist_handoff() {
+    local rc=0
+    mark "coexist handoff v1 /soc"
+    [ -s "$H/sde-handoff.sh" ] || { mark "coexist early script check FAILED"; return 1; }
+    limited 135 env HOUJI_SDE_DIAG=1 /bin/sh "$H/sde-handoff.sh" >>"$G" 2>&1 || rc=$?
+    mark "coexist handoff returned $rc"
+    if [ "$rc" = 124 ] || grep -q '^HOUJI-SDE-EARLY: TIMEOUT ' "$G"; then
+        hang "coexist handoff"; return 1
+    fi
+    [ "$rc" = 0 ] || return 1
+    handoff_card=$(awk '
+        BEGIN { split("board upstream - console unbind release insmod vendor", phases) }
+        /^HOUJI-SDE-EARLY:/ {
+            ++n
+            if (n == 3) {
+                if ($0 !~ /^HOUJI-SDE-EARLY: upstream card[0-9]+-DSI-1$/) bad++
+            } else if (n == 9) {
+                if ($0 !~ /^HOUJI-SDE-EARLY: READY msm_drm card[0-9]+-DSI-1 connected 1200x2670$/) bad++
+                card=$4; sub(/-DSI-1$/, "", card)
+            } else if ($0 != "HOUJI-SDE-EARLY: start " phases[n]) bad++
+        }
+        END { if (n != 9 || bad) exit 1; print card }
+    ' "$G") || { mark "coexist handoff sequence FAILED"; return 1; }
 }
 
 # Accept exactly one start marker and check all power-off results following
@@ -114,8 +152,11 @@ coexist_gpu() {
 # The first round must have used two imported, linear N3 framebuffers
 # before we do anything with KGSL. Revalidate the full log after phase 2.
 coexist_series() {
-    awk -v expected="$1" '
+    awk -v expected="$1" -v card="$handoff_card" '
         function step(i) { if (i != ++n) bad++ }
+        /^KMS-TEST: \/dev\/dri\/card[0-9]+ is msm_drm/ {
+            if (n || ++cards != 1 || $0 != "KMS-TEST: /dev/dri/" card " is msm_drm") bad++
+        }
         /^KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384$/ { step(1) }
         /^KMS-TEST: [0-9]+ DMABUF allocate$/ { step(n == 1 ? 2 : 5) }
         /^KMS-TEST: [0-9]+ DMABUF import PRIME$/ { step(n == 2 ? 3 : 6) }
@@ -133,7 +174,7 @@ coexist_series() {
         /^KMS-TEST: ATOMIC verified commits=480 sync_files=480 matching_events=480$/ { step(19); next }
         /^KMS-TEST: COEXIST PASSED$/ { step(20) }
         /^KMS-TEST: (ATOMIC|SETCRTC)/ { bad++ }
-        END { exit (n != expected || bad) }
+        END { exit (cards != 1 || n != expected || bad) }
     ' "$G"
 }
 
@@ -175,8 +216,9 @@ coexist_rounds() {
     mark "coexist reverse complete"
 }
 display_test() {
-    [ "$fw" = ok ] && coexist_board && display_prepare || return 1
-    local rc=0
+    local rc=0 handoff_card=
+    [ "$fw" = ok ] && coexist_board || { mark "coexist preflight FAILED"; return 1; }
+    coexist_handoff || return 1
     coexist_rounds || rc=$?
     state "after the test"
     [ -z "$hung" ] && return "$rc"

@@ -15,6 +15,22 @@ cases = {
     "success": "coexist reverse complete",
     "bad_fw": "coexist firmware check FAILED",
     "wrong_board": "coexist board check FAILED",
+    "old_soc": "coexist board check FAILED",
+    "old_usb": "coexist board check FAILED",
+    "missing_script": "coexist early script check FAILED",
+    "lost_script": "coexist early script check FAILED",
+    "early_board": "coexist handoff returned 1",
+    "early_fail": "coexist handoff returned 2",
+    "early_timeout": "coexist handoff HANGS",
+    "early_outer_timeout": "coexist handoff HANGS",
+    "early_no_ready": "coexist handoff sequence FAILED",
+    "early_duplicate": "coexist handoff sequence FAILED",
+    "early_order": "coexist handoff sequence FAILED",
+    "early_mode": "coexist handoff sequence FAILED",
+    "early_ordermiss": "coexist handoff sequence FAILED",
+    "prime_wrong_card": "coexist PRIME sequence FAILED",
+    "prime_missing_card": "coexist PRIME sequence FAILED",
+    "prime_duplicate_card": "coexist PRIME sequence FAILED",
     "existing_kgsl": "coexist board check FAILED",
     "review": "saved previous report",
     "kms_exit": "kmstest exited",
@@ -69,13 +85,13 @@ harness = r'''
 . ./houji/gpu.sh
 H="$PWD/houji"; G="$PWD/tmp/log"; model="Xiaomi 14"
 sleep() { :; }
-state() { :; }
+state() { [ -z "$hung" ] || return; echo "read state" >>"$G"; }
 mark() { echo "HOUJI-SDE: $*" >>"$G"; }
 test_mode="KMS-TEST: ATOMIC TEST_ONLY ok primary XR24 full frame"
 first_sync="KMS-TEST: ATOMIC verified commits=240 sync_files=240 matching_events=240"
 last_sync="KMS-TEST: ATOMIC verified commits=480 sync_files=480 matching_events=480"
 hang() { hung=1; mark "$1 HANGS"; }
-display_prepare() { mark prepare; }
+display_prepare() { exit 71; }
 dmesg() {
     echo "HOUJI-RD: timeout older"
     echo "HOUJI-SDE: starting kmstest RD_PTR v1"
@@ -104,6 +120,38 @@ dmesg() {
     [ "$name" != bad_power ] || echo "KGSL-STEP: GPU power off returned -5"
 }
 limited() {
+    if [ "$1" = 135 ]; then
+        [ "$#" = 5 ] && [ "$2" = env ] && [ "$3" = HOUJI_SDE_DIAG=1 ] &&
+            [ "$4" = /bin/sh ] && [ "$5" = "$H/sde-handoff.sh" ] || exit 72
+        echo "HOUJI-SDE-EARLY: start board"
+        if [ "$name" = early_board ]; then echo "HOUJI-SDE-EARLY: FAILED board rc=1"; return 1; fi
+        echo "HOUJI-SDE-EARLY: start upstream"
+        echo "HOUJI-SDE-EARLY: upstream card3-DSI-1"
+        echo "HOUJI-SDE-EARLY: start console"
+        [ "$name" != early_order ] || echo "HOUJI-SDE-EARLY: start release"
+        echo "HOUJI-SDE-EARLY: start unbind"
+        case "$name" in
+            early_outer_timeout) return 124 ;;
+            early_timeout) echo "HOUJI-SDE-EARLY: TIMEOUT unbind"; return 124 ;;
+            early_order) ;;
+            *) echo "HOUJI-SDE-EARLY: start release" ;;
+        esac
+        [ "$name" = early_ordermiss ] || echo "HOUJI-SDE-EARLY: start insmod"
+        echo "HOUJI-SDE-EARLY: start vendor"
+        ready="HOUJI-SDE-EARLY: READY msm_drm card2-DSI-1 connected 1200x2670"
+        case "$name" in
+            early_no_ready) return 0 ;;
+            early_mode) ready="HOUJI-SDE-EARLY: READY msm_drm card2-DSI-1 connected 1200x2680" ;;
+            early_duplicate) echo "$ready" ;;
+        esac
+        echo "$ready"
+        [ "$name" != early_fail ] || return 2
+        return 0
+    fi
+    if [ "$2" = small_disk ]; then
+        [ "$1" = 40 ] && [ -n "$hung" ] || exit 73
+        mark "limited report"; return 0
+    fi
     if [ "$1" = 30 ]; then
         test "$2" = touch_test || exit 66
         case "$name" in
@@ -142,6 +190,12 @@ kill() {
             esac
             if [ "$stage" = first ]; then
                 {
+                    case "$name" in
+                        prime_wrong_card) echo "KMS-TEST: /dev/dri/card3 is msm_drm" ;;
+                        prime_missing_card) ;;
+                        *) echo "KMS-TEST: /dev/dri/card2 is msm_drm" ;;
+                    esac
+                    [ "$name" != prime_duplicate_card ] || echo "KMS-TEST: /dev/dri/card2 is msm_drm"
                     echo "KMS-TEST: DMABUF CPU writes to qcom,system, linear XR24 1200x2670 pitch=4800 bytes=12816384"
                     for j in 5 8; do
                         echo "KMS-TEST: $j DMABUF allocate"
@@ -209,21 +263,27 @@ kill() {
 
 for name in "$@"; do
     : >sys/fs/pstore/previous
-    rm -f dev/kgsl-3d0
-    printf 'disabled\000' >sys/firmware/devicetree/base/soc@0/gpu@3d00000/status
+    rm -f dev/kgsl-3d0 sys/firmware/devicetree/base/soc@0 sys/firmware/devicetree/base/soc/usb@a600000
+    printf 'disabled\000' >sys/firmware/devicetree/base/soc/gpu@3d00000/status
+    echo 'exit 1' >houji/sde-handoff.sh
     printf 'test' >houji/fw/synthetic
     case "$name" in
         review) echo "HOUJI-SDE" >sys/fs/pstore/previous;;
         bad_fw) echo other >houji/fw/synthetic;;
         existing_kgsl) : >dev/kgsl-3d0;;
-        wrong_board) echo okay >sys/firmware/devicetree/base/soc@0/gpu@3d00000/status;;
+        wrong_board) echo okay >sys/firmware/devicetree/base/soc/gpu@3d00000/status;;
+        old_soc) : >sys/firmware/devicetree/base/soc@0;;
+        old_usb) : >sys/firmware/devicetree/base/soc/usb@a600000;;
+        missing_script) rm houji/sde-handoff.sh;;
     esac
     result=; stage=first; gpu_boot
     rc=1
     case "$gpu" in
         ready)
             if [ "$name" = success ] || [ "$name" = rd_missing ]; then before_display; fi
-            display_test; rc=$?; wait;;
+            if [ "$name" = lost_script ]; then rm houji/sde-handoff.sh; fi
+            display_test; rc=$?; wait
+            [ -z "$hung" ] || display_disk;;
         done) ! grep -q prepare "$G" || exit 62;;
         review) mark "saved previous report";;
         *) exit 63;;
@@ -235,13 +295,14 @@ done
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
-    soc = root / "sys/firmware/devicetree/base/soc@0"
+    soc = root / "sys/firmware/devicetree/base/soc"
     for sub in ["houji/fw", "tmp", "sys/fs/pstore", "sys/module/firmware_class/parameters",
-                "dev", soc / "gpu@3d00000", soc / "gmu@3d6a000", soc / "qcom,kgsl-3d0@3d00000"]:
+                "dev", soc / "dwc3@a600000", soc / "gpu@3d00000", soc / "gmu@3d6a000",
+                soc / "qcom,kgsl-3d0@3d00000"]:
         (root / sub).mkdir(parents=True)
     for src, dst in [("display.sh", "display.sh"), ("coexist.sh", "gpu.sh"), ("touch.sh", "touch.sh")]:
         s = (diag / src).read_text(encoding="utf-8")
-        s = re.sub(r"(?<![\w.])/(tmp|sys|dev|proc|run|mnt|houji|config)\b", r"./\1", s)
+        s = re.sub(r"(?<![\w.\\])/(tmp|sys|dev(?!/dri)|proc|run|mnt|houji|config)\b", r"./\1", s)
         s = s.replace("-c ./dev/kgsl-3d0", "-f ./dev/kgsl-3d0")
         (root / "houji" / dst).write_bytes(s.encode())
     (soc / "gmu@3d6a000/status").write_bytes(b"disabled\0")
@@ -263,7 +324,13 @@ with tempfile.TemporaryDirectory() as tmp:
         seen.append(case)
         assert cases[case] in output and (rc == "0") == (case == "success"), (case, rc, output)
         if case == "success":
-            assert output.index("window check") < output.index("coexist KMS start PRIME ATOMIC")
+            assert (output.index("window check") < output.index("coexist handoff v1 /soc")
+                    < output.index("HOUJI-SDE-EARLY: READY") < output.index("coexist handoff returned 0")
+                    < output.index("coexist KMS start PRIME ATOMIC"))
+        if case.startswith("early_") or case in ("missing_script", "lost_script", "old_soc", "old_usb"):
+            assert "coexist KMS start" not in output and "loading msm_kgsl" not in output, output
+        if case in ("early_timeout", "early_outer_timeout"):
+            assert "limited report" in output and "read state" not in output, output
         if case == "rd_missing":
             assert output.index("TOUCH-TEST: unavailable") < output.index("coexist KMS start")
         if case != "success":

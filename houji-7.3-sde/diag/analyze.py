@@ -73,7 +73,17 @@ COEXIST = "KMS-TEST: COEXIST "
 ATOMIC_START = "coexist KMS start PRIME ATOMIC"
 OPEN = "coexist KGSL open START"
 POWER = "coexist power starts total failed "
-PREFLIGHT = ("coexist firmware check FAILED", "coexist board check FAILED")
+PREFLIGHT = ("coexist firmware check FAILED", "coexist board check FAILED", "coexist early script check FAILED")
+EARLY = "HOUJI-SDE-EARLY: "
+HANDOFF_START = "coexist handoff v1 /soc"
+HANDOFF_RC = "coexist handoff returned "
+HANDOFF_PHASES = ("board", "upstream", "console", "unbind", "release", "insmod", "vendor")
+HANDOFF_ORDER = [
+    HANDOFF_START, EARLY + "start board", EARLY + "start upstream",
+    EARLY + r"upstream card[0-9]{1,6}-DSI-1",
+    *(EARLY + "start " + phase for phase in HANDOFF_PHASES[2:]),
+    EARLY + r"READY msm_drm (card[0-9]{1,6})-DSI-1 connected 1200x2670", HANDOFF_RC + "0",
+]
 
 
 def trace_records(dmesg):
@@ -246,17 +256,49 @@ def complete(section):
             flips.start() < section.find("KMS-TEST: PASSED:") < section.find(PASSED))
 
 
-def coexist(pre, dmesg, checks, counts, atomic):
+def early_handoff(copies):
+    """Report the last observed phase, but require matching copies to certify release."""
+    rows = [[line for line in copy if line.startswith((EARLY, "coexist handoff "))] for copy in copies]
+    steps = rows[1] or rows[0]
+    phases = [line.split()[-1] for line in steps if line.startswith(EARLY + "start ")
+              and line.split()[-1] in HANDOFF_PHASES]
+    rc = [int(m[1]) for line in steps if (m := re.fullmatch(HANDOFF_RC + r"([0-9]{1,3})", line))]
+    verified = (rows[0] == rows[1] and len(steps) == len(HANDOFF_ORDER) and
+                all(re.fullmatch(rule, line) for rule, line in zip(HANDOFF_ORDER, steps)))
+    timeout = any(line.startswith(EARLY + "TIMEOUT ") or line == HANDOFF_RC + "124"
+                  for copy in rows for line in copy)
+    card = re.fullmatch(HANDOFF_ORDER[-2], steps[-2])[1] if verified else None
+    return dict(sequence_verified=verified, card=card, last_phase=phases[-1] if phases else None,
+                returned=rc[0] if len(rc) == 1 else None, timeout=timeout)
+
+
+def coexist(pre, dmesg, checks, counts, atomic, early):
     """Match two complete copies of a single invocation. Never splice partial phases."""
     data = {}
     sources = (pre, dmesg)
     # Strip only the envelope used by mark() and printk. Do not export raw lines.
-    pattern = (r"(?:^== [0-9.]+ |HOUJI-SDE: )((?:display test START|upstream display driver released|"
+    rd_mark = "starting kmstest RD_PTR|" if early else ""
+    pattern = (r"(?:^== [0-9.]+ |HOUJI-SDE: )((?:" + rd_mark + r"display test START|upstream display driver released|"
                r"insmod returned |coexist |KMS events PASSED).*)|"
-               r"(KMS-TEST: (?:/dev/dri/card\d+ is msm_drm|COEXIST |\d+ flips |marker row |"
+               r"(HOUJI-SDE-EARLY:.*|KMS-TEST: (?:/dev/dri/card\d+ is msm_drm|COEXIST |\d+ flips |marker row |"
                r"event|DRM sequence |DRM intervals |XR24 pitch=|SETCRTC returned|PASSED:|"
                r"ATOMIC|PRIME |(?:\d+ )?DMABUF ).*|KGSL-TEST: .*)")
     copies = [[a or b for a, b in re.findall(pattern, s, re.M)] for s in sources]
+    handover = [RELEASED, "insmod returned 0"]
+    card = CARD.pattern
+    if early:
+        handover = [*HANDOFF_ORDER, RD_MARK]
+        handoff = data["handoff"] = early_handoff(copies)
+        if not handoff["sequence_verified"]:
+            checks.append("incomplete_early_handoff")
+        if not any("coexist KMS start" in s or "KMS-TEST: " in s for s in sources):
+            return data, False, any(s.count(START) > 1 or s.count(HANDOFF_START) > 1 for s in sources)
+        if handoff["card"]:
+            card = "KMS-TEST: /dev/dri/" + handoff["card"] + " is msm_drm"
+            if any([m[0] for m in CARD.finditer(s)] != [card] for s in sources):
+                checks.append("early_card_mismatch")
+        # A handoff report can never be downgraded to pre-atomic KMS.
+        atomic = True
     phase = [FLIPS.pattern, r"KMS-TEST: marker row .*", r"KMS-TEST: DRM sequence .*",
              r"KMS-TEST: DRM intervals .*"]
     if has_event_stats(*sources):
@@ -286,8 +328,8 @@ def coexist(pre, dmesg, checks, counts, atomic):
         for steps, n in ((forward, 240), (reverse, 480)):
             steps.append(f"KMS-TEST: ATOMIC verified commits={n} sync_files={n} matching_events={n}")
     order = [
-        START + r" .+", RELEASED, "insmod returned 0",
-        start, CARD.pattern, *buffers,
+        START + r" .+", *handover,
+        start, card, *buffers,
         "KMS-TEST: XR24 pitch=" + pitch + " bars: .+", *modeset,
         COEXIST + "FORWARD", *forward, COEXIST + "READY", "coexist forward complete",
         r"coexist loading msm_kgsl\.ko", "coexist insmod returned 0", OPEN,
@@ -610,7 +652,8 @@ def signals(log):
     counts["wait_timeout"] = dmesg.count("HOUJI-DSI: first-timeout ")
     counts = {k: v for k, v in counts.items() if v}
 
-    combined = COEXIST in log or "coexist KMS start" in log or OPEN in log or COMBINED in log
+    early = "HOUJI-SDE-EARLY:" in log or "coexist handoff " in log
+    combined = early or COEXIST in log or "coexist KMS start" in log or OPEN in log or COMBINED in log
     extra = {}
     if "TOUCH-TEST:" in pre:
         extra["touch"] = touch_preflight(pre, dmesg)
@@ -622,7 +665,7 @@ def signals(log):
     if atomic or RD_MARK in log or "HOUJI-RD:" in log:
         extra["read_pointer"] = read_pointer(dmesg, checks, counts, combined)
     if combined:
-        info, finished, duplicate = coexist(pre, dmesg, checks, counts, atomic)
+        info, finished, duplicate = coexist(pre, dmesg, checks, counts, atomic, early)
         extra["coexist"] = info
         flips = timing = None  # Each phase has its own counter and cadence.
     else:
@@ -643,7 +686,9 @@ def signals(log):
         result = "upstream_panel_reset"
     elif START not in log:
         result = "no_test_start"
-    elif RELEASED not in log:
+    elif early and info["handoff"]["timeout"]:
+        result = "handoff_timeout"
+    elif (early and not info["handoff"]["sequence_verified"]) or (not early and RELEASED not in log):
         result = "handoff_incomplete"
     elif LINK_ERRORS.intersection(counts):
         result = "command_or_link_error"

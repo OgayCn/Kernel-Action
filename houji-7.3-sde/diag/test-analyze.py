@@ -55,6 +55,21 @@ COMBINED = "KMS events PASSED before and after KGSL open, check both phases by e
 BOTH_DONE = "state: done\n screen: a display device exists\n last result: " + COMBINED + "\n"
 BOOT = "KGSL-STEP: gen7_hwsched_first_boot:847 gen7_hwsched_gpu_boot"
 OFF = "KGSL-STEP: GPU power off returned 0"
+LEGACY_HANDOFF = """HOUJI-SDE: upstream display driver released the hardware
+HOUJI-SDE: insmod returned 0
+"""
+EARLY_HANDOFF = """HOUJI-SDE: coexist handoff v1 /soc
+HOUJI-SDE-EARLY: start board
+HOUJI-SDE-EARLY: start upstream
+HOUJI-SDE-EARLY: upstream card2-DSI-1
+HOUJI-SDE-EARLY: start console
+HOUJI-SDE-EARLY: start unbind
+HOUJI-SDE-EARLY: start release
+HOUJI-SDE-EARLY: start insmod
+HOUJI-SDE-EARLY: start vendor
+HOUJI-SDE-EARLY: READY msm_drm card0-DSI-1 connected 1200x2670
+HOUJI-SDE: coexist handoff returned 0
+"""
 BOTH = """HOUJI-SDE: display test START 7.3.6-test
 HOUJI-SDE: upstream display driver released the hardware
 HOUJI-SDE: insmod returned 0
@@ -175,7 +190,7 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
                 bad = report.replace(item, replacement, 1)
                 self.assertNotEqual(signals(combined(bad))["stage"], "coexist_events_only", item)
 
-    def test_combined_atomic_prime(self):
+    def atomic_rows(self):
         _, end, _, _, legacy = self.prime_rows()
         start = "coexist KMS start PRIME ATOMIC"
         old = "KMS-TEST: SETCRTC returned, panel output still needs visual confirmation\n"
@@ -187,9 +202,14 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
                 .replace(old, test + mode)
                 .replace("KMS-TEST: COEXIST READY", first + "KMS-TEST: COEXIST READY")
                 .replace(end, last + end))
+        return rows, (start, test, mode, first, last), (legacy, end, old)
+
+    def test_combined_atomic_prime(self):
+        rows, (start, test, mode, first, last), (legacy, end, old) = self.atomic_rows()
         log = combined(rows)
         result = analyze(self.export(log, BOTH_DONE))
         self.assertEqual(result["stage"], "coexist_events_only", result)
+        self.assertNotIn("handoff", result["coexist"])
         self.assertTrue(result["coexist"]["atomic"]["sequence_verified"])
         self.assertEqual(result["read_pointer"]["events"], 480)
         for line in (start, test, mode, first, last):
@@ -209,6 +229,63 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
                         if "HOUJI-RD:" not in line and "RD_PTR" not in line)
         self.assertIn("missing_read_pointer_samples", signals(combined(no_rd))["trace_checks"])
         self.assertEqual(signals(log + "KMS-TEST: ATOMIC fence TIMEOUT\n")["stage"], "output_error")
+
+    def test_combined_early_handoff(self):
+        original, _, _ = self.atomic_rows()
+        rows = original.replace(LEGACY_HANDOFF, EARLY_HANDOFF)
+        log = combined(rows)
+        result = analyze(self.export(log, BOTH_DONE))
+        self.assertEqual(result["stage"], "coexist_events_only", result)
+        self.assertEqual(result["coexist"]["handoff"], dict(sequence_verified=True, card="card0",
+                         last_phase="vendor", returned=0, timeout=False))
+        self.assertTrue(result["coexist"]["atomic"]["sequence_verified"])
+        self.assertEqual(result["read_pointer"]["events"], 480)
+        self.assertEqual(signals(log.replace("upstream card2", "upstream card0"))["stage"],
+                         "coexist_events_only")
+        for line in EARLY_HANDOFF.splitlines(keepends=True):
+            for broken in (rows.replace(line, ""), rows.replace(line, line * 2)):
+                self.assertNotEqual(signals(combined(broken))["stage"], "coexist_events_only", line)
+            pre = combined(rows.replace(line, "")).partition("=== dmesg")[0]
+            self.assertNotEqual(signals(pre + "=== dmesg" + log.partition("=== dmesg")[2])["stage"],
+                                "coexist_events_only", line)
+        for bad in (rows.replace("connected 1200x2670", "connected 1200x26700"),
+                    rows.replace("card0-DSI-1", "card0-DSI-2"),
+                    rows.replace("start release", "start unbind"), rows.replace("/soc", "/soc@0"),
+                    rows.replace("handoff returned 0", "handoff returned 124"),
+                    rows.replace(EARLY_HANDOFF, EARLY_HANDOFF + LEGACY_HANDOFF),
+                    rows.replace(EARLY_HANDOFF, ""),
+                    rows.replace(EARLY_HANDOFF, "").replace("COEXIST FORWARD\n", "COEXIST FORWARD\n" + EARLY_HANDOFF),
+                    self.prime_rows()[-1].replace(LEGACY_HANDOFF, EARLY_HANDOFF)):
+            self.assertNotEqual(signals(combined(bad))["stage"], "coexist_events_only")
+        mismatch = signals(log.replace("/dev/dri/card0", "/dev/dri/card2"))
+        self.assertIn("early_card_mismatch", mismatch["trace_checks"])
+        self.assertFalse(mismatch["coexist"]["atomic"]["sequence_verified"])
+
+    def test_early_handoff_stopped(self):
+        rows = "HOUJI-SDE: display test START 7.3.6-test\n" + EARLY_HANDOFF.partition(
+            "HOUJI-SDE-EARLY: start release")[0]
+        done = "state: done\n limited report: no live display query\n last result: display test FAILED\n"
+        for failure, rc, stage in (("TIMEOUT unbind", 124, "handoff_timeout"),
+                                   ("FAILED unbind rc=1", 1, "handoff_incomplete"),
+                                   ("FAILED private_marker", 1, "handoff_incomplete")):
+            report = combined(rows + f"HOUJI-SDE-EARLY: {failure}\nHOUJI-SDE: coexist handoff returned {rc}\n"
+                              "HOUJI-SDE: display test FAILED\n")
+            result = analyze(self.export(report, done, {"pstore/console.txt": combined()}))
+            self.assertEqual((result["stage"], result["state_valid"]), (stage, True))
+            info = result["coexist"]
+            self.assertEqual(info["handoff"]["last_phase"], "unbind")
+            self.assertFalse(info["handoff"]["sequence_verified"])
+            self.assertNotIn("private_marker", json.dumps(result))
+            self.assertNotIn("kgsl", info)
+            self.assertNotIn("atomic", info)
+        timeout = combined(rows + "HOUJI-SDE: coexist handoff returned 124\nHOUJI-SDE: coexist handoff HANGS\n")
+        self.assertEqual(signals(timeout)["stage"], "handoff_timeout")
+        # Old and new boots must not contribute evidence to each other.
+        old = combined(self.atomic_rows()[0])
+        result = analyze(self.export(old, BOTH_DONE, {"pstore/console.txt": timeout}))
+        self.assertEqual(result["stage"], "coexist_events_only")
+        self.assertEqual(result["previous_stages"], ["handoff_timeout"])
+        self.assertNotIn("handoff", result["coexist"])
 
     def test_combined_two_distinct_passes(self):
         s = analyze(self.export(combined(), BOTH_DONE))
@@ -254,7 +331,7 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
     def test_combined_state_protection_and_redaction(self):
         for state in (None, DONE, BOTH_DONE + " limited report\n", BOTH_DONE.replace("state: done", "state: ready")):
             self.assertEqual(analyze(self.export(combined(), state))["stage"], "coexist_with_unresolved_checks")
-        for value in ("coexist firmware check FAILED", "coexist board check FAILED"):
+        for value in ("coexist firmware check FAILED", "coexist board check FAILED", "coexist early script check FAILED"):
             folder = self.export(value, "state: done\n last result: " + value + "\n")
             self.assertTrue(analyze(folder)["state_valid"])
         report = combined().replace("commands 0", "commands 1") + "KGSL-STEP: private_marker address=abcdef1234\n"

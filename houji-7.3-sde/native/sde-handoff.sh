@@ -14,7 +14,15 @@ mdss=ae00000.display-subsystem
 old=$drivers/msm-mdss/$mdss
 new=$drivers/msm_drm/ae00000.qcom,mdss_mdp
 
-log() { echo "HOUJI-SDE-EARLY: $*" >&2; }
+log() {
+    echo "HOUJI-SDE-EARLY: $*" >&2
+    # Keep the last step even if the diagnostic resets during unbind or probe.
+    # Its supervisor captures stderr separately and checks our exit status.
+    if [ "${HOUJI_SDE_DIAG:-}" = 1 ]; then
+        [ -c "$dev/kmsg" ] && echo "<0>HOUJI-SDE-EARLY: $*" >"$dev/kmsg"
+        [ ! -c "$dev/pmsg0" ] || echo "HOUJI-SDE-EARLY: $*" 2>/dev/null >"$dev/pmsg0" || :
+    fi
+}
 fail() { log "FAILED $*"; exit 1; }
 
 # A driver can block even on sysfs reads. Do not wait for a task stuck in
