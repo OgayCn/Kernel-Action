@@ -5,6 +5,7 @@
 . /houji/display.sh
 . /houji/touch.sh
 test_title='DISPLAY + GPU TEST'
+coexist_mode=--coexist-prime
 test_help='Watch the line move down, pause, then move up.'
 test_pass='KMS events PASSED before and after KGSL open, check both phases by eye'
 
@@ -60,7 +61,16 @@ HOUJI-SDE-EARLY: FAILED board rc=1" ]; then
         echo "HOUJI-INIT: coexist early handoff selftest FAILED rc=$rc"
     fi
     rc=0
-    HOUJI_QEMU_STDOUT_ONLY=1 "$H/kmstest" --coexist-prime || rc=$?
+    if [ "$coexist_mode" = --coexist-fences ]; then
+        limited 13 /bin/sh "$H/sample-progress.sh" --endpoint >"$testlog" 2>&1 || rc=$?
+        if [ "$rc" = 1 ] && [ ! -s "$testlog" ]; then
+            echo "HOUJI-INIT: private sampler rejects missing card"
+        else
+            echo "HOUJI-INIT: private sampler selftest FAILED rc=$rc"
+        fi
+        rc=0
+    fi
+    HOUJI_QEMU_STDOUT_ONLY=1 "$H/kmstest" "$coexist_mode" || rc=$?
     echo "HOUJI-INIT: coexist no display returns $rc firmware $fw state $gpu"
 }
 
@@ -207,9 +217,15 @@ coexist_rounds() {
     local kms_pid
     mark "starting kmstest RD_PTR v1"
     mark "coexist KMS start PRIME ATOMIC"
-    "$H/kmstest" --coexist-prime >>"$G" 2>&1 & kms_pid=$!
+    if [ "$coexist_mode" = --coexist-fences ]; then
+        mark "private trial v1"
+    fi
+    "$H/kmstest" "$coexist_mode" >>"$G" 2>&1 & kms_pid=$!
     coexist_wait READY || return 1
     coexist_resume || { coexist_hold_failure; return 1; }
+    if [ "$coexist_mode" = --coexist-fences ]; then
+        private_trial || return 1
+    fi
     coexist_wait PASSED || return 1
     coexist_series 20 || { mark "coexist sequence FAILED"; return 1; }
     dmesg | display_rd_ok 480 || { mark "coexist reverse RD_PTR FAILED"; return 1; }

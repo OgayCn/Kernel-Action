@@ -6,7 +6,7 @@ profile=${2-display}
 flags=()
 case "$profile" in
   display) ;;
-  coexist) flags+=(-DHOUJI_KMS_ATOMIC) ;;
+  coexist) flags+=(-DHOUJI_KMS_ATOMIC -DHOUJI_KMS_PRIVATE) ;;
   *) echo "::error::unknown kmstest profile $profile"; exit 2 ;;
 esac
 here=$(cd "$(dirname "$0")" && pwd)

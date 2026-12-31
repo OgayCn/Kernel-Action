@@ -12,6 +12,7 @@
  * --dmabuf imports two ordinary qcom,system allocations via DRM PRIME. This
  * exercises cached CPU writes and scanout, without opening a GPU device.
  * --coexist-prime holds those same two imports across both CPU-drawn passes.
+ * --coexist-fences adds one explicitly authorized SDE release/retire pass.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -430,6 +431,13 @@ static void receipts(const struct drm_event_vblank *events, const double *receiv
 #ifdef HOUJI_KMS_ATOMIC
 #include "kms-atomic.h"
 #endif
+#ifdef HOUJI_KMS_PRIVATE
+#if !defined(HOUJI_KMS_ATOMIC) || defined(HOUJI_TEST_VKMS)
+#error Private fences require the N3 atomic diagnostic
+#endif
+#include "kms-private.h"
+#include "kms-private-round.h"
+#endif
 
 static int flip_round(int fd, uint32_t i, const struct drm_mode_crtc *set, struct buf b[2],
 		      const uint32_t *rows, int reverse, struct drm_event_vblank *last,
@@ -622,6 +630,10 @@ int main(int argc, char **argv)
 	uint32_t last_counter = 0;
 	sigset_t command;
 	int coexist_prime = argc == 2 && !strcmp(argv[1], "--coexist-prime");
+#ifdef HOUJI_KMS_PRIVATE
+	int private = argc == 2 && !strcmp(argv[1], "--coexist-fences");
+	coexist_prime |= private;
+#endif
 #ifndef HOUJI_TEST_VKMS
 	int hold = argc == 2 && !strcmp(argv[1], "--hold-on-cadence-failure");
 #endif
@@ -845,6 +857,19 @@ int main(int argc, char **argv)
 			say("COEXIST REVERSE %s", rc == 124 ? "TIMEOUT" : "FAILED");
 			return rc == CADENCE_FAILED ? 1 : rc;
 		}
+#ifdef HOUJI_KMS_PRIVATE
+		if (private) {
+			rc = private_round(&command, fd, con.connector_id, &set, b, rows);
+			if (rc) {
+				say("PRIVATE %s", rc == 124 ? "TIMEOUT" :
+					rc == 3 ? "FAILED timestamps" : "FAILED");
+				/* There may be an outstanding commit. Keep both
+				 * buffers and the card until the diagnostic ends. */
+				for (;;)
+					pause();
+			}
+		}
+#endif
 	}
 	free(rows);
 	imports.rows = NULL;

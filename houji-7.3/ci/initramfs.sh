@@ -2,24 +2,7 @@
 # 构建静态 arm64 busybox 和诊断 initramfs。用法：initramfs.sh <输出 cpio.gz>
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); out=$(realpath -m "$1"); source "$here/PINS.env"; w=$(mktemp -d); cd "$w"
-python3 -B "$here/ci/test-display-diag.py"
-python3 -B "$here/../houji-7.3-sde/diag/test-analyze.py"
-# 在内核编译同时回放两种点屏流程，并提前检查 NDK 的 UAPI 和链接。
-tests="$here/../houji-7.3-sde/tests"
-python3 -B "$tests/test-kmstest.py"
-python3 -B "$tests/test-kmstest-coexist.py"
-python3 -B "$tests/test-kmstest-dmabuf.py"
-cc -std=gnu11 -O2 -Wall -Werror "$tests/kmstest-atomic.c" -o "$w/atomic-test"
-"$w/atomic-test"
-python3 -B "$tests/test-coexist.py"
-python3 -B "$tests/test-touch-windows.py"
-python3 -B "$tests/test-touch-signal.py"
-if [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
-  bash "$tests/../diag/build-kmstest.sh" "$w/kmstest"
-  bash "$tests/../diag/build-kmstest.sh" "$w/kmstest-atomic" coexist
-  "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang" \
-    -O2 -Wall -Werror -static -s "$tests/../diag/touch-signal.c" -o "$w/tcmtest"
-fi
+bash "$here/ci/test-clients.sh" "$w"
 curl -fsSL --retry 3 -o bb.tar.bz2 "https://busybox.net/downloads/busybox-$BUSYBOX_VERSION.tar.bz2" || \
   curl -fsSL --retry 3 -o bb.tar.bz2 "https://distfiles.gentoo.org/distfiles/busybox-$BUSYBOX_VERSION.tar.bz2"
 echo "$BUSYBOX_SHA256  bb.tar.bz2" | sha256sum -c -

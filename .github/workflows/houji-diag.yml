@@ -1,0 +1,41 @@
+name: 小米 14 / 7.3 诊断程序快速回放
+# Compile and replay user-space probes. No image, phone package or repository writes.
+on:
+  push:
+    branches: [port/houji-7.3-diag-check]
+    paths: ['houji-7.3-sde/**', 'houji-7.3/ci/**', '.github/workflows/houji-diag.yml']
+permissions:
+  contents: read
+concurrency:
+  group: houji-diag-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  clients:
+    name: NDK 编译和诊断程序回放
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross libdrm-dev qemu-user
+      - name: 检查脚本、模块依赖与计数分析
+        run: |
+          set -euo pipefail
+          for f in houji-7.3-sde/{diag,native}/*.sh houji-7.3/ci/{initramfs,test-clients,modules}.sh; do bash -n "$f"; done
+          python3 -B houji-7.3/ci/test-module-set.py
+          python3 -B houji-7.3-sde/native/test-progress.py
+      - name: 编译两种点屏程序并回放异常
+        run: |
+          set -euo pipefail
+          : "${ANDROID_NDK_ROOT:?Android NDK required}"
+          bash houji-7.3/ci/test-clients.sh "$RUNNER_TEMP"
+          for name in kmstest kmstest-atomic tcmtest; do test -s "$RUNNER_TEMP/$name"; done
+      - name: 用 ARM64 Linux ABI 回放围栏并检查完整客户端编译
+        run: |
+          set -euo pipefail
+          cd houji-7.3-sde
+          python3 -B -c 'import runpy; runpy.run_path("native/test-private-client.py")["build"]()'
+          for name in private private-round; do
+            aarch64-linux-gnu-gcc -std=gnu11 -static -s -O2 -Wall -Werror -Idiag \
+              "tests/$name.c" -o "$RUNNER_TEMP/$name"
+            qemu-aarch64 "$RUNNER_TEMP/$name"
+          done

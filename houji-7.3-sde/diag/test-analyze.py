@@ -230,6 +230,49 @@ KMS-TEST: PRIME two qcom,system framebuffers ready
         self.assertIn("missing_read_pointer_samples", signals(combined(no_rd))["trace_checks"])
         self.assertEqual(signals(log + "KMS-TEST: ATOMIC fence TIMEOUT\n")["stage"], "output_error")
 
+    def test_private_pass(self):
+        original, (start, _, _, _, last), _ = self.atomic_rows()
+        rows = original.replace(LEGACY_HANDOFF, EARLY_HANDOFF)
+        lines = ("KMS-TEST: PRIVATE READY\nHOUJI-SDE: private baseline ready\n"
+                 "KMS-TEST: PRIVATE BEGIN release retire\n"
+                 "KMS-TEST: PRIVATE verified commits=240 pairs=240 elapsed_us=1995000\n")
+        rows = rows.replace(start + "\n", start + "\nHOUJI-SDE: private trial v1\n")
+        rows = rows.replace(last, last + lines)
+        ending = "KMS-TEST: COEXIST PASSED\n"
+        rows = rows.replace(ending, ending + "HOUJI-SDE: private endpoints recorded\n")
+
+        def pair(first=1024, delta=240):
+            return "".join(
+                f"HOUJI-CMD: sample={i} card=0 v=1 enc=23 connector=52 crtc=37 wr_idx=51 done_idx=30 "
+                f"route_change=0 skip=0 reset=0 empty=0 fb={n} changed={n} start={n} auto=0 wr_cb={n} "
+                f"done_cb={n} idle=0 wr_expired=0 done_expired=0 replay=0 wr_pending=0 done_pending=0 "
+                f"underrun=0 wr_irq={n} done_irq={n} release_id=37 release_commit={n} release_done={n} "
+                f"release_error=0 release_reset=0 retire_id=52 retire_commit={n} retire_done={n} "
+                f"retire_error=0 retire_reset=0 elapsed_ms={elapsed}\n"
+                for i, n, elapsed in ((1, first, 0), (2, (first + delta) % 2**32, 2100)))
+
+        def make(samples):
+            return combined(rows).replace(ending, ending + samples, 1)
+
+        good = make(pair())
+        for log in (good, make(pair(2**32-27))):
+            result = analyze(self.export(log, BOTH_DONE))
+            self.assertEqual(result["stage"], "coexist_events_only", result)
+            self.assertEqual(result["coexist"]["private_fences"]["status"], "matching_private_pairs_with_irqs")
+        for old in ("private trial v1", "PRIVATE READY", "private baseline ready", "PRIVATE BEGIN release retire",
+                    "PRIVATE verified", "commits=240 pairs=240", "private endpoints recorded"):
+            for bad in (good.replace(old, "missing", 1), good.replace(old, "missing")):
+                self.assertIn("private_fences_unverified", signals(bad)["trace_checks"])
+        for bad in (make(""), make(pair() * 2), make(pair(delta=239)), make(pair(delta=0)),
+                    make(pair().replace("card=0", "card=1")), make(pair().replace("enc=23", "enc=21")),
+                    make(pair().replace("changed=1264", "changed=1263")),
+                    make(pair().replace("retire_reset=0", "retire_reset=1", 1)),
+                    good.replace("1995000", "2995000"), good.replace("1995000", "1500000"),
+                    good.replace("1995000", "2000000", 1), good + pair()):
+            result = signals(bad)
+            self.assertIn("private_fences_unverified", result["trace_checks"], result)
+            self.assertNotEqual(result["stage"], "coexist_events_only")
+
     def test_combined_early_handoff(self):
         original, _, _ = self.atomic_rows()
         rows = original.replace(LEGACY_HANDOFF, EARLY_HANDOFF)

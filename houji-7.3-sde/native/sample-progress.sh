@@ -4,7 +4,14 @@
 # A nonzero result means inadequate evidence, never a display failure.
 set -u
 export LC_ALL=C PATH=/bin:/system/bin
-[ "$#" = 0 ] || exit 2
+endpoint=0
+if [ "$#" = 1 ] && [ "$1" = --endpoint ]; then
+    # Internal input for one supervised private fence trial, never a report.
+    endpoint=1
+elif [ "$#" != 0 ]; then
+    exit 2
+fi
+export endpoint
 
 # One process group, including awk and any children. Only the supervisor of
 # the reads can publish the pair. Do not wait for blocked I/O after SIGKILL.
@@ -33,7 +40,7 @@ identity() {
     stat -L -c '%d:%i' "$card" "$panel" "$cmd" "$dri/debug/core_irq"
 }
 before=$(identity)
-rows=$(awk -v n="$n" -v e="$enc" -v card="$card" -v panel="$panel" -v cmd="$cmd" -v dri="$dri" '
+rows=$(awk -v ep="$endpoint" -v n="$n" -v e="$enc" -v card="$card" -v panel="$panel" -v cmd="$cmd" -v dri="$dri" '
 function one(path,    a,b) {
     if ((getline a < path)!=1 || (getline b < path)!=0) exit 1
     close(path)
@@ -95,6 +102,8 @@ function timelines(path,    i,j,line,a,k,v,num,rec,row) {
             if (split(a[j],v,"=")!=2 || v[1]!=k) exit 1
             num=value(v[2],0)
             if (j==1 && num!=(i==1 ? p["crtc"] : cid)) exit 1
+            if (ep && j==2) commit=num
+            if (ep && j==3 && num!=commit) exit 3
             rec=rec (j==1 ? "" : " ") k "=" num
         }
         if (line!=rec) exit 1
@@ -123,6 +132,11 @@ BEGIN {
     split("id commit done error reset",terms)
     first=stable()
     t=ms()
+    if (ep) {
+        if (p["wr_pending"]!=0 || p["done_pending"]!=0) exit 3
+        printf "%.0f%s\n",t,first
+        exit 0
+    }
     for (i=0;i<4;i++) {
         if (system("sleep 0.5")!=0) exit 1
         live()
@@ -135,6 +149,9 @@ BEGIN {
 }' )
 after=$(identity)
 [ -n "$before" ] && [ "$before" = "$after" ] && [ -n "$rows" ] || exit 1
+if [ "$endpoint" = 1 ]; then
+    printf '%s ' "$(printf '%s' "$before" | tr '\n' /)"
+fi
 printf '%s\n' "$rows"
 COLLECT
 pid=$!

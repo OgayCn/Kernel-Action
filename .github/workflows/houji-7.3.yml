@@ -133,10 +133,18 @@ jobs:
         run: |
           python3 -B houji-7.3-sde/native/test-graphics-ready.py --kernel in/Image \
             --cpu max --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
+      - name: 回放标准翻页和高通围栏的进程间握手（模拟设备）
+        if: matrix.cpu == 'max'
+        run: |
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          python3 -B houji-7.3-sde/native/test-private-client.py --kernel in/Image \
+            --cpu max --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
       - name: 验证无翻页事件时的计数采样和判定（模拟设备）
         if: matrix.cpu == 'cortex-a76'
         run: |
           python3 -B houji-7.3-sde/native/test-sample-progress.py --kernel in/Image \
+            --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
+          python3 -B houji-7.3-sde/native/test-bracket.py --kernel in/Image \
             --ramdisk in/initramfs.cpio.gz --dtb in/ci-only/native-rgb.dtb
       - uses: actions/upload-artifact@v6
         if: always()
@@ -220,6 +228,7 @@ jobs:
           bash houji-7.3/ci/qemu.sh in/Image display.rd cortex-a76 display.log > display.txt || { cat display.txt; exit 1; }
           if grep -qx coexist houji-7.3-sde/diag/profile; then
             grep -qE '^HOUJI-INIT: coexist early handoff rejects dummy board[[:space:]]*$' display.log
+            grep -qE '^HOUJI-INIT: private sampler rejects missing card[[:space:]]*$' display.log
           fi
           grep 'HOUJI-INIT: sde' display.log; grep -q "HOUJI-INIT: sde module: .*No such device" display.log; grep -q 'KMS-TEST: no msm_drm device FAILED' display.log; grep -qE 'HOUJI-INIT: sde kmstest without a display returns 1[[:space:]]*$' display.log; grep -q 'HOUJI-INIT: gpu marks ok' display.log
           cp -r kp/AnyKernel3 ak4; cp houji-7.3/anykernel/anykernel.sh sd/* ak4/

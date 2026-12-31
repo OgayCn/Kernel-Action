@@ -10,6 +10,7 @@ import collections
 import json
 from pathlib import Path
 import re
+import runpy
 import sys
 
 
@@ -668,6 +669,55 @@ def touch_comparison(pre, dmesg, levels):
     return dict(status=status, control=control, groups=parsed, contacts="unverified", limits=limits)
 
 
+def private_pass(pre, dmesg, info, rd):
+    """Require the same one-client trial in both logs, plus the two report-only samples."""
+    incomplete = {"status": "incomplete"}
+    handoff = info.get("handoff") or {}
+    if (not handoff.get("sequence_verified") or not info.get("atomic", {}).get("sequence_verified") or
+            not rd or rd["events"] != 480 or rd["timeouts"] or "HOUJI-CMD:" in dmesg):
+        return incomplete
+    # The two independent log streams must agree on ordering and duration.
+    pattern = (r"(?:^== [0-9.]+ |HOUJI-SDE: )(private .*|coexist KMS start .*|coexist reverse complete)|"
+               r"(KMS-TEST: (?:PRIVATE .*|ATOMIC verified commits=480 .*|COEXIST PASSED))")
+    states = [[a or b for a, b in re.findall(pattern, src, re.M)] for src in (pre, dmesg)]
+    if states[0] != states[1] or len(states[0]) != 10:
+        return incomplete
+    verified = states[0][6]
+    match = re.fullmatch(r"KMS-TEST: PRIVATE verified commits=240 pairs=240 elapsed_us=([1-9][0-9]{0,6})", verified)
+    if not match or states[0] != [
+            ATOMIC_START, "private trial v1",
+            "KMS-TEST: ATOMIC verified commits=480 sync_files=480 matching_events=480",
+            "KMS-TEST: PRIVATE READY", "private baseline ready", "KMS-TEST: PRIVATE BEGIN release retire",
+            verified, "KMS-TEST: COEXIST PASSED", "private endpoints recorded", "coexist reverse complete"]:
+        return incomplete
+    rows = pre.partition("KMS-TEST: COEXIST PASSED\n")[2].partition("private endpoints recorded")[0]
+    lines = rows.splitlines()
+    if (pre.count("HOUJI-CMD:") != 2 or len(lines) != 3 or
+            not re.fullmatch(r"== [0-9.]+ ", lines[-1])):
+        return incomplete
+    helper = Path(__file__).resolve().parent.parent / "native/check-progress.py"
+    if not helper.is_file():
+        return incomplete
+    result = runpy.run_path(str(helper))["analyze"]("\n".join(lines[:2]))
+    if result["status"] != "matching_progress_with_irqs":
+        return result
+    route = result["route"]
+    encoders = {int(m[1]) for m in RD_SAMPLE.finditer(dmesg.split("HOUJI-SDE: " + RD_MARK + "\n")[-1])}
+    if handoff["card"] != f"card{route['card']}" or encoders != {route["enc"]}:
+        return {"status": "route_changed"}
+    elapsed = int(match[1])
+    result["elapsed_us"] = elapsed
+    # The trial alternates FB objects after 480 ordinary atomic updates.
+    # No frame can complete faster than a sustained 130 Hz on this panel.
+    if result["delta"]["start"] != 240 or result["delta"]["changed"] != 240:
+        result["status"] = "unexpected_frame_count"
+    elif not 1800000 <= elapsed <= min(8000000, result["elapsed_ms"] * 1000 + 10000):
+        result["status"] = "invalid_duration"
+    else:
+        result["status"] = "matching_private_pairs_with_irqs"
+    return result
+
+
 def signals(log):
     # Use the kernel copy of fault counters only. The first part of report.txt
     # also contains kmstest stdout and, on older builds, a deferred-probe list.
@@ -704,6 +754,10 @@ def signals(log):
     if combined:
         info, finished, duplicate = coexist(pre, dmesg, checks, counts, atomic, early)
         extra["coexist"] = info
+        if any(tag in log for tag in ("private trial", "KMS-TEST: PRIVATE", "HOUJI-CMD:", "private baseline")):
+            info["private_fences"] = private_pass(pre, dmesg, info, extra.get("read_pointer"))
+            if info["private_fences"]["status"] != "matching_private_pairs_with_irqs":
+                checks.append("private_fences_unverified")
         flips = timing = None  # Each phase has its own counter and cadence.
     else:
         flips = FLIPS.search(dmesg) or FLIPS.search(pre)
