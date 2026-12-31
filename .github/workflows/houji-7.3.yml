@@ -92,7 +92,7 @@ jobs:
             grep -nE 'error:|error\[|undefined|\*\*\*' build.log | head -80; echo "::error::内核编译失败"; exit 1; }
           grep -nE 'warning:' build.log | sort -u | head -40 || true
           O="$GITHUB_WORKSPACE/out"; mkdir -p "$O"
-          CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3/kgsl/build.sh" . "$O/kgsl"; mv "$O/kgsl/msm_kgsl.ko" "$O/"; llvm-strip --strip-debug "$O/msm_kgsl.ko"; rm -rf "$O/kgsl"; modinfo "$O/msm_kgsl.ko" | grep -E "vermagic|depends|import_ns"
+          CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3/kgsl/build.sh" . "$O/kgsl"; mv "$O/kgsl"/msm_kgsl.{ko,h} "$O/"; llvm-strip --strip-debug "$O/msm_kgsl.ko"; rm -rf "$O/kgsl"; modinfo "$O/msm_kgsl.ko" | grep -E "vermagic|depends|import_ns"
           ccache -s | head -12
           make -s INSTALL_MOD_PATH="$RUNNER_TEMP/m" INSTALL_MOD_STRIP=1 modules_install
           cp arch/arm64/boot/Image "$O/"; cp .config "$O/kernel.config"; cp System.map "$O/"

@@ -3,7 +3,7 @@
 # 用法：pack-gpu.sh <in> <hy: pack-hyperos.sh 的输出> <mkbootimg.py> <输出目录>。固件不在包内，刷机时取自手机。
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); in=$(realpath "$1"); hy=$(realpath "$2"); mk=$(realpath "$3"); out=$(realpath -m "$4"); source "$here/PINS.env"; mkdir -p "$out"; w=$(mktemp -d)
-mkdir -p "$w/nd" "$w/r/houji/fw"; bash "$here/ci/keymint.sh" "$w/nd/keymint" >/dev/null
+mkdir -p "$w/nd" "$w/r/houji/fw"; bash "$here/ci/keymint.sh" "$w/nd/keymint" "$in/msm_kgsl.h" >/dev/null
 install -m755 "$w/nd/kgsltest" "$w/r/houji/"; install -m644 "$in/msm_kgsl.ko" "$here"/gpudiag/{gpu.sh,fw.sha256} "$w/r/houji/"
 (cd "$w/r" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet | gzip -9n) > "$w/seg"; cat "$in/initramfs.cpio.gz" "$w/seg" > "$w/rd"
 # 沿用已在真机上启动过的诊断包镜像头，只换 ramdisk
