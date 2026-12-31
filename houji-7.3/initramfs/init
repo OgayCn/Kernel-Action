@@ -37,6 +37,14 @@ summary() {
     echo "=== net"; for i in /sys/class/net/*; do [ -e "$i/phy80211" ] && echo "${i##*/} $(cat $i/phy80211/name) $(cat $i/operstate)"; done
     echo "=== deferred probe"; cat /sys/kernel/debug/devices_deferred 2>/dev/null
 }
+display_bindings() {
+    local d
+    echo "=== display drivers"; ls -l /dev/dri /sys/class/drm 2>&1
+    for d in msm-mdss msm_dpu msm_dsi msm_dsi_phy msm_drm msm-dsi-display drm_dsi_ctrl dsi_phy msmdrm_smmu; do
+        [ -d /sys/bus/platform/drivers/$d ] || continue
+        echo "$d: $(cd /sys/bus/platform/drivers/$d && for i in *; do [ -L "$i" ] && [ "$i" != module ] && echo "$i"; done | tr '\n' ' ')"
+    done
+}
 report() {
     summary
     echo "=== cmdline"; cat /proc/cmdline
@@ -45,27 +53,13 @@ report() {
     echo "=== wifi firmware files"; ls -l /modem/image/kiwi 2>/dev/null
     echo "=== thermal"; for t in /sys/class/thermal/thermal_zone*; do [ -e "$t/temp" ] && echo "$(cat $t/type) $(cat $t/temp 2>/dev/null)"; done
     [ -n "$gpu" ] && { echo "=== gpu test"; cat /tmp/gpu.txt; }
-    echo "=== display drivers"; ls -l /dev/dri /sys/class/drm 2>&1; for d in msm-mdss msm_dpu msm_dsi msm_dsi_phy msm_drm msm-dsi-display drm_dsi_ctrl dsi_phy msmdrm_smmu; do [ -d /sys/bus/platform/drivers/$d ] && echo "$d: $(cd /sys/bus/platform/drivers/$d; for i in *; do [ -L "$i" ] && [ "$i" != module ] && echo "$i"; done | tr '\n' ' ')"; done
+    display_bindings
     echo "=== iomem"; cat /proc/iomem
     echo "=== regulators"; cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
     echo "=== pstore"; ls -l /sys/fs/pstore 2>/dev/null
     echo "=== dmesg"; dmesg
 }
-# 去掉序列号、屏幕编号和 MAC 地址，方便直接贴到公开 issue
-redact() { sed -E 's/((serialno|serial|cell_id|cpuid|chipid|imei|meid)[^ =]* ?= ?)[^ ]+/\1REDACTED/g; s/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
-make_disk() { # 内存中的 FAT 小盘，只装报告
-    report | redact >/tmp/report.txt
-    rm -f /tmp/disk.img # 旧文件可能仍被 USB 占用，换新 inode
-    dd if=/dev/zero of=/tmp/disk.img bs=1M count=16 2>/dev/null && mkfs.vfat -n HOUJI73 /tmp/disk.img >/dev/null &&
-        mount -t vfat -o loop /tmp/disk.img /mnt || return 1
-    sed 's/$/\r/' /tmp/report.txt >/mnt/report.txt
-    # 屏幕不亮时，靠这个文件判断进行到哪一步
-    [ -n "$gpu" ] && { echo "state: $gpu"; ls /sys/class/drm/card*-* >/dev/null 2>&1 && echo " screen: a display device exists" || echo " screen: NO display device, the screen stays black"; gpu_help; } | sed 's/$/\r/' >"/mnt/state-$gpu.txt"
-     mkdir -p /mnt/pstore
-    for f in /sys/fs/pstore/*; do [ -f "$f" ] && redact <"$f" >"/mnt/pstore/${f##*/}.txt"; done
-    [ -s /tmp/kgsl-snapshot.bin ] && cp /tmp/kgsl-snapshot.bin /mnt/
-    umount /mnt
-}
+. /houji/export.sh
 
 wifi_up() { # 只加载固件并注册网卡，不扫描、不联网
     [ -e /run/fw/ath12k/WCN7850/hw2.0/board.bin ] || { echo "wifi board data missing"; return; }
@@ -102,7 +96,11 @@ if [ "$model" != "Xiaomi 14" ]; then
     modprobe pci-pwrctrl-pwrseq; modprobe qcom_battmgr; modprobe qcom_q6v5_pas; modprobe ath12k_wifi7
     [ "$(grep -cE '^(pci_pwrctrl_pwrseq|qcom_battmgr|qcom_q6v5_pas|ath12k_wifi7) ' /proc/modules)" = 4 ] && echo "HOUJI-INIT: modules ok"
     summary
-    make_disk && mount -t vfat -o loop,ro /tmp/disk.img /mnt && grep -q '=== dmesg' /mnt/report.txt && echo "HOUJI-INIT: report disk ok"
+    # 再以只读方式挂载，实际读回 FAT 文件名和内容
+    mkdir -p /tmp/records; echo 'test record' >/tmp/records/console-ramoops-test.txt
+    make_disk && mount -t vfat -o loop,ro /tmp/disk.img /mnt &&
+        grep -q '=== dmesg' /mnt/report.txt && grep -qx 'test record' /mnt/pstore/console-ramoops-test.txt &&
+        { [ -z "$gpu" ] || grep -q "^state: $gpu" "/mnt/state-$gpu.txt"; } && echo "HOUJI-INIT: report disk ok"
     [ "$(echo 'a serialno=abc b 01:23:45:67:89:ab' | redact)" = 'a serialno=REDACTED b xx:xx:xx:xx:xx:xx' ] && echo "HOUJI-INIT: redact ok"
     [ -c /dev/tty1 ] && echo "HOUJI-INIT: tty1 ok"
     # 依次是：触摸事件、音量上松开、同步事件、音量下按下，都不算；最后一个才是音量上按下
@@ -117,7 +115,7 @@ fi
 g=/config/usb_gadget/houji
 usb_start() { # disk | serial
     udc=$(ls /sys/class/udc 2>/dev/null | head -1); [ -n "$udc" ] || return 1
-    mount -t configfs configfs /config 2>/dev/null
+    [ -d /config/usb_gadget ] || mount -t configfs configfs /config 2>/dev/null || return 1
     if [ -d $g ]; then
         echo "" >$g/UDC 2>/dev/null; rm -f $g/configs/c.1/*.0; rmdir $g/configs/c.1/strings/0x409 $g/configs/c.1 $g/functions/* $g/strings/0x409 $g 2>/dev/null
     fi
@@ -129,8 +127,8 @@ usb_start() { # disk | serial
     echo "$1" >$g/configs/c.1/strings/0x409/configuration; echo 250 >$g/configs/c.1/MaxPower
     if [ "$1" = disk ]; then
         echo 0x0173 >$g/idProduct; mkdir -p $g/functions/mass_storage.0/lun.0 || return 1
-        echo 1 >$g/functions/mass_storage.0/lun.0/ro; echo 1 >$g/functions/mass_storage.0/lun.0/removable
-        echo /tmp/disk.img >$g/functions/mass_storage.0/lun.0/file; ln -s $g/functions/mass_storage.0 $g/configs/c.1/
+        echo 1 >$g/functions/mass_storage.0/lun.0/ro && echo 1 >$g/functions/mass_storage.0/lun.0/removable || return 1
+        echo /tmp/disk.img >$g/functions/mass_storage.0/lun.0/file && ln -s $g/functions/mass_storage.0 $g/configs/c.1/ || return 1
     else
         # 带 IAD 的 CDC 设备必须声明为 EF/02/01，否则 Windows 可能报错误码 10
         echo 0x0174 >$g/idProduct; echo 0xEF >$g/bDeviceClass; echo 0x02 >$g/bDeviceSubClass; echo 0x01 >$g/bDeviceProtocol
@@ -152,34 +150,13 @@ screen() {
     esac
     echo " Exit: hold Power + Volume Down -> fastboot"
 }
-watch_key() {
-    for i in /sys/class/input/event*; do
-        [ "$(cat $i/device/name 2>/dev/null)" = gpio-keys ] || continue
-        ( volume_up </dev/input/${i##*/} && sleep 1 && : >/tmp/key ) &
-        return
-    done
-}
-mode=; n=0; shpid=; screen; watch_key
+mode=; n=0; shpid=; reader=; seen=0; refreshed=; screen
 while :; do
     # 等 UFS 分区就绪并先显示一次基础状态，再启动 ADSP
     if [ $n -eq 8 ] && [ -z "$gpu" ]; then bringup >/tmp/bringup.log 2>&1; screen; fi
     # ADSP 稳定后再启动 Wi-Fi，两者出错时容易区分
     if [ $n -eq 22 ] && [ -d /run/fw ]; then wifi_up >>/tmp/bringup.log 2>&1; screen; fi
-    # 第一次被电脑识别 8 秒后更新一次报告（会重新弹出 U 盘），让报告包含插电状态
-    if [ "$mode" = disk ] && [ -z "$refreshed" ] && [ "$(cat /sys/class/udc/*/state 2>/dev/null)" = configured ]; then
-        seen=$((${seen:-0}+1)); [ $seen -ge 8 ] && { refreshed=1; make_disk && usb_start disk; screen; }
-    fi
-    # 等 40 秒让延迟探测的驱动就绪，再生成报告
-    if [ -z "$mode" ] && [ $n -ge 40 ] && [ $((n % 5)) -eq 0 ]; then make_disk && usb_start disk && mode=disk; screen; fi
-    if [ -e /tmp/key ]; then
-        rm -f /tmp/key
-        if [ -n "$gpu" ]; then [ -n "$mode" ] && gpu_key # 报告盘就绪之前不接受按键
-        elif [ "$mode" = disk ]; then usb_start serial && mode=serial
-        elif [ "$mode" = serial ]; then
-            [ -n "$shpid" ] && kill "$shpid" 2>/dev/null; shpid=; make_disk && usb_start disk && mode=disk
-        fi
-        screen; watch_key
-    fi
+    disk_tick
     if [ "$mode" = serial ] && [ -c /dev/ttyGS0 ] && ! kill -0 "$shpid" 2>/dev/null; then
         setsid sh -c 'exec sh -l </dev/ttyGS0 >/dev/ttyGS0 2>&1' & shpid=$!
     fi

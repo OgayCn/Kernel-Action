@@ -215,7 +215,7 @@ int main(void)
 	set.mode = mode;
 	set.mode_valid = 1;
 	run(fd, DRM_IOCTL_MODE_SETCRTC, &set, "turn the panel on");
-	say("panel on, the colour bars should be visible");
+	say("SETCRTC returned, panel output still needs visual confirmation");
 	sleep(3);
 
 	v0.request.type = _DRM_VBLANK_RELATIVE | (i << _DRM_VBLANK_HIGH_CRTC_SHIFT);

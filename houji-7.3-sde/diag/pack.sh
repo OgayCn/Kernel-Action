@@ -15,4 +15,5 @@ open(sys.argv[3], 'wb').write(d + b'\0' * (-len(d) % 4096)); print('ramdisk', le
 PY
 c='rdinit=/init console=tty0 consoleblank=0 fbcon=font:TER16x32 loglevel=4 clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=10 reboot=w reboot=panic_warm printk.devkmsg=on msm.skip_gpu=1'
 python3 "$mk" --header_version 4 --kernel "$in/Image" --cmdline "$c" --os_version 14.0.0 --os_patch_level "$BOOT_PATCH_LEVEL" --output "$out/boot.img"
+cp "$here/../../houji-7.3/README.md" "$out/DISPLAY-DIAG.md"
 ls -l "$out"
