@@ -1,0 +1,168 @@
+Subject: [PATCH] drm/msm: validate scanout IOVAs and balance failed prepares
+
+Hold one address-space reference per valid SDE VMA. Require an ordinary
+pre-mapped table to cover the BO with consecutive DMA segments inside
+the 32-bit scanout aperture. Leave exporter DMA ownership unchanged.
+Use the backend destructor so SMMU teardown skips the GPU drm_mm.
+
+Unwind completed BO requests when a later one fails and release the
+current framebuffer on layout failure. DRM only cleans earlier planes
+in this case. Skip cleanup for preparations still deferred at abort.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/msm/msm_fb.c b/msm/msm_fb.c
+index 7481452..7167132 100644
+--- a/msm/msm_fb.c
++++ b/msm/msm_fb.c
+@@ -50,7 +50,6 @@ static const struct drm_framebuffer_funcs msm_framebuffer_funcs = {
+ int msm_framebuffer_prepare(struct drm_framebuffer *fb,
+ 		struct msm_gem_address_space *aspace)
+ {
+-	struct msm_framebuffer *msm_fb;
+ 	int ret, i, n;
+ 	uint64_t iova;
+ 
+@@ -59,13 +58,15 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb,
+ 		return -EINVAL;
+ 	}
+ 
+-	msm_fb = to_msm_framebuffer(fb);
+ 	n = fb->format->num_planes;
+ 	for (i = 0; i < n; i++) {
+ 		ret = msm_gem_get_iova(fb->obj[i], aspace, &iova);
+-		DBG("FB[%u]: iova[%d]: %08llx (%d)", fb->base.id, i, iova, ret);
+-		if (ret)
++		if (ret) {
++			while (i)
++				msm_gem_put_iova(fb->obj[--i], aspace);
+ 			return ret;
++		}
++		DBG("FB[%u]: iova[%d]: %08llx (%d)", fb->base.id, i, iova, ret);
+ 	}
+ 
+ 	return 0;
+@@ -74,7 +75,6 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb,
+ void msm_framebuffer_cleanup(struct drm_framebuffer *fb,
+ 		struct msm_gem_address_space *aspace)
+ {
+-	struct msm_framebuffer *msm_fb;
+ 	int i, n;
+ 
+ 	if (fb == NULL) {
+@@ -82,7 +82,6 @@ void msm_framebuffer_cleanup(struct drm_framebuffer *fb,
+ 		return;
+ 	}
+ 
+-	msm_fb = to_msm_framebuffer(fb);
+ 	n = fb->format->num_planes;
+ 
+ 	for (i = 0; i < n; i++)
+diff --git a/msm/msm_gem_vma.c b/msm/msm_gem_vma.c
+index 92584d8..ec41040 100644
+--- a/msm/msm_gem_vma.c
++++ b/msm/msm_gem_vma.c
+@@ -16,6 +16,8 @@
+  * this program.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <drm/drm_prime.h>
++
+ #include "msm_drv.h"
+ #include "msm_gem.h"
+ #include "msm_mmu.h"
+@@ -41,20 +43,43 @@ static int smmu_aspace_map_vma(struct msm_gem_address_space *aspace,
+ 		struct msm_gem_vma *vma, struct sg_table *sgt,
+ 		int npages, unsigned int flags)
+ {
+-	int ret = -EINVAL;
++	struct msm_mmu *mmu;
++	u64 iova;
++	int ret;
++
++	if (!aspace || !aspace->domain_attached || npages <= 0 ||
++	    !sgt || !sgt->sgl || !sgt->nents)
++		return -EINVAL;
+ 
+-	if (!aspace || !aspace->domain_attached)
++	mmu = aspace->mmu;
++	ret = mmu->funcs->map_dma_buf(mmu, sgt, DMA_BIDIRECTIONAL, flags);
++	if (ret)
+ 		return ret;
+ 
+-	ret = aspace->mmu->funcs->map_dma_buf(aspace->mmu, sgt,
+-			DMA_BIDIRECTIONAL, flags);
+-	if (!ret)
+-		vma->iova = sg_dma_address(sgt->sgl);
++	/* SDE consumes one 32-bit base per plane. EXTBUF tables already
++	 * contain the DMA segments supplied by the attachment or local WC
++	 * mapping. Validate the mapped extent without remapping its pages.
++	 */
++	iova = sg_dma_address(sgt->sgl);
++	if (!iova)
++		goto bad_map;
+ 
+-	/* Get a reference to the aspace to keep it around */
++	if ((flags & MSM_BO_EXTBUF) && !mmu->funcs->is_domain_secure(mmu)) {
++		u64 size = (u64)npages << PAGE_SHIFT;
++
++		if (iova >= BIT_ULL(32) || size > BIT_ULL(32) - iova ||
++		    drm_prime_get_contiguous_size(sgt) < size)
++			goto bad_map;
++	}
++
++	vma->iova = iova;
+ 	kref_get(&aspace->kref);
+ 
+-	return ret;
++	return 0;
++
++bad_map:
++	mmu->funcs->unmap_dma_buf(mmu, sgt, DMA_BIDIRECTIONAL, flags);
++	return -ERANGE;
+ }
+ 
+ static void smmu_aspace_destroy(struct msm_gem_address_space *aspace)
+@@ -197,9 +222,8 @@ msm_gem_address_space_destroy(struct kref *kref)
+ 	struct msm_gem_address_space *aspace = container_of(kref,
+ 			struct msm_gem_address_space, kref);
+ 
+-	drm_mm_takedown(&aspace->mm);
+-	if (aspace->mmu)
+-		aspace->mmu->funcs->destroy(aspace->mmu);
++	/* Only the GPU backend initializes a drm_mm. */
++	aspace->ops->destroy(aspace);
+ 	kfree(aspace);
+ }
+ 
+diff --git a/msm/sde/sde_plane.c b/msm/sde/sde_plane.c
+index f74aafd..f33986b 100644
+--- a/msm/sde/sde_plane.c
++++ b/msm/sde/sde_plane.c
+@@ -736,7 +736,7 @@ static int _sde_plane_get_aspace(
+ 	switch (mode) {
+ 	case SDE_DRM_FB_NON_SEC:
+ 		*aspace = kms->aspace[MSM_SMMU_DOMAIN_UNSECURE];
+-		if (!aspace)
++		if (!*aspace)
+ 			return -EINVAL;
+ 		break;
+ 	case SDE_DRM_FB_SEC:
+@@ -2113,6 +2113,8 @@ static int sde_plane_prepare_fb(struct drm_plane *plane,
+ 		ret = sde_format_populate_layout(pstate->aspace, fb, &layout);
+ 		if (ret) {
+ 			SDE_ERROR_PLANE(psde, "failed to get format layout, %d\n", ret);
++			if (pstate->aspace)
++				msm_framebuffer_cleanup(fb, pstate->aspace);
+ 			return ret;
+ 		}
+ 	} else {
+@@ -2133,6 +2135,8 @@ static void sde_plane_cleanup_fb(struct drm_plane *plane,
+ 		return;
+ 
+ 	old_pstate = to_sde_plane_state(old_state);
++	if (!old_pstate->aspace || old_pstate->defer_prepare_fb)
++		return;
+ 
+ 	SDE_DEBUG_PLANE(psde, "FB[%u]\n", old_state->fb->base.id);
+ 
