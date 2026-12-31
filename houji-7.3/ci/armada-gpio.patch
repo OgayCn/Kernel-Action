@@ -1,0 +1,19 @@
+diff --git a/ports/houji/check-reservations.py b/ports/houji/check-reservations.py
+index fe443f5..f65a275 100755
+--- a/ports/houji/check-reservations.py
++++ b/ports/houji/check-reservations.py
+@@ -63,7 +63,12 @@ def check_gpios(linux, stock):
+     expected = {int(v, 16) for v in fdtget(
+         stock, '-t', 'x', '/soc/pinctrl@f000000', 'qcom,gpios-reserved')}
++    # libfdt may resolve a bare name to a unit-addressed sibling. Require
++    # exactly one supported root bus before following the Linux TLMM path.
++    buses = [n for n in fdtget(linux, '-l', '/') if n.partition('@')[0] == 'soc']
++    if buses not in (['soc@0'], ['soc']):
++        raise ValueError('missing, ambiguous or unsupported Linux SoC bus')
+     cells = [int(v, 16) for v in fdtget(
+-        linux, '-t', 'x', '/soc@0/pinctrl@f100000', 'gpio-reserved-ranges')]
+-    if len(cells) % 2 or any(count == 0 for count in cells[1::2]):
++        linux, '-t', 'x', f'/{buses[0]}/pinctrl@f100000', 'gpio-reserved-ranges')]
++    if not expected or not cells or len(cells) % 2 or any(count == 0 for count in cells[1::2]):
+         raise ValueError('invalid TLMM gpio-reserved-ranges')
+     missing = [pin for pin in sorted(expected)
