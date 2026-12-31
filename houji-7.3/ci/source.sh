@@ -9,6 +9,7 @@ while read -r p; do git apply --whitespace=nowarn "$here/patches/$p" || { echo "
 # Keep the baseline independent of the board patch series.
 git diff --exit-code "$KERNEL_COMMIT" -- arch/arm64/configs/gki_defconfig
 python3 -B "$here/ci/test-config.py"
+python3 -B "$here/ci/test-module-set.py"
 python3 -B "$here/ci/test-touch-lifetime.py" .
 python3 -B "$here/ci/test-touch-report.py" .
 python3 -B "$here/ci/test-touch-snapshots.py" .
