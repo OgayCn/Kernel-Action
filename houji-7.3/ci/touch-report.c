@@ -10,7 +10,10 @@
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef unsigned long long u64;
 typedef int irqreturn_t;
+#define hweight32(x) __builtin_popcount(x)
+#include "counts.inc"
 enum { IRQ_HANDLED = 1, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, MT_TOOL_FINGER };
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)0)
@@ -36,8 +39,16 @@ struct houji_tcm_probe {
 	u16 max_x, max_y, max_objects, max_write, raw_len;
 	unsigned int reports, frames, raw_sequence;
 	uint64_t raw_timestamp;
+	struct houji_tcm_counts counts;
+	u32 counted_slots;
 	bool raw_lock;
 };
+struct seq_file { struct houji_tcm_probe *private; char line[512]; };
+#define seq_printf(s, ...) do { \
+	assert(!(s)->private->raw_lock); \
+	int n = snprintf((s)->line, sizeof((s)->line), __VA_ARGS__); \
+	assert(n > 0 && (size_t)n < sizeof((s)->line)); \
+} while (0)
 static unsigned int command, irq_logs, frame_logs, enqueued, recoveries;
 static void trace(const char *fmt)
 {
@@ -53,7 +64,7 @@ static void put_unaligned_le16(u16 v, u8 *p) { p[0] = v; p[1] = v >> 8; }
 struct packet { u8 code; u16 length; u8 bytes[1564]; };
 static struct packet queue[8];
 static unsigned int head, tail;
-static bool need_body;
+static bool need_body, corrupt_tail;
 static u8 *reply(u8 code, u16 length)
 {
 	assert(tail - head < 8 && length <= sizeof(queue[0].bytes));
@@ -75,7 +86,7 @@ static int houji_tcm_read(struct houji_tcm_probe *t, size_t n)
 		assert(n == p->length + 3);
 		t->rx[1] = 3;
 		memcpy(t->rx + 2, p->bytes, p->length);
-		t->rx[n - 1] = 0x5a;
+		t->rx[n - 1] = corrupt_tail ? 0 : 0x5a;
 		need_body = false;
 	}
 	if (!need_body)
@@ -95,7 +106,7 @@ static int houji_tcm_write(struct houji_tcm_probe *t, size_t n)
 }
 static void houji_stream_enqueue(struct houji_tcm_probe *t)
 {
-	assert(t->raw_lock && t->raw_len == 1564 && t->raw_timestamp);
+	assert(t->raw_lock && (t->raw_len == 1564 || t->raw_len == 8) && t->raw_timestamp);
 	assert(!memcmp(t->raw, queue[(head - 1) % 8].bytes, t->raw_len));
 	enqueued++;
 }
@@ -246,5 +257,24 @@ int main(void)
 	reject(&t);
 	assert(recoveries == 7 && t.frames == 7 && d.syn == 14 && t.raw_sequence == 7);
 	puts("PASS synthetic SPI/MT: configuration, 7 raw, 7 coordinate frames, 7 rejections");
+	reply(0x10, 0);
+	dispatch(&t);
+	reply(0xc0, 8);
+	dispatch(&t);
+	corrupt_tail = true;
+	frame(0);
+	reject(&t);
+	/* One bad continuation never reaches the native parser. The first
+	 * rejected native frame above cleared one previously active slot.
+	 */
+	struct seq_file out = { .private = &t };
+	for (int i = 0; i < 2; i++) {
+		assert(!houji_tcm_counts_show(&out, NULL));
+		assert(!strcmp(out.line, "irq=24 c0=8 c0_1564=7 native_11=14 other=1 "
+			       "message_errors=1 parse_errors=7 empty=1 inactive=1 "
+			       "active=5 multi=2 pressed=13 released=12 forced=1\n"));
+	}
+	assert(!t.raw_lock && !t.counted_slots && recoveries == 8);
+	puts("PASS: read-only IRQ totals, malformed messages and forced releases");
 	return 0;
 }

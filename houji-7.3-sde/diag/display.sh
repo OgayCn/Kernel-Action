@@ -123,10 +123,12 @@ display_test() {
     cat /tmp/kms.txt >>$G
     state "after the test"; [ -z "$hung" ] && return $ok; return 1
 }
+before_display() { :; }
 gpu_key() {
     case $gpu in
     review) gpu=ready;; # 只解锁，再次出盘。保留 pstore 原件。
     ready)
+        before_display
         printf '\033[2J\033[H\n\n %s\n\n Check colours from left to right:\n White yellow cyan green magenta red blue grey.\n %s\n Copy all files when HOUJI73 reappears.\n Restore the phone after the test.\n' "$test_title" "$test_help"; sleep 6
         mode=; echo "" >$g/UDC 2>/dev/null
         echo "7 4 1 7" >/proc/sys/kernel/printk; mark "display test START $(uname -r)"

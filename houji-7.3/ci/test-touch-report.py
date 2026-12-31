@@ -35,11 +35,13 @@ for expected in (r"input_mt_init_slots\(t->input, t->max_objects, INPUT_MT_DIREC
     if re.search(expected, source) is None:
         raise ValueError(f"setup assumption changed: {expected}")
 
+counts = extract(r"^struct houji_tcm_counts \{.*?^\};")
 code = descriptor + extract(r"^static const u8 houji_touch_report = .*?;")
-for fn in ("message", "command", "configure", "report", "irq"):
-    code += extract(rf"^static (?:int|irqreturn_t) houji_tcm_{fn}\([^;{{]*\)\s*\{{.*?^\}}")
+for fn in ("message", "command", "configure", "report", "count_input", "irq", "counts_show"):
+    code += extract(rf"^static (?:int|irqreturn_t|void) houji_tcm_{fn}\([^;{{]*\)\s*\{{.*?^\}}")
 
 with tempfile.TemporaryDirectory() as tmp:
+    (Path(tmp) / "counts.inc").write_text(counts, encoding="utf-8")
     (Path(tmp) / "report.inc").write_text(code, encoding="utf-8")
     exe = Path(tmp) / ("report.exe" if os.name == "nt" else "report")
     subprocess.run([*shlex.split(os.getenv("HOSTCC", "cc")), "-std=gnu11", "-O1", "-Wall",

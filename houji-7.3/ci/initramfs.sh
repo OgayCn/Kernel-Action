@@ -10,6 +10,7 @@ python3 -B "$tests/test-kmstest.py"
 python3 -B "$tests/test-kmstest-coexist.py"
 python3 -B "$tests/test-kmstest-dmabuf.py"
 python3 -B "$tests/test-coexist.py"
+python3 -B "$tests/test-touch-windows.py"
 if [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
   bash "$tests/../diag/build-kmstest.sh" "$w/kmstest"
 fi

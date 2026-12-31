@@ -377,6 +377,49 @@ def read_pointer(dmesg, checks, counts, combined):
     return dict(samples=len(samples), events=n, waits=waits, max_us=max_us, timeouts=timeouts)
 
 
+def touch_summary(pre):
+    """Summarize the kernel counters independently of KMS and human confirmation."""
+    keys = ("irq c0 c0_1564 native_11 other message_errors parse_errors empty inactive "
+            "active multi pressed released forced").split()
+    stages = ("idle", "single", "double")
+    lines = [line for line in pre.splitlines() if line.startswith("TOUCH-TEST:")]
+    if lines == ["TOUCH-TEST: unavailable"]:
+        return {"status": "unavailable"}
+    invalid = {"status": "incomplete"}
+    if len(lines) != len(stages):
+        return invalid
+    windows = {}
+    for stage, line in zip(stages, lines):
+        match = re.fullmatch("TOUCH-TEST: " + stage + "".join(" " + k + r"=([0-9]{1,10})"
+                                                               for k in keys), line)
+        if not match:
+            return invalid
+        v = dict(zip(keys, map(int, match.groups())))
+        if (max(v.values()) > 0xffffffff or v["c0_1564"] > v["c0"] or v["multi"] > v["active"]
+                or v["irq"] != v["c0"] + v["native_11"] + v["other"] + v["message_errors"]
+                or v["native_11"] != v["parse_errors"] + v["empty"] + v["inactive"] + v["active"]
+                or v["pressed"] != v["released"] + v["forced"] or v["pressed"] > 16 * v["active"]
+                or v["released"] > 16 * (v["native_11"] - v["parse_errors"])
+                or v["forced"] > 16 * (v["message_errors"] + v["parse_errors"])):
+            return invalid
+        windows[stage] = v
+    idle, single, double = windows.values()
+    if any(v["message_errors"] or v["parse_errors"] or v["forced"] for v in windows.values()):
+        status = "driver_errors"
+    elif idle["active"]:
+        status = "activity_during_idle"
+    elif (single["active"] and not single["multi"] and single["pressed"] >= 1
+          and double["multi"] and double["pressed"] >= 2):
+        status = "native_transitions_seen"
+    elif all(v["c0"] and not v["native_11"] for v in (single, double)):
+        status = "raw_without_native"
+    elif any(not v["irq"] for v in (single, double)):
+        status = "no_irq_in_window"
+    else:
+        status = "inconclusive"
+    return dict(status=status, windows=windows, user_actions="unverified", evdev="unverified")
+
+
 def signals(log):
     # Use the kernel copy of fault counters only. The first part of report.txt
     # also contains kmstest stdout and, on older builds, a deferred-probe list.
@@ -399,6 +442,8 @@ def signals(log):
 
     combined = COEXIST in log or "coexist KMS start" in log or OPEN in log or COMBINED in log
     extra = {}
+    if "TOUCH-TEST:" in pre:
+        extra["touch"] = touch_summary(pre)
     if RD_MARK in log:
         extra["read_pointer"] = read_pointer(dmesg, checks, counts, combined)
     elif re.search(r"HOUJI-RD: (?:timeout|enc=.* timeouts=[1-9])", dmesg):

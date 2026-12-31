@@ -11,6 +11,7 @@ git diff --exit-code "$KERNEL_COMMIT" -- arch/arm64/configs/gki_defconfig
 python3 -B "$here/ci/test-config.py"
 python3 -B "$here/ci/test-touch-lifetime.py" .
 python3 -B "$here/ci/test-touch-report.py" .
+python3 -B "$here/ci/test-touch-snapshots.py" .
 cp "$here"/dts/* arch/arm64/boot/dts/qcom/
 echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-xiaomi-houji.dtb sm8650-xiaomi-houji-kgsl.dtb' >> arch/arm64/boot/dts/qcom/Makefile
 echo "已套用 $(wc -l < "$here/patches/series") 个补丁"

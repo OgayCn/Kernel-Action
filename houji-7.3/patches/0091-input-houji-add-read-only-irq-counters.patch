@@ -1,0 +1,183 @@
+Subject: [PATCH] input: houji: expose aggregate IRQ and touch transitions
+
+Show one read-only set of totals under the existing optional debugfs
+directory. Count raw reports independently of readers and distinguish
+framing errors from native parser failures. Only validated native frames
+contribute successful slot transitions. Keep forced releases separate
+when a packet error clears previous contacts.
+
+Use the existing mutex in threaded IRQ context. Never export active slot
+identifiers, payloads, coordinates or per-frame timestamps in these
+counters. Leave controller setup, reporting and recovery unchanged.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/drivers/input/touchscreen/houji_tcm.c b/drivers/input/touchscreen/houji_tcm.c
+index afb4cb6..294f1ec 100644
+--- a/drivers/input/touchscreen/houji_tcm.c
++++ b/drivers/input/touchscreen/houji_tcm.c
+@@ -7,6 +7,7 @@
+  * Protocol/wiring reference: lolipuru/kernel_xiaomi_sm8650-modules,
+  * 4a31d6ee77b27c1b93d329de7bf4cbe16e699599, synaptics_tcm2.
+  */
++#include <linux/bitops.h>
+ #include <linux/delay.h>
+ #include <linux/debugfs.h>
+ #include <linux/ktime.h>
+@@ -33,6 +34,11 @@ struct houji_stream_record {
+ 	u8 bytes[24 + 4096];
+ };
+ 
++struct houji_tcm_counts {
++	u64 irq, c0, c0_1564, native, other, message_errors, parse_errors;
++	u64 empty, inactive, active, multi, pressed, released, forced;
++};
++
+ struct houji_tcm_probe {
+ 	struct spi_device *spi;
+ 	struct regulator *avdd, *iovdd;
+@@ -42,6 +48,8 @@ struct houji_tcm_probe {
+ 	u16 max_x, max_y, max_objects, max_write;
+ 	unsigned int frames, reports;
+ 	struct mutex raw_lock;
++	struct houji_tcm_counts counts;
++	u32 counted_slots; /* Private mask for transitions, never exported. */
+ 	u8 raw[4096];
+ 	u16 raw_len;
+ 	u32 raw_sequence;
+@@ -259,6 +267,25 @@ static int houji_tcm_raw_show(struct seq_file *s, void *unused)
+ }
+ DEFINE_SHOW_ATTRIBUTE(houji_tcm_raw);
+ 
++/* One consistent snapshot. Reading it never touches the controller or FIFO. */
++static int houji_tcm_counts_show(struct seq_file *s, void *unused)
++{
++	struct houji_tcm_probe *t = s->private;
++	struct houji_tcm_counts c;
++
++	mutex_lock(&t->raw_lock);
++	c = t->counts;
++	mutex_unlock(&t->raw_lock);
++	seq_printf(s, "irq=%llu c0=%llu c0_1564=%llu native_11=%llu other=%llu "
++		   "message_errors=%llu parse_errors=%llu empty=%llu inactive=%llu "
++		   "active=%llu multi=%llu pressed=%llu released=%llu forced=%llu\n",
++		   c.irq, c.c0, c.c0_1564, c.native, c.other, c.message_errors,
++		   c.parse_errors, c.empty, c.inactive, c.active, c.multi,
++		   c.pressed, c.released, c.forced);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(houji_tcm_counts);
++
+ static void houji_tcm_debug_remove(void *data)
+ {
+ 	debugfs_remove_recursive(data);
+@@ -359,7 +386,7 @@ static int houji_tcm_command(struct houji_tcm_probe *t, u8 cmd,
+ 	return -ETIMEDOUT;
+ }
+ 
+-static int houji_tcm_report(struct houji_tcm_probe *t, u16 len)
++static int houji_tcm_report(struct houji_tcm_probe *t, u16 len, u32 *slots)
+ {
+ 	const u8 *data = t->rx + 2;
+ 	u32 seen = 0;
+@@ -391,6 +418,7 @@ static int houji_tcm_report(struct houji_tcm_probe *t, u16 len)
+ 		input_mt_slot(t->input, obj[0] & 0x0f);
+ 		input_mt_report_slot_state(t->input, MT_TOOL_FINGER, active);
+ 		if (active) {
++			*slots |= BIT(obj[0] & 0x0f);
+ 			input_report_abs(t->input, ABS_MT_POSITION_X,
+ 					 get_unaligned_le16(obj + 1));
+ 			input_report_abs(t->input, ABS_MT_POSITION_Y,
+@@ -404,6 +432,44 @@ static int houji_tcm_report(struct houji_tcm_probe *t, u16 len)
+ 	return 0;
+ }
+ 
++/* Account for non-raw IRQs after input reporting. Count error-driven
++ * DROP_UNUSED releases separately from transitions in valid 0x11 frames.
++ */
++static void houji_tcm_count_input(struct houji_tcm_probe *t, bool native,
++				  u16 len, u32 slots, int error)
++{
++	struct houji_tcm_counts *c = &t->counts;
++
++	mutex_lock(&t->raw_lock);
++	c->irq++;
++	if (native)
++		c->native++;
++	if (error) {
++		if (native)
++			c->parse_errors++;
++		else
++			c->message_errors++;
++		c->forced += hweight32(t->counted_slots);
++		t->counted_slots = 0;
++	} else if (!native) {
++		c->other++;
++	} else {
++		if (slots) {
++			c->active++;
++			if (hweight32(slots) > 1)
++				c->multi++;
++		} else if (len == 18) {
++			c->empty++;
++		} else {
++			c->inactive++;
++		}
++		c->pressed += hweight32(slots & ~t->counted_slots);
++		c->released += hweight32(t->counted_slots & ~slots);
++		t->counted_slots = slots;
++	}
++	mutex_unlock(&t->raw_lock);
++}
++
+ static void houji_tcm_recover(struct work_struct *work);
+ static int houji_tcm_identify(struct houji_tcm_probe *t);
+ static int houji_tcm_configure(struct houji_tcm_probe *t);
+@@ -429,8 +495,10 @@ static void houji_tcm_schedule_recovery(struct houji_tcm_probe *t, int error, bo
+ static irqreturn_t houji_tcm_irq(int irq, void *data)
+ {
+ 	struct houji_tcm_probe *t = data;
++	u32 slots = 0;
++	u16 len = 0;
++	bool native;
+ 	u8 code;
+-	u16 len;
+ 	int ret;
+ 
+ 	ret = houji_tcm_message(t, &code, &len);
+@@ -443,11 +511,17 @@ static irqreturn_t houji_tcm_irq(int irq, void *data)
+ 		t->raw_sequence++;
+ 		t->raw_timestamp = ktime_get_ns();
+ 		houji_stream_enqueue(t);
++		t->counts.irq++;
++		t->counts.c0++;
++		if (len == 1564)
++			t->counts.c0_1564++;
+ 		mutex_unlock(&t->raw_lock);
+ 		wake_up_interruptible(&t->stream_wait);
++		return IRQ_HANDLED;
+ 	}
+-	if (!ret && code == 0x11)
+-		ret = houji_tcm_report(t, len);
++	native = !ret && code == 0x11;
++	if (native)
++		ret = houji_tcm_report(t, len, &slots);
+ 	if (ret) {
+ 		/* Quiesce the level-triggered line, end the reader's session and
+ 		 * reset the controller. A failed SPI transfer (for example a DMA
+@@ -459,6 +533,7 @@ static irqreturn_t houji_tcm_irq(int irq, void *data)
+ 		input_mt_sync_frame(t->input);
+ 		input_sync(t->input);
+ 	}
++	houji_tcm_count_input(t, native, len, slots, ret);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -643,6 +718,7 @@ static int houji_tcm_setup_input(struct houji_tcm_probe *t)
+ 		debugfs_create_file("raw_frame", 0400, debug, t, &houji_tcm_raw_fops);
+ 		debugfs_create_file("recover", 0200, debug, t, &houji_tcm_recover_fops);
+ 		debugfs_create_u32("recoveries", 0400, debug, &t->recoveries);
++		debugfs_create_file("counters", 0400, debug, t, &houji_tcm_counts_fops);
+ 	}
+ 	dev_info(dev, "Houji TCM Linux input ready on IRQ %d\n", irq);
+ 	return 0;

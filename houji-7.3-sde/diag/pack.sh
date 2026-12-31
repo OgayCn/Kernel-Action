@@ -16,7 +16,7 @@ case "$profile" in
   coexist)
     mkdir "$w/r/houji/fw"
     "$cc" -O2 -Wall -Werror -static -s -D__user= -I"$in" "$base/kgsl/kgsltest.c" -o "$w/r/houji/kgsltest"
-    install -m644 "$here/display.sh" "$in/msm_kgsl.ko" "$base/gpudiag/fw.sha256" "$w/r/houji/"
+    install -m644 "$here/display.sh" "$here/touch.sh" "$in/msm_kgsl.ko" "$base/gpudiag/fw.sha256" "$w/r/houji/"
     install -m644 "$here/coexist.sh" "$w/r/houji/gpu.sh"
     install -m644 "$base/gpudiag/fw.sha256" "$out/" ;;
   *) exit 1 ;;

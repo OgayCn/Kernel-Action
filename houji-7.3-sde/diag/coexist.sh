@@ -3,9 +3,18 @@
 # display-only boot, storage and recovery path shared. Never source GPU-DIAG's
 # other key handler or run its command submission loop here.
 . /houji/display.sh
+. /houji/touch.sh
 test_title='DISPLAY + GPU TEST'
 test_help='Watch the line move down, pause, then move up.'
 test_pass='KMS events PASSED before and after KGSL open, check both phases by eye'
+
+before_display() {
+    # Keep the text display and its prompts until all three windows end.
+    # Missing touch evidence is independent of the display verdict.
+    if [ "$fw" = ok ] && coexist_board; then
+        limited 30 touch_test || echo "TOUCH-TEST: unavailable" >>"$G"
+    fi
+}
 
 coexist_board() {
     local soc=/sys/firmware/devicetree/base/soc@0

@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 typedef uint16_t u16;
 struct device { int unused; };
@@ -36,7 +37,7 @@ static const unsigned char houji_touch_report = 0x11;
 static bool live, debug, owned, armed, removing, first_error, last_error, running;
 static int depth, mapped, reset_rc;
 static unsigned int delay_ms;
-enum failure { NONE, MISC, STREAM_ACTION, IRQ, WORK_ACTION, NO_DEBUG, DEBUG_ACTION };
+enum failure { NONE, MISC, STREAM_ACTION, IRQ, WORK_ACTION, NO_DEBUG, DEBUG_ACTION, NO_COUNTERS };
 static enum failure fail;
 typedef void (*cleanup_fn)(void *);
 static struct { cleanup_fn fn; void *data; } stack[4];
@@ -78,8 +79,8 @@ static void houji_tcm_recover(struct work_struct *);
 #define msecs_to_jiffies(ms) (ms)
 #define queue_delayed_work(wq, w, ms) queue(w, ms)
 #define devm_request_threaded_irq(d, n, hard, thread, flags, name, t) request(n, flags, t)
-#define debugfs_create_file(n, m, d, t, f) add_file(d)
-#define debugfs_create_u32(n, m, d, p) add_file(d)
+#define debugfs_create_file(n, m, d, t, f) add_file(n, m, d)
+#define debugfs_create_u32(n, m, d, p) add_file(n, m, d)
 
 static bool queue(struct delayed_work *w, unsigned int ms)
 {
@@ -201,9 +202,14 @@ static struct dentry *debugfs_create_dir(const char *name, void *parent)
 	debug = true;
 	return &directory;
 }
-static void add_file(struct dentry *d)
+static void add_file(const char *name, unsigned int mode, struct dentry *d)
 {
+	static const char * const names[] = { "raw_frame", "recover", "recoveries", "counters" };
 	assert(debug && d == &directory && stack[count - 1].fn == houji_tcm_debug_remove);
+	assert(d->files < 4 && !strcmp(names[d->files], name));
+	assert(mode == (d->files == 1 ? 0200 : 0400));
+	if (fail == NO_COUNTERS && d->files == 3)
+		return;
 	d->files++;
 }
 static void debugfs_remove_recursive(void *d)
@@ -227,7 +233,7 @@ static void setup(enum failure f, int irq, bool immediate, int expected)
 	if (!expected) {
 		assert(armed && owned && live && depth == immediate);
 		assert(debug == (f != NO_DEBUG && f != DEBUG_ACTION));
-		assert(directory.files == (debug ? 3 : 0));
+		assert(directory.files == (f == NO_COUNTERS ? 3 : debug ? 4 : 0));
 	}
 }
 static void release(void)
@@ -249,7 +255,7 @@ int main(void)
 		setup(f, 183, false, f == MISC || f == IRQ ? -EBUSY : -ENOMEM);
 		release();
 	}
-	for (int f = NO_DEBUG; f <= DEBUG_ACTION; f++) {
+	for (int f = NO_DEBUG; f <= NO_COUNTERS; f++) {
 		setup(f, 183, false, 0);
 		assert(!houji_tcm_suspend(&spi.dev) && depth == 1);
 		assert(!houji_tcm_resume(&spi.dev) && !depth);

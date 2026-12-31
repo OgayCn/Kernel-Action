@@ -77,6 +77,14 @@ dmesg() {
     [ "$name" != bad_power ] || echo "KGSL-STEP: GPU power off returned -5"
 }
 limited() {
+    if [ "$1" = 30 ]; then
+        test "$2" = touch_test || exit 66
+        case "$name" in
+            success) echo "window check" >>"$G"; return 0;;
+            rd_missing) return 124;;
+        esac
+        return 1
+    fi
     [ "$1" = 40 ] || exit 51
     case "$2" in
         insmod)
@@ -165,7 +173,9 @@ for name in "$@"; do
     result=; stage=first; gpu_boot
     rc=1
     case "$gpu" in
-        ready) display_test; rc=$?; wait;;
+        ready)
+            if [ "$name" = success ] || [ "$name" = rd_missing ]; then before_display; fi
+            display_test; rc=$?; wait;;
         done) ! grep -q prepare "$G" || exit 62;;
         review) mark "saved previous report";;
         *) exit 63;;
@@ -181,7 +191,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for sub in ["houji/fw", "tmp", "sys/fs/pstore", "sys/module/firmware_class/parameters",
                 "dev", soc / "gpu@3d00000", soc / "gmu@3d6a000", soc / "qcom,kgsl-3d0@3d00000"]:
         (root / sub).mkdir(parents=True)
-    for src, dst in [("display.sh", "display.sh"), ("coexist.sh", "gpu.sh")]:
+    for src, dst in [("display.sh", "display.sh"), ("coexist.sh", "gpu.sh"), ("touch.sh", "touch.sh")]:
         s = (diag / src).read_text(encoding="utf-8")
         s = re.sub(r"(?<![\w.])/(tmp|sys|dev|proc|run|mnt|houji|config)\b", r"./\1", s)
         s = s.replace("-c ./dev/kgsl-3d0", "-f ./dev/kgsl-3d0")
@@ -202,6 +212,10 @@ with tempfile.TemporaryDirectory() as tmp:
         case, rc = first.split()
         seen.append(case)
         assert cases[case] in output and (rc == "0") == (case == "success"), (case, rc, output)
+        if case == "success":
+            assert output.index("window check") < output.index("coexist KMS start")
+        if case == "rd_missing":
+            assert output.index("TOUCH-TEST: unavailable") < output.index("coexist KMS start")
         if case != "success":
             assert "coexist reverse complete" not in output, (case, output)
         if case.startswith("prime_") or case in {"review", "bad_fw", "existing_kgsl", "wrong_board",
