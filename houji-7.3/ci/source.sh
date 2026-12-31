@@ -9,6 +9,7 @@ while read -r p; do git apply --whitespace=nowarn "$here/patches/$p" || { echo "
 # Keep the baseline independent of the board patch series.
 git diff --exit-code "$KERNEL_COMMIT" -- arch/arm64/configs/gki_defconfig
 python3 -B "$here/ci/test-touch-lifetime.py" .
+python3 -B "$here/ci/test-touch-report.py" .
 cp "$here"/dts/* arch/arm64/boot/dts/qcom/
 echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-xiaomi-houji.dtb sm8650-xiaomi-houji-kgsl.dtb' >> arch/arm64/boot/dts/qcom/Makefile
 echo "已套用 $(wc -l < "$here/patches/series") 个补丁"
