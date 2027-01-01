@@ -84,15 +84,16 @@ def run_guests(kernel, init, probe, modules, extra):
                     "-append", "console=ttyAMA0 rdinit=/init panic=-1 loglevel=7"]
             result = sp.run(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=160)
             log = result.stdout.decode(errors="replace").replace("\r", "")
+            binds = 6 if "audio.order" in extra else 4
             try:
                 assert result.returncode == 0
                 verify(log)
+                assert log.count("HOUJI-CAPS: evdev and service nodes OK") == binds
             except AssertionError:
                 print(log[-7000:])
                 raise
-            binds = 6 if "audio.order" in extra else 4
             print(cpu, "PASS two rounds,", len(modules), "distinct modules,", binds,
-                  "synthetic peer bindings, all five mappings")
+                  "synthetic peer bindings, evdev ranges, service nodes, all five mappings")
     print("No phone, SPI traffic, touch events, Android services or vendor firmware.")
 
 

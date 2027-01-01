@@ -35,7 +35,7 @@ static hardware_param_t shape = {
 	.rx_num = 17, .tx_num = 38,
 	.frame_data_page_size = 1, .frame_data_buf_size = 10,
 	.raw_data_page_size = 5, .raw_data_buf_size = 5,
-	.x_resolution = 640, .y_resolution = 480,
+	.x_resolution = 1200, .y_resolution = 2670,
 };
 
 static int __init guest_start(void)
@@ -66,7 +66,8 @@ static int __init guest_start(void)
 	device_unlock(&core->dev);
 	if (ret)
 		goto unregister;
-	if (!register_xiaomi_input_dev(0, 640, 480, 0)) {
+	if (!register_xiaomi_input_dev(0, shape.x_resolution * 100 - 1,
+				       shape.y_resolution * 100 - 1, SYNA_PRI)) {
 		ret = -ENODEV;
 		goto unregister;
 	}

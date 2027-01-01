@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Disposable QEMU PID 1. No user data or hardware. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +48,8 @@ static unsigned long taint(void)
 static void presence(const char *path, int wanted)
 {
 	int ret = access(path, F_OK);
-	CHECK(wanted ? !ret : ret == -1 && errno == ENOENT);
+	if (wanted ? ret != 0 : (ret != -1 || errno != ENOENT))
+		fail(path, __LINE__);
 }
 
 static void module(const char *name, int load)
@@ -69,6 +72,89 @@ static void module(const char *name, int load)
 }
 
 #ifndef GUEST_LOADER_TEST
+static int bit_set(const unsigned char *bits, unsigned int bit)
+{
+	return bits[bit / 8] & (1U << (bit % 8));
+}
+
+/* Query the actual evdev registration. Never consume or inject events. */
+static void input_caps(int fd)
+{
+	static const struct { int axis, max; } ranges[] = {
+		{ABS_MT_SLOT, 9},
+		{ABS_MT_POSITION_X, 119999}, {ABS_MT_POSITION_Y, 266999},
+		{ABS_MT_TOUCH_MAJOR, 255}, {ABS_MT_TOUCH_MINOR, 255},
+		{ABS_MT_WIDTH_MAJOR, 255}, {ABS_MT_WIDTH_MINOR, 255},
+	};
+	unsigned char axes[(ABS_CNT + 7) / 8] = {0};
+	unsigned char keys[(KEY_CNT + 7) / 8] = {0};
+	unsigned char props[(INPUT_PROP_CNT + 7) / 8] = {0};
+	struct input_id id;
+
+	CHECK(!ioctl(fd, EVIOCGID, &id));
+	CHECK(id.vendor == 0x06c2 && id.product == 0x0040);
+	CHECK(ioctl(fd, EVIOCGPROP(sizeof(props)), props) > 0);
+	CHECK(bit_set(props, INPUT_PROP_DIRECT));
+	CHECK(ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) > 0);
+	CHECK(bit_set(keys, BTN_TOUCH) && bit_set(keys, BTN_TOOL_FINGER));
+	CHECK(bit_set(keys, KEY_WAKEUP) && bit_set(keys, KEY_GOTO));
+	CHECK(ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(axes)), axes) > 0);
+	CHECK(bit_set(axes, ABS_MT_TRACKING_ID));
+	for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+		struct input_absinfo a;
+
+		CHECK(bit_set(axes, ranges[i].axis));
+		CHECK(!ioctl(fd, EVIOCGABS(ranges[i].axis), &a));
+		CHECK(a.minimum == 0 && a.maximum == ranges[i].max);
+	}
+}
+
+static void check_nodes(int present)
+{
+	static const char *const paths[] = {
+		TOUCH, KNOCK, "/proc/tp_fw_version", "/proc/tp_lockdown_info",
+		"/sys/class/touch/touch_dev/abnormal_event",
+		"/sys/class/touch/touch_dev/touch_finger_status",
+		"/sys/class/touch/touch_dev/touch_thp_ic_cmd_data",
+		"/sys/class/touch/touch_dev/palm_sensor",
+	};
+	int matches = 0;
+	DIR *dir;
+
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
+		presence(paths[i], present);
+	dir = opendir("/dev/input");
+	if (!dir) {
+		CHECK(!present && errno == ENOENT);
+		return;
+	}
+	for (;;) {
+		char name[128] = {0};
+		struct dirent *item;
+		int fd;
+
+		errno = 0;
+		item = readdir(dir);
+		if (!item) {
+			CHECK(errno == 0);
+			break;
+		}
+		if (strncmp(item->d_name, "event", 5))
+			continue;
+		fd = openat(dirfd(dir), item->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		CHECK(fd >= 0);
+		CHECK(ioctl(fd, EVIOCGNAME(sizeof(name)), name) > 0);
+		if (!strcmp(name, "Xiaomi_Touch_Input_0")) {
+			CHECK(present && ++matches == 1);
+			input_caps(fd);
+		}
+		CHECK(!close(fd));
+	}
+	CHECK(!closedir(dir) && matches == present);
+	if (present)
+		dprintf(logfd, "<5>HOUJI-CAPS: evdev and service nodes OK\n");
+}
+
 static const size_t sizes[] = {10, 25, 45, 1, 1};
 static void check_status(void)
 {
@@ -95,6 +181,7 @@ static void acquire(struct view *v, int mark)
 	unsigned char param[214];
 	int flags = PROT_READ | PROT_WRITE;
 
+	check_nodes(1);
 	check_status();
 	v->touch = open(TOUCH, O_RDWR);
 	v->knock = open(KNOCK, O_RDWR);
@@ -132,6 +219,7 @@ static void disconnected(struct view *v)
 {
 	unsigned int seen = 0;
 
+	check_nodes(0);
 	for (int i = 0; i < 2; i++) {
 		struct epoll_event event;
 
