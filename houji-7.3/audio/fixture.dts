@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* QEMU virt only. No GPR transport, pinctrl, amp, supply or DMA. */
+&{/} {
+	ci_codec: audio-test-codec {
+		compatible = "houji-ci,codec";
+		#sound-dai-cells = <1>;
+	};
+	ci_apm: audio-test-apm {
+		compatible = "houji-ci,apm";
+		#sound-dai-cells = <0>;
+		dais {
+			compatible = "houji-ci,frontend", "qcom,q6apm-dais";
+		};
+		ci_be: bedais {
+			compatible = "qcom,q6apm-lpass-dais";
+			#sound-dai-cells = <1>;
+		};
+	};
+	audio-test-card {
+		compatible = "houji-ci,card";
+		model = "Xiaomi-14";
+		speaker-dai-link {
+			link-name = "CS35L41 Speakers";
+			cpu { sound-dai = <&ci_be 40>; };
+			codec { sound-dai = <&ci_codec 0>; };
+			platform { sound-dai = <&ci_apm>; };
+		};
+		wcd-capture-dai-link {
+			link-name = "WCD Capture";
+			cpu { sound-dai = <&ci_be 120>; };
+			codec { sound-dai = <&ci_codec 1>; };
+			platform { sound-dai = <&ci_apm>; };
+		};
+	};
+};
