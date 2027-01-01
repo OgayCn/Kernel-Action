@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Compare compiled stock-layout and four-cluster houji board DTBs."""
+"""Compare the upstream CPU map with the houji map or check compiled board DTBs."""
 from pathlib import Path
 import runpy
 import sys
@@ -53,5 +53,12 @@ def compare(before, after):
 
 
 if __name__ == "__main__":
-    assert len(sys.argv) == 3
-    compare(*(Path(n).read_bytes() for n in sys.argv[1:]))
+    if sys.argv[1:2] == ["--required"]:
+        assert len(sys.argv) >= 3
+        for arg in sys.argv[2:]:
+            path = Path(arg)
+            partition(parse(path.read_bytes())[0], SIZES)
+            print(path.name, "PASS 2+3+2+1 and 0/3/1/2 frequency domains")
+    else:
+        assert len(sys.argv) == 3
+        compare(*(Path(n).read_bytes() for n in sys.argv[1:]))

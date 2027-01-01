@@ -25,6 +25,7 @@ jobs:
           make -s defconfig
           make -j"$(nproc)" DTC_FLAGS=-@ qcom/sm8650-xiaomi-houji.dtb qcom/sm8650-xiaomi-houji-kgsl.dtb
           cp arch/arm64/boot/dts/qcom/sm8650-xiaomi-houji{,-kgsl}.dtb "$GITHUB_WORKSPACE/"
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/test-cpu-map.py" --required "$GITHUB_WORKSPACE"/sm8650-xiaomi-houji{,-kgsl}.dtb
           python3 "$GITHUB_WORKSPACE/houji-7.3/kgsl/check-dt.py" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji.dtb" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji-kgsl.dtb"
           python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-reserved.py" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji.dtb" "$GITHUB_WORKSPACE/houji-7.3/ci/reserved-OS4.0.2.0.XNCCN.txt"
       - name: 用原厂两版 SM8650 设备树核对 GPIO 保留范围和改名路径
@@ -102,6 +103,12 @@ jobs:
           ccache -s | head -12
           cp arch/arm64/boot/Image "$O/"; cp .config "$O/kernel.config"; cp System.map Module.symvers "$O/"
           make -s kernelrelease | tee "$O/release.txt"; tar -C "$RUNNER_TEMP/m" --zstd -cf "$O/modules.tar.zst" lib; ls -lh "$O"
+          grep -q '^7\.3\.6-android18-houji-4k-' "$O/release.txt"
+          grep -qx 'CONFIG_ARM64_4K_PAGES=y' "$O/kernel.config"
+          grep -qx 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y' "$O/kernel.config"
+          test -d "$RUNNER_TEMP/m/lib/modules/$(cat "$O/release.txt")"
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/test-cpu-map.py" --required \
+            "$O/sm8650-xiaomi-houji-sde.dtb" "$O/ci-only/native-rgb.dtb"
       - uses: actions/cache/save@v5
         if: always()
         continue-on-error: true
