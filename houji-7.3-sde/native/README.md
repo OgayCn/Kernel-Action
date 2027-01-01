@@ -102,6 +102,12 @@ python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
 
 这批测试没有运行完整 Android init、并行回退路径、厂商脚本或服务。注册成功不能验证实体总线绑定、固件或硬件功能。候选目录只在测试内存盘里使用，不改变系统原有的模块目录。
 
+### 首阶段、系统与主板模块的联合回放
+
+`test-phases.py` 在同一客体分三阶段运行 Android 17 加载库，验证 2、59、103 个不同模块。系统侧采用 7.3 的 `tipc_diag`，内建的 rfkill 和 ARC4 不再请求独立文件。按本次模块索引补齐 GNSS、CRC-CCITT，主板目录通过系统路径引用共用的五个蓝牙和 NFC 模块。首项找不到时，严格装载应失败，内核仅保留首阶段两件。
+
+顺序和并发分别在新客体测试。并发测试先等待各清单首项成功，再为每个余项单独启动进程，核对所有退出码。对同一文件同时调用 `finit_module` 可能共享一次成功结果，不能将进程计数简单相加。每阶段要求 `module_load` 事件的完整名称列表与 `/proc/modules` 完全一致，另逐项核实 `live` 和预期集合。这里没有运行厂商服务、启动真实 Android 或生成分区镜像。
+
 ### 原厂挂载表的选择
 
 按 [Android 17 libfstab](https://android.googlesource.com/platform/system/fs/fs_mgr/+/157112fcbaa00b6e84c63146cfde249c56cd652c/libfstab/fstab.cpp) 的 `InRecovery()` 和 `GetFstabPath()` 检查两个恢复入口及所有优先于 `/first_stage_ramdisk/fstab.qcom` 的同名候选。[槽位处理](https://android.googlesource.com/platform/system/fs/fs_mgr/+/157112fcbaa00b6e84c63146cfde249c56cd652c/libfstab/slotselect.cpp) 会把非空后缀附到分区名上。本机仅接受 `_a` 或 `_b`，启动参数和 bootconfig 同时提供时必须一致。缺失、冲突、重复、数组或错误后缀均在存储准备前停止。测试不选择槽位，也不改写原厂挂载表。

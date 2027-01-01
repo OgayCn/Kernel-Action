@@ -222,7 +222,11 @@ def run(args, name, rd, expected, *, hold=False, entry="/houji/start", disk=None
         assert "HOUJI-NATIVE: handoff" not in log, (name, log[-1000:])
     markers = [line for line in log.splitlines() if line in expected or
                (observed_prefix and line.startswith(observed_prefix))]
-    assert markers == expected, (name, log[-1000:])
+    if markers != expected:
+        index = next((i for i, (got, want) in enumerate(zip(markers, expected)) if got != want),
+                     min(len(markers), len(expected)))
+        details = [line for line in log.splitlines() if line.startswith(("AOSP17 ", "RC=", "GUEST_RC="))]
+        raise AssertionError((name, index, markers[index:index+3], expected[index:index+3], details, log[-400:]))
     print("PASS", name, flush=True)
 
 
