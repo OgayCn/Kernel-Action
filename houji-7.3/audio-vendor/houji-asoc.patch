@@ -1,0 +1,820 @@
+Subject: [PATCH] ASoC: adapt the SM8650 Houji audio drivers to Google 7.3.6
+
+Source: https://github.com/ninthcj/SM8650-houji
+Base: 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1
+License: GPL-2.0-only (retain individual file notices)
+
+Use DAPM accessors now that contexts are opaque. Both WSA controllers
+use two cooling cells and one cooling device per node. The 7.3 API takes
+its node from dev and a numeric ID as the second argument. Preserve
+negative SoundWire reset results and avoid formatting failed I/O buffers.
+Keep the optional WSA2 v4 declarations under the same condition as users.
+For object checks only. Not a complete DSP or stock HAL port.
+
+Use qcom_smem_get and the Google SoC info layout for the display
+subset entry. Return errors to the caller, including deferred probe.
+
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c
+index 3e857fd..3210966 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c
+@@ -22,5 +22,5 @@ static int cs35l41_calr_get(struct snd_kcontrol *kcontrol,
+ 			     struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private	*cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -33,5 +33,5 @@ static int cs35l41_calr_put(struct snd_kcontrol *kcontrol,
+ 			     struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -46,5 +46,5 @@ static int cs35l41_ambient_get(struct snd_kcontrol *kcontrol,
+ 				    struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private	*cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -57,5 +57,5 @@ static int cs35l41_ambient_put(struct snd_kcontrol *kcontrol,
+ 				    struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private	*cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -71,5 +71,5 @@ static int cs35l41_amp_active_status_get(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-			snd_soc_kcontrol_component(kcontrol);
++			snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 			snd_soc_component_get_drvdata(component);
+@@ -94,5 +94,5 @@ static int cs35l41_spksw_gpio_get(struct snd_kcontrol *kcontrol,
+ 				    struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private	*cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -115,5 +115,5 @@ static int cs35l41_spksw_gpio_put(struct snd_kcontrol *kcontrol,
+ 				    struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private	*cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -128,5 +128,5 @@ static int cs35l41_rcv_switch_pinctrl_get(struct snd_kcontrol *kcontrol,
+ 				    struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private	*cs35l41 = snd_soc_component_get_drvdata(component);
+ 	ucontrol->value.integer.value[0] = 0;
+@@ -139,5 +139,5 @@ static int cs35l41_rcv_switch_pinctrl_put(struct snd_kcontrol *kcontrol,
+ 				    struct snd_ctl_elem_value *ucontrol)
+ {
+-    struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++    struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+     struct cs35l41_private	*cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -178,5 +178,5 @@ static int cs35l41_spksw_gpio_init(struct cs35l41_private *cs35l41)
+ static void cs35l41_ignore_suspend_widgets(struct snd_soc_component *component)
+ {
+-	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(component);
++	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+ 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41.c b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41.c
+index 17342b3..fa2654b 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41.c
+@@ -339,5 +339,5 @@ static int cs35l41_halo_booted_get(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -355,5 +355,5 @@ static int cs35l41_halo_booted_put(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -372,5 +372,5 @@ static int cs35l41_force_int_get(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -385,5 +385,5 @@ static int cs35l41_force_int_put(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -425,9 +425,9 @@ static int cs35l41_amp_reset_put(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+ 	struct snd_soc_dapm_context *dapm =
+-		snd_soc_component_get_dapm(component);
++		snd_soc_component_to_dapm(component);
+ 	int ret, retries, timeout = 100;
+ 	u32 status;
+@@ -503,8 +503,8 @@ static int cs35l41_amp_reset_put(struct snd_kcontrol *kcontrol,
+ 	if (cs35l41->dsp.preloaded) {
+ 		dev_info(cs35l41->dev, "Reload DSP\n");
+-		snd_soc_component_disable_pin(component, "DSP1 Preload");
++		snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(component), "DSP1 Preload");
+ 		snd_soc_dapm_sync(dapm);
+ 		usleep_range(4000, 5000);
+-		snd_soc_component_force_enable_pin(component, "DSP1 Preload");
++		snd_soc_dapm_force_enable_pin(snd_soc_component_to_dapm(component), "DSP1 Preload");
+ 		snd_soc_dapm_sync(dapm);
+ 		flush_work(&cs35l41->dsp.boot_work);
+@@ -523,5 +523,5 @@ static int cs35l41_ccm_reset_put(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -548,5 +548,5 @@ static int cs35l41_hibernate_force_wake_get(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -561,5 +561,5 @@ static int cs35l41_hibernate_force_wake_put(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -608,5 +608,5 @@ static int cs35l41_fast_switch_en_get(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -762,5 +762,5 @@ static int cs35l41_fast_switch_en_put(struct snd_kcontrol *kcontrol,
+ 
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -784,5 +784,5 @@ static int cs35l41_fast_switch_file_put(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -821,5 +821,5 @@ static int cs35l41_fast_switch_file_get(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -852,5 +852,5 @@ static int cs35l41_reload_tuning_get(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -865,5 +865,5 @@ static int cs35l41_reload_tuning_put(struct snd_kcontrol *kcontrol,
+ {
+ 	struct snd_soc_component *component =
+-		snd_soc_kcontrol_component(kcontrol);
++		snd_kcontrol_chip(kcontrol);
+ 	struct cs35l41_private *cs35l41 =
+ 		snd_soc_component_get_drvdata(component);
+@@ -985,5 +985,5 @@ static int cs35l41_put_output_dev(struct snd_kcontrol *kcontrol,
+ 	unsigned int i = ucontrol->value.enumerated.item[0];
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1023,5 +1023,5 @@ static int cs35l41_get_output_dev(struct snd_kcontrol *kcontrol,
+ 	int ret = 0;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1263,5 +1263,5 @@ static int cs35l41_get_vol(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1278,5 +1278,5 @@ static int cs35l41_put_vol(struct snd_kcontrol *kcontrol,
+ 	int ret = 0;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1300,5 +1300,5 @@ static int cs35l41_get_ramp_status(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1315,5 +1315,5 @@ static int cs35l41_put_ramp_status(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1329,5 +1329,5 @@ static int cs35l41_get_manual_ramp(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1344,5 +1344,5 @@ static int cs35l41_put_manual_ramp(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1383,5 +1383,5 @@ static int cs35l41_get_init_attenuation(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1396,5 +1396,5 @@ static int cs35l41_put_init_attenuation(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1415,5 +1415,5 @@ static int cs35l41_get_knee_attenuation(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1428,5 +1428,5 @@ static int cs35l41_put_knee_attenuation(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1447,5 +1447,5 @@ static int cs35l41_get_ramp_end_time(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1460,5 +1460,5 @@ static int cs35l41_put_ramp_end_time(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1479,5 +1479,5 @@ static int cs35l41_get_auto_ramp_timeout(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1493,5 +1493,5 @@ static int cs35l41_put_auto_ramp_timeout(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1512,5 +1512,5 @@ static int cs35l41_get_ramp_knee_time(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private	*cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+@@ -1526,5 +1526,5 @@ static int cs35l41_put_ramp_knee_time(struct snd_kcontrol *kcontrol,
+ 	struct cs35l41_private *cs35l41;
+ 
+-	component = snd_soc_kcontrol_component(kcontrol);
++	component = snd_kcontrol_chip(kcontrol);
+ 	cs35l41 = snd_soc_component_get_drvdata(component);
+ 
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.c b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.c
+index dfa0761..1346947 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.c
+@@ -814,5 +814,5 @@ int wm_adsp_fw_get(struct snd_kcontrol *kcontrol,
+ 		   struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
+ 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
+@@ -827,5 +827,5 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
+ 		   struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
+ 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
+@@ -3456,5 +3456,5 @@ int wm_adsp2_preloader_get(struct snd_kcontrol *kcontrol,
+ 			   struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct wm_adsp *dsps = snd_soc_component_get_drvdata(component);
+ 	struct soc_mixer_control *mc =
+@@ -3471,7 +3471,7 @@ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
+ 			   struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+ 	struct wm_adsp *dsps = snd_soc_component_get_drvdata(component);
+-	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(component);
++	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+ 	struct soc_mixer_control *mc =
+ 		(struct soc_mixer_control *)kcontrol->private_value;
+@@ -3484,7 +3484,7 @@ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
+ 
+ 	if (ucontrol->value.integer.value[0])
+-		snd_soc_component_force_enable_pin(component, preload);
++		snd_soc_dapm_force_enable_pin(snd_soc_component_to_dapm(component), preload);
+ 	else
+-		snd_soc_component_disable_pin(component, preload);
++		snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(component), preload);
+ 
+ 	snd_soc_dapm_sync(dapm);
+@@ -3709,5 +3709,5 @@ int wm_adsp2_component_probe(struct wm_adsp *dsp, struct snd_soc_component *comp
+ 	if (!dsp->no_preloader) {
+ 		snprintf(preload, ARRAY_SIZE(preload), "%s Preload", dsp->name);
+-		snd_soc_component_disable_pin(component, preload);
++		snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(component), preload);
+ 	}
+ 
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.h b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.h
+index b600e52..5ce103a 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.h
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.h
+@@ -194,5 +194,5 @@ struct wm_adsp_ops {
+ 	} \
+ 	if (__ret) \
+-		pr_info("I2C retry : regmap_update_bits: %d, (0x%x, %x, %x), ret = %d\n", __i, reg, mask, val, __ret); \
++		pr_info("I2C retry : regmap_update_bits: %d attempts, ret = %d\n", __i, __ret); \
+ 	__ret; \
+ })
+@@ -211,5 +211,5 @@ struct wm_adsp_ops {
+ 	} \
+ 	if (__ret) \
+-		pr_info("I2C retry : regmap_write: %d, (0x%x, %x), ret = %d\n", __i, reg, val, __ret); \
++		pr_info("I2C retry : regmap_write: %d attempts, ret = %d\n", __i, __ret); \
+ 	__ret; \
+ })
+@@ -228,5 +228,5 @@ struct wm_adsp_ops {
+ 	} \
+ 	if (__ret) \
+-		pr_info("I2C retry : regmap_read: %d, (0x%x, %x), ret = %d\n", __i, reg, val, __ret); \
++		pr_info("I2C retry : regmap_read: %d attempts, ret = %d\n", __i, __ret); \
+ 	__ret; \
+ })
+@@ -245,5 +245,5 @@ struct wm_adsp_ops {
+ 	} \
+ 	if (__ret) \
+-		pr_info("I2C retry : regmap_raw_write: %d, (0x%x, %p, %d), ret = %d\n", __i, reg, val, len, __ret); \
++		pr_info("I2C retry : regmap_raw_write: %d attempts, ret = %d\n", __i, __ret); \
+ 	__ret; \
+ })
+@@ -262,5 +262,5 @@ struct wm_adsp_ops {
+ 	} \
+ 	if (__ret) \
+-		pr_info("I2C retry : regmap_raw_write_async: %d, (0x%x, %p, %d), ret = %d\n", __i, reg, val, len, __ret); \
++		pr_info("I2C retry : regmap_raw_write_async: %d attempts, ret = %d\n", __i, __ret); \
+ 	__ret; \
+ })
+@@ -278,5 +278,5 @@ struct wm_adsp_ops {
+ 	} \
+ 	if (__ret) \
+-		pr_info("I2C retry : regmap_raw_read: %d, (0x%x, %p, %d), ret = %d\n", __i, reg, val, len, __ret); \
++		pr_info("I2C retry : regmap_raw_read: %d attempts, ret = %d\n", __i, __ret); \
+ 	__ret; \
+ })
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-rx-macro.c b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-rx-macro.c
+index 1180e2e..15d2a4e 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-rx-macro.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-rx-macro.c
+@@ -4560,5 +4560,5 @@ static int lpass_cdc_rx_macro_init(struct snd_soc_component *component)
+ {
+ 	struct snd_soc_dapm_context *dapm =
+-				snd_soc_component_get_dapm(component);
++				snd_soc_component_to_dapm(component);
+ 	int ret = 0;
+ 	struct device *rx_dev = NULL;
+@@ -4591,5 +4591,5 @@ static int lpass_cdc_rx_macro_init(struct snd_soc_component *component)
+ 		return ret;
+ 	}
+-	ret = snd_soc_dapm_new_widgets(dapm->card);
++	ret = snd_soc_dapm_new_widgets(snd_soc_dapm_to_card(dapm));
+ 	if (ret < 0) {
+ 		dev_err(rx_dev, "%s: failed to add widgets\n", __func__);
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
+index 964374b..ba0444b 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
+@@ -2636,5 +2636,5 @@ static int lpass_cdc_tx_macro_init(struct snd_soc_component *component)
+ 	}
+ 
+-	dapm = snd_soc_component_get_dapm(component);
++	dapm = snd_soc_component_to_dapm(component);
+ 	if (!dapm) {
+ 		dev_err(component->dev,
+@@ -2658,5 +2658,5 @@ static int lpass_cdc_tx_macro_init(struct snd_soc_component *component)
+ 
+ 	/* Add NULL check for dapm->card */
+-	if (!dapm->card) {
++	if (!snd_soc_dapm_to_card(dapm)) {
+ 		dev_err(tx_dev,
+ 			"%s: dapm->card is NULL\n", __func__);
+@@ -2680,5 +2680,5 @@ static int lpass_cdc_tx_macro_init(struct snd_soc_component *component)
+ 	}
+ 
+-	ret = snd_soc_dapm_new_widgets(dapm->card);
++	ret = snd_soc_dapm_new_widgets(snd_soc_dapm_to_card(dapm));
+ 	if (ret < 0) {
+ 		dev_err(tx_dev, "%s: Failed to add widgets, ret=%d\n",
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c
+index 650d639..d1dd57e 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c
+@@ -2244,5 +2244,5 @@ static int lpass_cdc_va_macro_init(struct snd_soc_component *component)
+ {
+ 	struct snd_soc_dapm_context *dapm =
+-				snd_soc_component_get_dapm(component);
++				snd_soc_component_to_dapm(component);
+ 	int ret, i;
+ 	struct device *va_dev = NULL;
+@@ -2285,5 +2285,5 @@ static int lpass_cdc_va_macro_init(struct snd_soc_component *component)
+ 	}
+ 
+-	ret = snd_soc_dapm_new_widgets(dapm->card);
++	ret = snd_soc_dapm_new_widgets(snd_soc_dapm_to_card(dapm));
+ 	if (ret < 0) {
+ 		dev_err(va_dev, "%s: Failed to add widgets\n", __func__);
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-wsa-macro.c b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-wsa-macro.c
+index 0776f8a..366249a 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-wsa-macro.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-wsa-macro.c
+@@ -3686,5 +3686,5 @@ static int lpass_cdc_wsa_macro_init(struct snd_soc_component *component)
+ {
+ 	struct snd_soc_dapm_context *dapm =
+-				snd_soc_component_get_dapm(component);
++				snd_soc_component_to_dapm(component);
+ 	int ret;
+ 	struct device *wsa_dev = NULL;
+@@ -3718,5 +3718,5 @@ static int lpass_cdc_wsa_macro_init(struct snd_soc_component *component)
+ 	}
+ 
+-	ret = snd_soc_dapm_new_widgets(dapm->card);
++	ret = snd_soc_dapm_new_widgets(snd_soc_dapm_to_card(dapm));
+ 	if (ret < 0) {
+ 		dev_err(wsa_dev, "%s: Failed to add widgets\n", __func__);
+@@ -4087,5 +4087,5 @@ static int lpass_cdc_wsa_macro_probe(struct platform_device *pdev)
+ 		wsa_priv->tcdev = devm_thermal_of_cooling_device_register(
+ 						&pdev->dev,
+-						wsa_priv->dev->of_node,
++						0,
+ 						"wsa", wsa_priv,
+ 						&wsa_cooling_ops);
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-wsa2-macro.c b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-wsa2-macro.c
+index 0ce53d3..6a0196e 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-wsa2-macro.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-wsa2-macro.c
+@@ -3141,4 +3141,5 @@ static const struct snd_kcontrol_new aif_cps_mixer[] = {
+ };
+ 
++#ifdef CONFIG_BOLERO_VER_4P0
+ static const struct snd_soc_dapm_route wsa2_v4_audio_map[] = {
+ 	{"WSA2 AIF_PCM PB", NULL, "WSA2_MCLK"},
+@@ -3155,4 +3156,5 @@ static const struct snd_soc_dapm_widget lpass_cdc_wsa2_macro_v4_dapm_widgets[] =
+ 	lpass_cdc_wsa2_macro_mclk_event, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+ };
++#endif
+ 
+ static const struct snd_soc_dapm_widget lpass_cdc_wsa2_macro_dapm_widgets[] = {
+@@ -3817,5 +3819,5 @@ static int lpass_cdc_wsa2_macro_init(struct snd_soc_component *component)
+ {
+ 	struct snd_soc_dapm_context *dapm =
+-				snd_soc_component_get_dapm(component);
++				snd_soc_component_to_dapm(component);
+ 	int ret;
+ 	struct device *wsa2_dev = NULL;
+@@ -3867,5 +3869,5 @@ static int lpass_cdc_wsa2_macro_init(struct snd_soc_component *component)
+ #endif
+ 
+-	ret = snd_soc_dapm_new_widgets(dapm->card);
++	ret = snd_soc_dapm_new_widgets(snd_soc_dapm_to_card(dapm));
+ 	if (ret < 0) {
+ 		dev_err(wsa2_dev, "%s: Failed to add widgets\n", __func__);
+@@ -4233,5 +4235,5 @@ static int lpass_cdc_wsa2_macro_probe(struct platform_device *pdev)
+ 		wsa2_priv->tcdev = devm_thermal_of_cooling_device_register(
+ 						&pdev->dev,
+-						wsa2_priv->dev->of_node,
++						0,
+ 						"wsa2", wsa2_priv,
+ 						&wsa2_cooling_ops);
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/msm-cdc-supply.c b/techpacks-conn/src/audio-kernel/asoc/codecs/msm-cdc-supply.c
+index f7960b6..f70f6af 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/msm-cdc-supply.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/msm-cdc-supply.c
+@@ -890,13 +890,13 @@ int msm_cdc_enable_wcd_supply(struct cdc_wcd_supply *cdc_supply, bool enable)
+ 	if (enable)
+ 		rc = snd_soc_dapm_force_enable_pin(
+-					snd_soc_component_get_dapm(component),
++					snd_soc_component_to_dapm(component),
+ 					cdc_supply->name);
+ 	else
+ 		rc = snd_soc_dapm_disable_pin(
+-					snd_soc_component_get_dapm(component),
++					snd_soc_component_to_dapm(component),
+ 					cdc_supply->name);
+ 
+ 	if (!rc)
+-		snd_soc_dapm_sync(snd_soc_component_get_dapm(component));
++		snd_soc_dapm_sync(snd_soc_component_to_dapm(component));
+ 	else
+ 		dev_err_ratelimited(component->dev, "%s: micbias %s force %s pin failed\n",
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/swr-dmic.c b/techpacks-conn/src/audio-kernel/asoc/codecs/swr-dmic.c
+index 3412482..b776781 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/swr-dmic.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/swr-dmic.c
+@@ -438,5 +438,5 @@ static int swr_dmic_codec_probe(struct snd_soc_component *component)
+ 			snd_soc_component_get_drvdata(component);
+ 	struct snd_soc_dapm_context *dapm =
+-			snd_soc_component_get_dapm(component);
++			snd_soc_component_to_dapm(component);
+ 	char w_name[MAX_NAME_LEN];
+ 
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/swr-haptics.c b/techpacks-conn/src/audio-kernel/asoc/codecs/swr-haptics.c
+index 26f2af3..4df05dc 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/swr-haptics.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/swr-haptics.c
+@@ -551,6 +551,6 @@ static int haptics_comp_probe(struct snd_soc_component *component)
+ 	snd_soc_component_init_regmap(component, swr_hap->regmap);
+ 
+-	dapm = snd_soc_component_get_dapm(component);
+-	if (dapm && dapm->component) {
++	dapm = snd_soc_component_to_dapm(component);
++	if (dapm && snd_soc_dapm_to_component(dapm)) {
+ 		snd_soc_dapm_ignore_suspend(dapm, "HAP_IN");
+ 		snd_soc_dapm_ignore_suspend(dapm, "HAP_OUT");
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-irq.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-irq.c
+index ed4ab38..7af8c7a 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-irq.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-irq.c
+@@ -148,5 +148,5 @@ int wcd_irq_init(struct wcd_irq_info *irq_info, struct irq_domain **virq)
+ 	wcd_irq_chip.name = irq_info->codec_name;
+ 
+-	*virq = irq_domain_add_linear(NULL, 1, &wcd_domain_ops, NULL);
++	*virq = irq_domain_create_linear(NULL, 1, &wcd_domain_ops, NULL);
+ 	if (!(*virq)) {
+ 		pr_err("%s: Failed to add IRQ domain\n", __func__);
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x.c
+index d4c33a8..088fe0c 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x.c
+@@ -4714,5 +4714,5 @@ static int wcd939x_soc_codec_probe(struct snd_soc_component *component)
+ 	struct wcd939x_priv *wcd939x = snd_soc_component_get_drvdata(component);
+ 	struct snd_soc_dapm_context *dapm =
+-			snd_soc_component_get_dapm(component);
++			snd_soc_component_to_dapm(component);
+ 	int ret = -EINVAL;
+ 	u32 val;
+@@ -5877,5 +5877,5 @@ static int wcd939x_suspend(struct device *dev)
+ 	if (wcd939x->dapm_bias_off ||
+ 		(wcd939x->component &&
+-		(snd_soc_component_get_bias_level(wcd939x->component) ==
++		(snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(wcd939x->component)) ==
+ 			SND_SOC_BIAS_OFF))) {
+ 		msm_cdc_set_supplies_lpm_mode(wcd939x->dev,
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wsa883x/wsa883x.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wsa883x/wsa883x.c
+index 9b6f974..c08001f 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wsa883x/wsa883x.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wsa883x/wsa883x.c
+@@ -1441,5 +1441,5 @@ static int wsa883x_codec_probe(struct snd_soc_component *component)
+ 	int variant = 0, version = 0;
+ 	struct snd_soc_dapm_context *dapm =
+-			snd_soc_component_get_dapm(component);
++			snd_soc_component_to_dapm(component);
+ 
+ 	if (!wsa883x)
+@@ -2149,5 +2149,5 @@ static int wsa883x_swr_suspend(struct device *dev)
+ 	if (wsa883x->dapm_bias_off ||
+ 		(wsa883x->component &&
+-		 (snd_soc_component_get_bias_level(wsa883x->component) ==
++		 (snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(wsa883x->component)) ==
+ 		 SND_SOC_BIAS_OFF))) {
+ 		msm_cdc_set_supplies_lpm_mode(dev, wsa883x->supplies,
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wsa884x/wsa884x.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wsa884x/wsa884x.c
+index c3cc15e..485cc42 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wsa884x/wsa884x.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wsa884x/wsa884x.c
+@@ -1734,5 +1734,5 @@ static int wsa884x_codec_probe(struct snd_soc_component *component)
+ 	int variant = 0, version = 0;
+ 	struct snd_soc_dapm_context *dapm =
+-			snd_soc_component_get_dapm(component);
++			snd_soc_component_to_dapm(component);
+ 
+ 	if (!wsa884x)
+@@ -2580,5 +2580,5 @@ static int wsa884x_swr_suspend(struct device *dev)
+ 	if (wsa884x->dapm_bias_off ||
+ 		(wsa884x->component &&
+-		(snd_soc_component_get_bias_level(wsa884x->component) ==
++		(snd_soc_dapm_get_bias_level(snd_soc_component_to_dapm(wsa884x->component)) ==
+ 		 SND_SOC_BIAS_OFF))) {
+ 		msm_cdc_set_supplies_lpm_mode(dev, wsa884x->supplies,
+diff --git a/techpacks-conn/src/audio-kernel/asoc/msm_common.c b/techpacks-conn/src/audio-kernel/asoc/msm_common.c
+index 42dde63..8f925ef 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/msm_common.c
++++ b/techpacks-conn/src/audio-kernel/asoc/msm_common.c
+@@ -157,5 +157,5 @@ static int aud_dev_sysfs_init(struct msm_common_pdata *pdata)
+ 
+ 	ret = kobject_init_and_add(&pdata->aud_dev_kobj, &aud_dev_ktype,
+-		      kernel_kobj, dir);
++		      kernel_kobj, "%s", dir);
+ 	if (ret < 0) {
+ 		 pr_err("%s: Failed to add kobject %s, err = %d\n",
+@@ -229,5 +229,5 @@ int snd_card_sysfs_init(void)
+ 	snd_card_pdata = kcalloc(1, sizeof(struct snd_card_pdata), GFP_KERNEL);
+ 	ret = kobject_init_and_add(&snd_card_pdata->snd_card_kobj, &snd_card_ktype,
+-		kernel_kobj, dir);
++		kernel_kobj, "%s", dir);
+ 	if (ret < 0) {
+ 		pr_err("%s: Failed to add kobject %s, err = %d\n",
+diff --git a/techpacks-conn/src/audio-kernel/asoc/pineapple.c b/techpacks-conn/src/audio-kernel/asoc/pineapple.c
+index 3666155..c1add3b 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/pineapple.c
++++ b/techpacks-conn/src/audio-kernel/asoc/pineapple.c
+@@ -27,5 +27,7 @@
+ #include <sound/info.h>
+ #include <soc/snd_event.h>
+-#include <soc/qcom/socinfo.h>
++#include <linux/soc/qcom/socinfo.h>
++#include <linux/soc/qcom/smem.h>
++#include <linux/unaligned.h>
+ #include <dsp/audio_prm.h>
+ #include <soc/swr-common.h>
+@@ -1478,4 +1480,42 @@ err_hs_detect:
+ }
+ 
++/*
++ * SMEM item 137, format 0.14+: the low bit in subset entry 4 marks
++ * PART_DISPLAY as unavailable. A missing table is not a part verdict.
++ */
++static int pineapple_display_disabled(const void *data, size_t size)
++{
++	const unsigned int display = 4;
++	const size_t base = offsetofend(struct socinfo, nsubset_parts_array_offset);
++	const u8 *p = data;
++	u32 count, offset, fmt;
++
++	if (size < base)
++		return -EINVAL;
++	fmt = get_unaligned_le32(p + offsetof(struct socinfo, fmt));
++	if (SOCINFO_MAJOR(fmt) || SOCINFO_MINOR(fmt) < 14)
++		return -EOPNOTSUPP;
++
++	count = get_unaligned_le32(p + offsetof(struct socinfo, num_subset_parts));
++	offset = get_unaligned_le32(p + offsetof(struct socinfo, nsubset_parts_array_offset));
++	if (offset < base || offset > size || count <= display ||
++	    count > (size - offset) / sizeof(u32))
++		return -EINVAL;
++
++	return get_unaligned_le32(p + offset + display * sizeof(u32)) & 1;
++}
++
++static int pineapple_check_display(void)
++{
++	const void *data;
++	size_t size;
++
++	data = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++
++	return pineapple_display_disabled(data, size);
++}
++
+ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int wsa_max_devs)
+ {
+@@ -1574,5 +1614,8 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int w
+ 					   "qcom,ext-disp-audio-rx", &val);
+ 		if (!rc && val) {
+-			if (!socinfo_get_part_info(PART_DISPLAY)) {
++			rc = pineapple_check_display();
++			if (rc < 0)
++				return ERR_PTR(rc);
++			if (!rc) {
+ 				dev_dbg(dev, "%s(): ext disp audio support present\n",
+ 					__func__);
+@@ -1926,5 +1969,5 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
+ 	}
+ 
+-	dapm = snd_soc_component_get_dapm(lpass_cdc_component);
++	dapm = snd_soc_component_to_dapm(lpass_cdc_component);
+ 
+ 	snd_soc_dapm_new_controls(dapm, msm_int_dapm_widgets,
+@@ -1971,5 +2014,5 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
+ 		return -EINVAL;
+ 	}
+-	dapm = snd_soc_component_get_dapm(component);
++	dapm = snd_soc_component_to_dapm(component);
+ 	card = component->card->snd_card;
+ 
+@@ -2200,4 +2243,9 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
+ 
+ 	card = populate_snd_card_dailinks(&pdev->dev, pdata->wsa_max_devs);
++	if (IS_ERR(card)) {
++		ret = dev_err_probe(&pdev->dev, PTR_ERR(card),
++				    "Cannot determine display audio support\n");
++		goto err;
++	}
+ 	if (!card) {
+ 		dev_err(&pdev->dev, "%s: Card uninitialized\n", __func__);
+diff --git a/techpacks-conn/src/audio-kernel/dsp/msm_audio_ion.c b/techpacks-conn/src/audio-kernel/dsp/msm_audio_ion.c
+index 10d64c5..ea5ada8 100644
+--- a/techpacks-conn/src/audio-kernel/dsp/msm_audio_ion.c
++++ b/techpacks-conn/src/audio-kernel/dsp/msm_audio_ion.c
+@@ -925,5 +925,5 @@ static int msm_audio_ion_reg_chrdev(struct msm_audio_ion_private *ion_data)
+ 	ion_data->chardev = device_create(ion_data->ion_class, NULL,
+ 				ion_data->ion_major, NULL,
+-				ion_data->driver_name);
++				"%s", ion_data->driver_name);
+ 	if (IS_ERR(ion_data->chardev)) {
+ 		ret = PTR_ERR(ion_data->chardev);
+diff --git a/techpacks-conn/src/audio-kernel/ipc/audio-pkt.c b/techpacks-conn/src/audio-kernel/ipc/audio-pkt.c
+index fc6fe39..3878096 100644
+--- a/techpacks-conn/src/audio-kernel/ipc/audio-pkt.c
++++ b/techpacks-conn/src/audio-kernel/ipc/audio-pkt.c
+@@ -872,5 +872,5 @@ static int audio_pkt_platform_driver_probe(struct platform_device *pdev)
+ 	strscpy(audpkt_dev->dev_name, AUDPKT_DRIVER_NAME, 20);
+ 	strscpy(audpkt_dev->ch_name, CHANNEL_NAME, 20);
+-	dev_set_name(audpkt_dev->dev, audpkt_dev->dev_name);
++	dev_set_name(audpkt_dev->dev, "%s", audpkt_dev->dev_name);
+ 
+ 	mutex_init(&audpkt_dev->lock);
+diff --git a/techpacks-conn/src/audio-kernel/soc/swr-mstr-ctrl.c b/techpacks-conn/src/audio-kernel/soc/swr-mstr-ctrl.c
+index f79006a..8519d55 100644
+--- a/techpacks-conn/src/audio-kernel/soc/swr-mstr-ctrl.c
++++ b/techpacks-conn/src/audio-kernel/soc/swr-mstr-ctrl.c
+@@ -2508,5 +2508,5 @@ static void swrm_process_change_enum_slave_status(struct swr_mstr_ctrl *swrm)
+ 	u8 enum_devnum[SWR_MAX_DEV_NUM][2];
+ 	u8 devnum = 0;
+-	u8 reset = 0;
++	int reset;
+ 	struct swr_device *swr_dev;
+ 	struct swr_master *mstr = &swrm->master;
+@@ -2523,11 +2523,10 @@ static void swrm_process_change_enum_slave_status(struct swr_mstr_ctrl *swrm)
+ 			list_for_each_entry(swr_dev, &mstr->devices, dev_list) {
+ 				reset = swr_reset_device(swr_dev);
+-				if (reset != -ENODEV && reset != -EINVAL) {
++				if (!reset) {
+ 					dev_dbg_ratelimited(swrm->dev,
+ 						"%s Slave Reset Done!!\n", __func__);
+-					reset = 0;
+ 				} else {
+ 					dev_dbg_ratelimited(swrm->dev,
+-						"%s Slave Reset failed!!\n", __func__);
++						"%s Slave Reset failed: %d\n", __func__, reset);
+ 				}
+ 			}

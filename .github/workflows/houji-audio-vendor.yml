@@ -1,0 +1,143 @@
+name: 小米 14 / 7.3.6 厂商音频编译与模块依赖检查
+on:
+  push:
+    branches: [port/houji-7.3-audio-vendor]
+    paths: ['houji-7.3/audio-vendor/**', '.github/workflows/houji-audio-vendor.yml']
+permissions:
+  contents: read
+jobs:
+  objects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - name: 准备临时构建环境
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bison flex libssl-dev libelf-dev libdw-dev cmake ccache cpio kmod zstd
+          df -h "$RUNNER_TEMP"
+      - name: 获取源码与谷歌工具链
+        run: |
+          set -euo pipefail; source houji-7.3/PINS.env; T="$RUNNER_TEMP"
+          fetch() { # 目录 仓库 提交 子目录...
+            local d=$1 r=$2 c=$3; shift 3; git init -q "$d"
+            git -C "$d" remote add o "https://android.googlesource.com/platform/prebuilts/$r"
+            git -C "$d" config remote.o.promisor true; git -C "$d" config remote.o.partialclonefilter blob:none
+            git -C "$d" sparse-checkout set "$@"
+            git -C "$d" fetch -q --depth=1 --filter=blob:none o "$c"; git -C "$d" checkout -q FETCH_HEAD; }
+          bash houji-7.3/ci/source.sh "$T/k" & a=$!
+          fetch "$T/clang" clang/host/linux-x86 "$CLANG_COMMIT" "clang-$CLANG_VERSION" & b=$!
+          # 谷歌的 rustc 是 musl 版，加载不了链接到 glibc 的宏插件；改用同一源码提交的官方 glibc 版
+          (rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src -c rustfmt --no-self-update && rustup default "$RUST_VERSION") & c=$!
+          fetch "$T/ct" clang-tools "$CLANG_TOOLS_COMMIT" linux-x86 & d=$!
+          (git clone -q --depth=1 -b v1.31 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves "$T/dw" && cmake -S "$T/dw" -B "$T/dw/b" -DCMAKE_BUILD_TYPE=Release -D__LIB=lib >/dev/null && make -s -C "$T/dw/b" -j2 && sudo make -s -C "$T/dw/b" install && sudo ldconfig) & e=$!
+          for p in $a $b $c $d $e; do wait $p; done
+          C="$T/clang/clang-$CLANG_VERSION"
+          { echo "$C/bin"; echo "$T/ct/linux-x86/bin"; } >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=$C/lib" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v5
+        with:
+          path: ~/.cache/ccache
+          key: houji73-ccache-${{ github.run_id }}
+          restore-keys: houji73-ccache-
+      - name: 生成并核对配置
+        run: |
+          set -euo pipefail; cd "$RUNNER_TEMP/k"; export ARCH=arm64 LLVM=1
+          clang --version | head -1; rustc --version; rustc --version | grep -q "$(. "$GITHUB_WORKSPACE/houji-7.3/PINS.env"; echo "$RUST_REVISION")"; bindgen --version; pahole --version
+          make -s gki_defconfig
+          scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/houji-7.3/houji.config" >/dev/null
+          make -s olddefconfig
+          make rustavailable
+          python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
+          grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
+          sha256sum .config
+          echo '04b5ad498e18c9b90918f8a76d27a7ceaf3a9ddb34c2d121e33adb143ac55f96  .config' > "$RUNNER_TEMP/config.sha256"
+          sha256sum -c "$RUNNER_TEMP/config.sha256"
+      - name: 准备固定版本的厂商源码
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          sparse() {
+            local dir=$1 repo=$2 ref=$3
+            shift 3
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$repo"
+            git -C "$dir" config remote.origin.promisor true
+            git -C "$dir" config remote.origin.partialclonefilter blob:none
+            git -C "$dir" sparse-checkout set "$@"
+            git -C "$dir" fetch -q --depth=1 --no-tags --filter=blob:none origin "$ref"
+            git -C "$dir" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$ref"
+          }
+          sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/audio-kernel techpacks-mm/src/mm-drivers/msm_ext_display
+          sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi
+          H="$GITHUB_WORKSPACE/houji-7.3/audio-vendor"
+          for change in asoc exports wake amp common events machine gpr spf lpi bus prm display; do
+            git -C "$T/vendor" apply --whitespace=error "$H/houji-$change.patch"
+          done
+          git -C "$T/vendor" diff --check
+          git -C "$T/k" apply --whitespace=error "$H/houji-tlmm.patch"
+          export HOSTCC='gcc -fsanitize=undefined -fno-sanitize-recover=all'
+          python3 -B "$H/test-socinfo.py" "$T/k" "$T/vendor"
+          python3 -B "$H/test-wake.py" "$T/k"
+          for test in amp events gpr spf prm register; do
+            python3 -B "$H/test-$test.py" "$T/vendor"
+          done
+      - name: 先用同一份内核配置检查全部厂商对象
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
+          python3 -B houji-7.3/audio-vendor/probe.py "$T/k" "$T/vendor" "$T/soc" "$T/preflight"
+      - name: 从 7.3.6 重建内核和导出表
+        id: kernel
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/k"
+          export ARCH=arm64 LLVM=1 CCACHE_MAXSIZE=4G CCACHE_COMPILERCHECK="%compiler% --version" KBUILD_BUILD_USER=houji KBUILD_BUILD_HOST=github
+          sha256sum -c "$RUNNER_TEMP/config.sha256"
+          make -j"$(nproc)" -k CC="ccache clang" Image modules > build.log 2>&1 || {
+            grep -nE 'error:|error\[|undefined|\*\*\*' build.log | head -80; exit 1; }
+          grep -E 'warning:' build.log | sort -u | head -40 || true
+          grep -w houji_swr_set_wake Module.symvers
+          grep -vw houji_swr_set_wake Module.symvers > other.symvers
+          echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  other.symvers' | sha256sum -c -
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-cert-list.py" .
+      - uses: actions/cache/save@v5
+        if: always() && (steps.kernel.outcome == 'success' || steps.kernel.outcome == 'failure')
+        with:
+          path: ~/.cache/ccache
+          key: houji73-ccache-${{ github.run_id }}
+      - name: 编译 34 组模块并校验导入版本与依赖
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          python3 -B houji-7.3/audio-vendor/probe.py "$T/k" "$T/vendor" "$T/soc" "$T/probe" "$T/k/Module.symvers"
+      - name: 在原始工具链环境中安装签名模块
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          opts=(-s -C "$T/k" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="$T/guest-only" INSTALL_MOD_STRIP=1)
+          make "${opts[@]}" modules_install
+          make "${opts[@]}" M="$T/probe" modules_install
+          (cd "$T/k" && sha256sum -c "$T/config.sha256")
+      - name: 两种 ARM64 虚拟机分别加载和卸载两轮签名模块
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          # Cross libc can change Kconfig linker probes. Install only after the last kbuild call.
+          sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross wireless-regdb
+          aarch64-linux-gnu-gcc -O2 -Wall -Werror -static -s houji-7.3/audio-vendor/vm-init.c -o "$T/vm-init"
+          python3 -B houji-7.3/audio-vendor/vm.py "$T/k" "$T/guest-only" "$T/vm-init"
+      - name: 只在临时配置副本上比较交叉编译环境的影响
+        if: ${{ !cancelled() && steps.kernel.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          cd "$T/k"
+          cp .config "$T/guest-tools.config"
+          make -s ARCH=arm64 LLVM=1 KCONFIG_CONFIG="$T/guest-tools.config" olddefconfig
+          scripts/diffconfig .config "$T/guest-tools.config"
+          sha256sum -c "$T/config.sha256"

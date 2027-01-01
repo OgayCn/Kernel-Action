@@ -1,0 +1,188 @@
+Subject: [PATCH] ASoC: initialize external display before exposing child codecs
+
+Source: https://github.com/ninthcj/SM8650-houji
+Base: 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1
+License: GPL-2.0-only (retain individual file notices)
+
+Initialize the lock and list before child probe. Depopulate children
+before dropping shared state. Let devres unwind only registered extcon
+devices and provide an exit path paired with driver registration.
+
+diff --git a/techpacks-mm/src/mm-drivers/msm_ext_display/src/msm_ext_display.c b/techpacks-mm/src/mm-drivers/msm_ext_display/src/msm_ext_display.c
+--- a/techpacks-mm/src/mm-drivers/msm_ext_display/src/msm_ext_display.c
++++ b/techpacks-mm/src/mm-drivers/msm_ext_display/src/msm_ext_display.c
+@@ -69,18 +69,6 @@
+ 	return ret;
+ }
+ 
+-static void msm_ext_disp_extcon_unregister(struct msm_ext_disp *ext_disp,
+-		int id)
+-{
+-	if (!ext_disp || !ext_disp->pdev || id >= MSM_EXT_DISP_MAX_CODECS) {
+-		pr_err("Invalid params\n");
+-		return;
+-	}
+-
+-	devm_extcon_dev_unregister(&ext_disp->pdev->dev,
+-			ext_disp->audio_sdev[id]);
+-}
+-
+ static const char *msm_ext_disp_name(enum msm_ext_disp_type type)
+ {
+ 	switch (type) {
+@@ -599,101 +587,44 @@
+ 
+ static int msm_ext_disp_probe(struct platform_device *pdev)
+ {
+-	int ret = 0, id;
+-	struct device_node *of_node = NULL;
+-	struct msm_ext_disp *ext_disp = NULL;
+-
+-	if (!pdev) {
+-		pr_err("No platform device found\n");
+-		ret = -ENODEV;
+-		goto end;
+-	}
+-
+-	of_node = pdev->dev.of_node;
+-	if (!of_node) {
+-		pr_err("No device node found\n");
+-		ret = -ENODEV;
+-		goto end;
+-	}
+-
+-	ext_disp = devm_kzalloc(&pdev->dev, sizeof(*ext_disp), GFP_KERNEL);
+-	if (!ext_disp) {
+-		ret = -ENOMEM;
+-		goto end;
+-	}
+-
+-	platform_set_drvdata(pdev, &ext_disp->ext_disp_data);
+-	ext_disp->pdev = pdev;
++	struct msm_ext_disp *display;
++	int id, ret;
++
++	if (!pdev->dev.of_node)
++		return -ENODEV;
++	display = devm_kzalloc(&pdev->dev, sizeof(*display), GFP_KERNEL);
++	if (!display)
++		return -ENOMEM;
++	display->pdev = pdev;
++	mutex_init(&display->lock);
++	INIT_LIST_HEAD(&display->display_list);
++	display->current_codec.type = EXT_DISPLAY_TYPE_MAX;
+ 
+ 	for (id = 0; id < MSM_EXT_DISP_MAX_CODECS; id++) {
+-		ret = msm_ext_disp_extcon_register(ext_disp, id);
++		ret = msm_ext_disp_extcon_register(display, id);
+ 		if (ret)
+-			goto child_node_failure;
+-	}
+-
+-	ret = of_platform_populate(of_node, NULL, NULL, &pdev->dev);
+-	if (ret) {
+-		pr_err("Failed to add child devices. Error = %d\n", ret);
+-		goto child_node_failure;
+-	} else {
+-		pr_debug("%s: Added child devices.\n", __func__);
+-	}
+-
+-	mutex_init(&ext_disp->lock);
+-
+-	INIT_LIST_HEAD(&ext_disp->display_list);
+-	ext_disp->current_codec.type = EXT_DISPLAY_TYPE_MAX;
+-	ext_disp->update_audio = false;
+-
+-	return ret;
+-
+-child_node_failure:
+-	for (id = 0; id < MSM_EXT_DISP_MAX_CODECS; id++)
+-		msm_ext_disp_extcon_unregister(ext_disp, id);
+-
+-	devm_kfree(&ext_disp->pdev->dev, ext_disp);
+-end:
+-	return ret;
+-}
+-
+-#if (KERNEL_VERSION(6, 10, 0) <= LINUX_VERSION_CODE)
++			goto destroy;
++	}
++
++	platform_set_drvdata(pdev, &display->ext_disp_data);
++	ret = of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
++	if (!ret)
++		return 0;
++	of_platform_depopulate(&pdev->dev);
++	platform_set_drvdata(pdev, NULL);
++destroy:
++	mutex_destroy(&display->lock);
++	return ret;
++}
++
+ static void msm_ext_disp_remove(struct platform_device *pdev)
+-#else
+-static int msm_ext_disp_remove(struct platform_device *pdev)
+-#endif
+-{
+-	int ret = 0, id;
+-	struct msm_ext_disp *ext_disp = NULL;
+-	struct msm_ext_disp_data *ext_disp_data = NULL;
+-
+-	if (!pdev) {
+-		pr_err("No platform device\n");
+-		ret = -ENODEV;
+-		goto end;
+-	}
+-
+-	ext_disp_data = platform_get_drvdata(pdev);
+-	if (!ext_disp_data) {
+-		pr_err("No drvdata found\n");
+-		ret = -ENODEV;
+-		goto end;
+-	}
+-
+-	ext_disp = container_of(ext_disp_data, struct msm_ext_disp,
+-				ext_disp_data);
+-
+-	for (id = 0; id < MSM_EXT_DISP_MAX_CODECS; id++)
+-		msm_ext_disp_extcon_unregister(ext_disp, id);
+-
+-	mutex_destroy(&ext_disp->lock);
+-	devm_kfree(&ext_disp->pdev->dev, ext_disp);
+-
+-end:
+-#if (KERNEL_VERSION(6, 10, 0) > LINUX_VERSION_CODE)
+-	return ret;
+-#else
+-	return;
+-#endif
++{
++	struct msm_ext_disp_data *data = platform_get_drvdata(pdev);
++	struct msm_ext_disp *display = container_of(data, struct msm_ext_disp, ext_disp_data);
++
++	of_platform_depopulate(&pdev->dev);
++	platform_set_drvdata(pdev, NULL);
++	mutex_destroy(&display->lock);
+ }
+ 
+ static const struct of_device_id msm_ext_dt_match[] = {
+@@ -711,18 +642,7 @@
+ 	},
+ };
+ 
+-static int __init msm_ext_disp_init(void)
+-{
+-	int ret = 0;
+-
+-	ret = platform_driver_register(&this_driver);
+-	if (ret)
+-		pr_err("failed, ret = %d\n", ret);
+-
+-	return ret;
+-}
+-
+-subsys_initcall(msm_ext_disp_init);
++module_platform_driver(this_driver);
+ 
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("MSM External Display");
