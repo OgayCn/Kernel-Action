@@ -200,6 +200,8 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
             if mode == "empty":
                 dtb = td / (cpu + ".dtb")
                 guest_dtb(cmd, dtb)
+                cooling = runpy.run_path(str(HERE/"guest-cooling.py"))
+                cooling["add_cooling"](dtb, graphics[0]/"sm8650-xiaomi-houji-kgsl-sde-rgb.dtb")
                 cmd += ["-dtb", dtb]
             p = sp.run(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=180)
             log = p.stdout.decode(errors="replace").replace("\r", "")
@@ -216,7 +218,9 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
                 expected.append(f"board live={len(seen['board'])}")
             expected.append("PASS")
             marker = "HOUJI_DF PASS simple_ondemand opp=8 qos thermal early"
+            zones = "HOUJI_COOL PASS zones=8 inactive=0 active=8 trips=24"
             if (p.returncode or re.search(fail, log) or "reboot: Power down" not in log
+                    or log.count(zones) != (2 if mode == "empty" else 0)
                     or log.count(marker) != (2 if mode == "empty" else 0)
                     or re.findall(r"PARTITION (.+)", log) != expected):
                 print([s for s in log.splitlines() if re.search(fail, s) or "PARTITION" in s][:20])
@@ -224,6 +228,7 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
                 raise RuntimeError(cpu + " module replay")
             if mode == "empty":
                 print(cpu, marker, "x2 (synthetic counters, no GPU)", flush=True)
+                print(cpu, zones, "x2 (synthetic 25 C sensor)", flush=True)
             print(cpu, "read-only EROFS", "alias" if alias else "direct", mode, expected, flush=True)
 
 

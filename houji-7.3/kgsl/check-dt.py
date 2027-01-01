@@ -3,6 +3,8 @@
 用法：check-dt.py <基础.dtb> <kgsl.dtb>"""
 import struct
 import sys
+from pathlib import Path
+import runpy
 
 
 def parse(path):
@@ -30,6 +32,9 @@ def parse(path):
 
 
 base, new = parse(sys.argv[1]), parse(sys.argv[2])
+cooling = runpy.run_path(str(Path(__file__).with_name("cooling.py")))
+cooling["check"](base, False)
+cooling["check"](new, True)
 # phandle 编号会随新增节点整体变动，比较前换成节点路径
 SKIP = ('/__symbols__', '/aliases', '/__fixups__', '/__local_fixups__')
 added = sorted(n for n in new if n not in base and not n.startswith(SKIP))

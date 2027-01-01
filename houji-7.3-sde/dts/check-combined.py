@@ -47,6 +47,7 @@ def normalized(variant):
     return tree
 
 
+cooling = runpy.run_path(str(Path(__file__).resolve().parents[2]/'houji-7.3/kgsl/cooling.py'))
 kgsl, sde, both = map(normalized, ('kgsl', 'sde' + suffix, 'kgsl-sde' + suffix))
 assert both.keys() == kgsl.keys() | sde.keys(), '组合树有多余或缺失的节点'
 for node, attrs in both.items():
@@ -56,12 +57,18 @@ for node, attrs in both.items():
         assert attrs[k] == v, f'{node}: KGSL 属性变化 {k}'
     for k, v in right.items():
         if k == 'status' and node in ('/soc@0/gpu@3d00000', '/soc@0/gmu@3d6a000'):
-            continue  # 只允许 KGSL 停用主线 GPU/GMU
+            continue  # KGSL 停用主线 GPU/GMU
+        if node in cooling['MAPS'] and k == 'cooling-device':
+            # 仅允许首个 phandle 切换到 KGSL，限值与其余属性仍逐字节比较。
+            assert v[1] == {0: cooling['GPU']}
+            assert attrs[k] == (v[0], {0: cooling['KGSL']})
+            continue
         assert attrs[k] == v, f'{node}: SDE 属性变化 {k}'
 
 
 # 复核 HyperOS 改名后所有别名和符号指向的路径，特别是 USB、UFS 和显示时钟。
 final = read(scratch / f'kgsl-sde{suffix}.dtb')
+cooling['check'](final, True, renamed=True)
 for node in ('/aliases', '/__symbols__'):
     for key, value in both[node].items():
         target = value.replace(b'/soc@0', b'/soc').replace(b'/usb@a600000', b'/dwc3@a600000')

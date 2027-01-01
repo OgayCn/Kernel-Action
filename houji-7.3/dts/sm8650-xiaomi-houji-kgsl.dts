@@ -12,6 +12,55 @@
 &gpu { status = "disabled"; };
 &gmu { status = "disabled"; };
 
+/* Keep the SM8650 trips and sensors, bind them to the active cooling device. */
+&gpu0_cooling_maps {
+	map0 {
+		cooling-device = <&kgsl_3d0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&gpu1_cooling_maps {
+	map0 {
+		cooling-device = <&kgsl_3d0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&gpu2_cooling_maps {
+	map0 {
+		cooling-device = <&kgsl_3d0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&gpu3_cooling_maps {
+	map0 {
+		cooling-device = <&kgsl_3d0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&gpu4_cooling_maps {
+	map0 {
+		cooling-device = <&kgsl_3d0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&gpu5_cooling_maps {
+	map0 {
+		cooling-device = <&kgsl_3d0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&gpu6_cooling_maps {
+	map0 {
+		cooling-device = <&kgsl_3d0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&gpu7_cooling_maps {
+	map0 {
+		cooling-device = <&kgsl_3d0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
 &soc {
 	kgsl_3d0: qcom,kgsl-3d0@3d00000 {
 		compatible = "qcom,adreno-gpu-gen7-9-1", "qcom,kgsl-3d0";

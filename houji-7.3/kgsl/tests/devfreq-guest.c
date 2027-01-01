@@ -5,6 +5,7 @@
 #include <linux/of.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
+#include <linux/thermal.h>
 
 enum { KGSL_CONSTRAINT_PWRLEVEL = 1, KGSL_CONSTRAINT_PWR_MAX, KGSL_CONSTRAINT_PWR_MIN };
 enum { GPU_PWRLEVEL_OP_THERMAL, INVALID_DCVS_IDX };
@@ -62,6 +63,7 @@ static void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *g, unsigned int lev
 }
 
 #include "targets.inc"
+#include "cooling-guest.h"
 
 static int sample(struct device *dev, struct devfreq_dev_status *s)
 {
@@ -175,6 +177,7 @@ static int __init replay(void)
 	CHECK(dev_pm_qos_update_request(&df->user_max_freq_req,
 					 PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE) >= 0);
 	CHECK(step(100, 100, 0) && !unexpected);
+	CHECK(!check_zones());
 out:
 	if (subscribed)
 		dev_pm_qos_remove_notifier(dev, &p->nb_max, DEV_PM_QOS_MAX_FREQUENCY);

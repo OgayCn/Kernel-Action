@@ -35,7 +35,9 @@ def extract(text, *names):
                               ", ".join(row[2] for row in rates) + "};\n" +
                               "".join(extract(ctrl, "_adjust_pwrlevel", "kgsl_qos_cap")))
 (out/"targets.inc").write_text("".join(extract(scale, "kgsl_devfreq_target", "kgsl_devfreq_get_cur_freq")) +
-                               "".join(extract(ctrl, "pmqos_max_notifier_call")))
+                               "".join(extract(ctrl, "pmqos_max_notifier_call",
+                                               "kgsl_cooling_get_max_state", "kgsl_cooling_get_cur_state")))
+shutil.copyfile(here/"cooling-guest.h", out/"cooling-guest.h")
 shutil.copyfile(here/"devfreq-guest.c", out/"houji_df_test.c")
 (out/"Kbuild").write_text("obj-m := houji_df_test.o\n")
 print("PASS host DCVS, extended profile and eight board rates")

@@ -1,7 +1,7 @@
-name: 小米 14 / 7.3.6 KGSL 调频与联合装载
+name: 小米 14 / 7.3.6 KGSL 温区绑定、调频与联合装载
 on:
   push:
-    branches: [port/houji-7.3-kgsl-devfreq]
+    branches: [port/houji-7.3-kgsl-cooling]
     paths: ['houji-7.3/**', 'houji-7.3-sde/**', '.github/workflows/houji-vendor-ci.yml']
 permissions:
   contents: read
