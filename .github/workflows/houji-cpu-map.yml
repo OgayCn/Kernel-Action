@@ -1,0 +1,54 @@
+name: 小米 14 / 7.3.6 核对四簇 CPU 拓扑
+on:
+  push:
+    branches: [port/houji-7.3-cpu-map]
+    paths: ['houji-7.3/dts/**', 'houji-7.3/ci/test-cpu-map.py', '.github/workflows/houji-cpu-map.yml']
+permissions:
+  contents: read
+jobs:
+  topology:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - name: 准备固定版本的 Google 7.3.6 与小米公开面板源码
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu bison flex libssl-dev device-tree-compiler
+          bash houji-7.3/ci/source.sh "$RUNNER_TEMP/k"
+          bash houji-7.3-sde/dts/fetch.sh "$RUNNER_TEMP/k/arch/arm64/boot/dts/qcom/sde"
+      - name: 分别编译并比较六种板级设备树
+        run: |
+          set -euo pipefail
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          k="$RUNNER_TEMP/k"
+          q="$k/arch/arm64/boot/dts/qcom"
+          b=sm8650-xiaomi-houji
+          helper=houji-7.3-sde/dts/n3-rgb.py
+          cp houji-7.3-sde/dts/"$b"-{sde.dts,sde.dtsi,kgsl-sde.dts} "$q/"
+          for v in sde kgsl-sde sde-rgb kgsl-sde-rgb; do
+            printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$b-$v.dtb" >> "$q/Makefile"
+          done
+          make -s -C "$k" defconfig
+          for pass in before after; do
+            cp "houji-7.3/dts/$b.dts" "$q/"
+            if [ "$pass" = before ]; then
+              sed -i '/^#include "houji-cpu-map.dtsi"$/d' "$q/$b.dts"
+            fi
+            make -s -C "$k" -j"$(nproc)" DTC_FLAGS=-@ qcom/"$b"{,-kgsl,-sde,-kgsl-sde}.dtb
+            for v in sde kgsl-sde; do
+              python3 -E "$helper" generate "$q/$b-$v.dtb" "$q/$b-$v-rgb.dts" --variant "$v"
+            done
+            make -s -C "$k" -j"$(nproc)" DTC_FLAGS=-@ qcom/"$b"-{sde,kgsl-sde}-rgb.dtb
+            for v in sde kgsl-sde; do
+              python3 -E "$helper" check "$q/$b-$v.dtb" "$q/$b-$v-rgb.dtb" --variant "$v"
+            done
+            mkdir "$RUNNER_TEMP/$pass"
+            cp "$q/$b"{,-kgsl,-sde,-kgsl-sde,-sde-rgb,-kgsl-sde-rgb}.dtb "$RUNNER_TEMP/$pass/"
+          done
+          for old in "$RUNNER_TEMP/before/"*.dtb; do
+            echo "$(basename "$old")"
+            python3 -B houji-7.3/ci/test-cpu-map.py "$old" "$RUNNER_TEMP/after/$(basename "$old")"
+          done

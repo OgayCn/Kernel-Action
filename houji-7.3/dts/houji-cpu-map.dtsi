@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Houji's four CPU groups in logical CPU order. The hardware frequency
+ * domain IDs are 0, 3, 1, 2 respectively. They are not cluster indices.
+ * Leave each CPU's clocks, cache links, power domains and OPP data alone.
+ */
+/delete-node/ &{/cpus/cpu-map};
+
+&{/cpus} {
+	cpu-map {
+		cluster0 {
+			core0 { cpu = <&cpu0>; };
+			core1 { cpu = <&cpu1>; };
+		};
+		cluster1 {
+			core0 { cpu = <&cpu2>; };
+			core1 { cpu = <&cpu3>; };
+			core2 { cpu = <&cpu4>; };
+		};
+		cluster2 {
+			core0 { cpu = <&cpu5>; };
+			core1 { cpu = <&cpu6>; };
+		};
+		cluster3 {
+			core0 { cpu = <&cpu7>; };
+		};
+	};
+};
