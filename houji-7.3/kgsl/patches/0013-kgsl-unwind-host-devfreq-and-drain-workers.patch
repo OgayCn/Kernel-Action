@@ -1,0 +1,216 @@
+Subject: [PATCH] kgsl: unwind host devfreq setup and drain both workers before removal
+
+Keep the notifier and PM work unpublished during probe. Unwind each
+successful allocation if the next registration fails. Quiesce producers
+under the device mutex at unbind, then drain queued work without holding
+that mutex. Both workers can still use the bus device while draining.
+Keep governor selection and power levels unchanged.
+
+Origin: houji android18-7.3-lts, host DCVS
+---
+diff --git a/kgsl_pwrscale.h b/kgsl_pwrscale.h
+--- a/kgsl_pwrscale.h
++++ b/kgsl_pwrscale.h
+@@ -71,6 +71,10 @@
+ 	struct devfreq *bus_devfreq;
+ 	/** @devfreq_enabled: Whether or not devfreq is enabled */
+ 	bool devfreq_enabled;
++	/** @devfreq_ready: Work items can accept new requests */
++	bool devfreq_ready;
++	/** @devfreq_link: This binding owns the devfreq sysfs link */
++	bool devfreq_link;
+ };
+ 
+ /**
+diff --git a/adreno.c b/adreno.c
+--- a/adreno.c
++++ b/adreno.c
+@@ -1771,6 +1771,11 @@
+ 	if (!IS_ERR_OR_NULL(adreno_dev->gpumv_llc_slice))
+ 		llcc_slice_putd(adreno_dev->gpumv_llc_slice);
+ 
++	/* Stop host DCVS producers before draining work that takes this mutex. */
++	kgsl_mutex_lock(&device->mutex);
++	device->pwrscale.devfreq_ready = false;
++	device->pwrscale.enabled = false;
++	kgsl_mutex_unlock(&device->mutex);
+ 	kgsl_pwrscale_close(device);
+ 
+ 	if (adreno_dev->dispatch_ops && adreno_dev->dispatch_ops->close)
+diff --git a/kgsl_pwrscale.c b/kgsl_pwrscale.c
+--- a/kgsl_pwrscale.c
++++ b/kgsl_pwrscale.c
+@@ -172,7 +172,7 @@
+ 	if (WARN_ON(!kgsl_mutex_is_locked(&device->mutex)))
+ 		return;
+ 
+-	if (device->pwrscale.devfreqptr)
++	if (device->pwrscale.devfreq_ready)
+ 		queue_work(device->pwrscale.devfreq_wq,
+ 			&device->pwrscale.devfreq_suspend_ws);
+ 	device->pwrscale.enabled = false;
+@@ -192,7 +192,7 @@
+ 	if (WARN_ON(!kgsl_mutex_is_locked(&device->mutex)))
+ 		return;
+ 
+-	if (device->pwrscale.devfreqptr) {
++	if (device->pwrscale.devfreq_ready) {
+ 		queue_work(device->pwrscale.devfreq_wq,
+ 			&device->pwrscale.devfreq_resume_ws);
+ 		device->pwrscale.enabled = true;
+@@ -718,6 +718,8 @@
+ 	struct msm_adreno_extended_profile *gpu_profile;
+ 	int i, ret;
+ 
++	pwrscale->enabled = false;
++	pwrscale->devfreq_ready = false;
+ 	/* Set default bus control to true on all targets */
+ 	pwr->bus_control = true;
+ 	gpu_profile = &pwrscale->gpu_profile;
+@@ -779,7 +781,6 @@
+ 	pwrscale->devfreq_wq = create_freezable_workqueue("kgsl_devfreq_wq");
+ 	if (!pwrscale->devfreq_wq) {
+ 		dev_err(device->dev, "Failed to allocate kgsl devfreq workqueue\n");
+-		device->pwrscale.enabled = false;
+ 		return;
+ 	}
+ 
+@@ -787,35 +788,33 @@
+ 	if (IS_ERR(pwrscale->devfreq_notify_worker)) {
+ 		ret = PTR_ERR(pwrscale->devfreq_notify_worker);
+ 		dev_err(device->dev, "Failed to create devfreq notify worker ret: %d\n", ret);
+-		return;
++		pwrscale->devfreq_notify_worker = NULL;
++		goto destroy_wq;
+ 	}
+ 
+ 	ret = msm_adreno_tz_init();
+ 	if (ret) {
+ 		dev_err(device->dev, "Failed to add adreno tz governor: %d\n", ret);
+-		device->pwrscale.enabled = false;
+-		return;
++		goto destroy_worker;
+ 	}
+ 
+ 	devfreq = devfreq_add_device(&pdev->dev, &gpu_profile->profile,
+ 			governor, &adreno_tz_data);
+ 	if (IS_ERR_OR_NULL(devfreq)) {
+-		device->pwrscale.enabled = false;
+-		ret = PTR_ERR(devfreq);
++		ret = devfreq ? PTR_ERR(devfreq) : -ENODEV;
+ 		msm_adreno_tz_exit();
+ 		dev_err(device->dev, "Failed to add devfreq device for %s governor: %d\n",
+ 			governor, ret);
+-		return;
+-	}
+-
+-	pwrscale->enabled = true;
+-	pwrscale->devfreqptr = devfreq;
++		goto destroy_worker;
++	}
+ 
+ 	if (adreno_tz_data.bus.num)
+ 		pwrscale_busmon_create(device, pdev, pwrscale->freq_table);
+ 
+-	WARN_ON(sysfs_create_link(&device->dev->kobj,
+-			&devfreq->dev.kobj, "devfreq"));
++	ret = sysfs_create_link(&device->dev->kobj, &devfreq->dev.kobj, "devfreq");
++	pwrscale->devfreq_link = !ret;
++	if (ret)
++		dev_warn(device->dev, "Failed to link devfreq: %d\n", ret);
+ 
+ 	INIT_WORK(&pwrscale->devfreq_suspend_ws, do_devfreq_suspend);
+ 	INIT_WORK(&pwrscale->devfreq_resume_ws, do_devfreq_resume);
+@@ -823,6 +822,17 @@
+ 	sched_set_fifo(pwrscale->devfreq_notify_worker->task);
+ 	pwrscale->next_governor_call = ktime_add_us(ktime_get(),
+ 			KGSL_GOVERNOR_CALL_INTERVAL);
++	pwrscale->devfreqptr = devfreq;
++	pwrscale->devfreq_ready = true;
++	pwrscale->enabled = true;
++	return;
++
++destroy_worker:
++	kthread_destroy_worker(pwrscale->devfreq_notify_worker);
++	pwrscale->devfreq_notify_worker = NULL;
++destroy_wq:
++	destroy_workqueue(pwrscale->devfreq_wq);
++	pwrscale->devfreq_wq = NULL;
+ }
+ 
+ void kgsl_pwrscale_init(struct kgsl_device *device, struct platform_device *pdev)
+@@ -839,11 +849,26 @@
+  */
+ static void kgsl_pwrscale_tz_close(struct kgsl_device *device)
+ {
+-	struct kgsl_pwrscale *pwrscale;
+-	struct kgsl_pwrctrl *pwr;
+-
+-	pwr = &device->pwrctrl;
+-	pwrscale = &device->pwrscale;
++	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
++
++	if (!pwrscale->devfreqptr)
++		return;
++
++	/* The debugfs DCVS switch already holds the device mutex. */
++	if (pwrscale->devfreq_ready) {
++		pwrscale->devfreq_ready = false;
++		pwrscale->enabled = false;
++	}
++
++	kthread_destroy_worker(pwrscale->devfreq_notify_worker);
++	pwrscale->devfreq_notify_worker = NULL;
++	destroy_workqueue(pwrscale->devfreq_wq);
++	pwrscale->devfreq_wq = NULL;
++
++	if (pwrscale->devfreq_link) {
++		sysfs_remove_link(&device->dev->kobj, "devfreq");
++		pwrscale->devfreq_link = false;
++	}
+ 
+ 	if (pwrscale->bus_devfreq) {
+ 		devfreq_remove_device(pwrscale->bus_devfreq);
+@@ -854,20 +879,8 @@
+ 		memset(&pwrscale->busmondev, 0, sizeof(pwrscale->busmondev));
+ 	}
+ 
+-	if (!pwrscale->devfreqptr)
+-		return;
+-
+-	if (!IS_ERR_OR_NULL(pwrscale->devfreq_notify_worker))
+-		kthread_destroy_worker(pwrscale->devfreq_notify_worker);
+-
+-	if (pwrscale->devfreq_wq) {
+-		flush_workqueue(pwrscale->devfreq_wq);
+-		destroy_workqueue(pwrscale->devfreq_wq);
+-		pwrscale->devfreq_wq = NULL;
+-	}
+-
+-	devfreq_remove_device(device->pwrscale.devfreqptr);
+-	device->pwrscale.devfreqptr = NULL;
++	devfreq_remove_device(pwrscale->devfreqptr);
++	pwrscale->devfreqptr = NULL;
+ 	msm_adreno_tz_exit();
+ }
+ 
+@@ -906,7 +919,8 @@
+ 			struct kgsl_pwrscale, devfreq_suspend_ws);
+ 
+ 	devfreq_suspend_device(pwrscale->devfreqptr);
+-	devfreq_suspend_device(pwrscale->bus_devfreq);
++	if (pwrscale->bus_devfreq)
++		devfreq_suspend_device(pwrscale->bus_devfreq);
+ }
+ 
+ static void do_devfreq_resume(struct work_struct *work)
+@@ -915,7 +929,8 @@
+ 			struct kgsl_pwrscale, devfreq_resume_ws);
+ 
+ 	devfreq_resume_device(pwrscale->devfreqptr);
+-	devfreq_resume_device(pwrscale->bus_devfreq);
++	if (pwrscale->bus_devfreq)
++		devfreq_resume_device(pwrscale->bus_devfreq);
+ }
+ 
+ static void do_devfreq_notify(struct kthread_work *work)

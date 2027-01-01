@@ -10,3 +10,4 @@
 0010-kgsl-make-unmapping-and-buffer-import-safe-on-7.3.patch
 0011-kgsl-DEBUG-log-the-GPU-start-steps.patch
 0012-kgsl-mark-first-client-and-bringup.patch
+0013-kgsl-unwind-host-devfreq-and-drain-workers.patch
