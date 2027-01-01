@@ -2,7 +2,7 @@ name: 小米 14 / 首阶段快速回放
 # 只复用已经编译成功的上游内核进行离线验证。这里不打包、不上传产物。
 on:
   push:
-    branches: ['port/houji-7.3-android-display']
+    branches: ['port/houji-7.3-android-display', 'port/houji-7.3-module-boot']
     paths: ['houji-7.3-sde/native/**', '.github/workflows/houji-native-replay.yml']
 permissions:
   actions: read
@@ -11,7 +11,24 @@ concurrency:
   group: houji-native-replay-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  listed:
+    name: Android 17 真实加载器与 ARM64 模块依赖
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm g++-aarch64-linux-gnu libc6-dev-arm64-cross zstd
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53017112337
+          pattern: 'houji-{kernel,initramfs}'
+          merge-multiple: true
+          path: in
+      - run: bash houji-7.3-sde/native/ci.sh in listed
   replay:
+    if: github.ref_name == 'port/houji-7.3-android-display'
     name: ARM64 原厂 init 前的准备与停止
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -29,6 +46,7 @@ jobs:
           path: in
       - run: bash houji-7.3-sde/native/ci.sh in replay
   graphics:
+    if: github.ref_name == 'port/houji-7.3-android-display'
     name: 交接、早期注册与只读观测
     runs-on: ubuntu-24.04
     timeout-minutes: 15

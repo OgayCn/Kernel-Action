@@ -90,7 +90,15 @@ python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
 - `test-closure.py` 在相同的 25 项文件和权限下核对 BusyBox 子命令、设备识别失败和状态盘。联合用例使用一次性 GPT 盘及 QEMU PCI UFS，运行真实 PID 1 和存储脚本，模拟按键与屏幕。测试接收程序重新挂载 sysfs、proc 和空的 /dev，检查两个临时范围的读回，再实际加载 zsmalloc 和 zram。另测显卡失败、关闭临时盘、分区重名、总线错误及短读，要求停止并读回失败报告。所有带盘用例都比较前后整盘摘要。未运行手机的 init 或厂商程序。
 - `fragment.py` 只组合开源的普通启动部分。原有 init、挂载表、启动参数、专有文件和测试夹具不属于此片段。单独使用不能引导系统。全量任务还会拒绝带历史调试开关的内核。
 
-快速任务复用固定构建编号的内核与 BusyBox。它不会发布任何产物。输入过期时，需更新快速任务中的两处版本引用并重新核对归档。
+快速任务复用固定构建编号的内核与 BusyBox。它不会发布任何产物。输入过期时，需更新快速任务中的全部构建号并重新核对归档。
+
+### Android 17 模块装载
+
+`ci.sh in listed` 从 [AOSP android17-release 固定修订](https://android.googlesource.com/platform/system/core/+/545d2487e38192a2ce25040897ced877cf6b4f53/libmodprobe/) 下载九份源文件并核对各自的 SHA-256。在无网络 ARM64 客体里实际运行其配置文件解析、依赖解析、`LoadListedModules(true)` 和 `finit_module`。测试程序只接受该版本系列的 QEMU virt，并且不接受外部选项处理器。Linux 静态构建的基础文件、字符串、日志和错误类型由 `aosp/guest-base.h` 提供。全部额外文件只在测试客体中出现。
+
+使用 4 KiB 页和按完整 release 匹配的目录，对应 [first_stage_init.cpp](https://android.googlesource.com/platform/system/core/+/545d2487e38192a2ce25040897ced877cf6b4f53/init/first_stage_init.cpp) 的普通启动严格装载路径。联合回放先通过虚拟 UFS 和图形交接，再由接收程序调用装载器。十个单独的客体核对顺序、重复、传递依赖、文件缺失、索引缺失、空清单、过滤与路径错误。逐案检查库返回值、插入计数和 sysfs 实物。空清单可以成功返回且一件也没加载。
+
+此处没有运行完整 Android init、并行回退路径、厂商 modprobe 脚本或服务。测试只加载当次开源编译的 zsmalloc 和 zram。
 
 ```sh
 bash houji-7.3-sde/native/ci.sh in replay

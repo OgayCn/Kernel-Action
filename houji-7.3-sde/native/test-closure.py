@@ -95,10 +95,14 @@ for n in 1 2; do
     dd if="/dev/test$n" bs=4096 count=1 status=none | cmp -s - /fixtures/zero
 done
 echo FRESH_DEV_MASKS_OK
-base=/lib/modules/$(uname -r)
-while IFS= read -r name; do
-    insmod "$base/$name"
-done < "$base/modules.load"
+if [ -x /fixture-listed ]; then
+    /fixture-listed
+else
+    base=/lib/modules/$(uname -r)
+    while IFS= read -r name; do
+        insmod "$base/$name"
+    done < "$base/modules.load"
+fi
 [ -d /sys/module/zsmalloc ] && [ -d /sys/module/zram ] && [ -e /sys/block/zram0/dev ] || exit 1
 echo FRESH_DEV_MODULES_OK
 """
@@ -161,10 +165,14 @@ def joint(args, files, mode):
         entries["houji/prepare.sh"] = script.replace(call, call + confirm)
     assert not any(key.startswith(("bin/", "system/bin/", "usr/bin/")) for key in entries)
     assert set(executables) == set(fragment["executables"]) | {"init", "houji/test-volume"}
+    if getattr(args, "client", None):
+        entries["fixture-listed"] = args.client
+        executables = (*executables, "fixture-listed")
     return start["add_bootconfig"](common["archive"](entries, executables=executables), "normal")
 
 
-def run(args, name, rd, expected, *, hold=False, entry="/houji/start", disk=None):
+def run(args, name, rd, expected, *, hold=False, entry="/houji/start", disk=None, observed_prefix=None,
+        missing=None):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         (path / "rd").write_bytes(rd)
@@ -203,11 +211,18 @@ def run(args, name, rd, expected, *, hold=False, entry="/houji/start", disk=None
             if disk not in ("normal", "gpu"):
                 assert not re.search("HOUJI-NATIVE: (protected|display-registered|gpu-registered|ready)", log), name
     assert hold or p.returncode == 0, (name, log[-1000:])
+    if missing:
+        # Negative libmodprobe controls must identify exactly the expected path.
+        diagnostic = "No such file or directory module " + Path(missing).stem + " can't be loaded; can't access " + missing
+        assert log.splitlines().count(diagnostic) == 1, (name, log[-1000:])
+        log = log.replace(diagnostic, "")
     assert not re.search(r'Kernel panic|WARNING:|BUG:|Oops:|not found|No such file|CLOSURE_FAIL|Unknown symbol|disagrees about version', log), (name, log[-1000:])
     assert ("STUB_INIT_OK" in log) == ("STUB_INIT_OK" in expected), (name, log[-1000:])
     if hold:
         assert "HOUJI-NATIVE: handoff" not in log, (name, log[-1000:])
-    assert [line for line in log.splitlines() if line in expected] == expected, (name, log[-1000:])
+    markers = [line for line in log.splitlines() if line in expected or
+               (observed_prefix and line.startswith(observed_prefix))]
+    assert markers == expected, (name, log[-1000:])
     print("PASS", name, flush=True)
 
 

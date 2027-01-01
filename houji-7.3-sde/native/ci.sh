@@ -6,7 +6,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 inputs=$(realpath "$1")
 mode=$2
-case "$mode" in replay|full) ;; *) exit 2;; esac
+case "$mode" in replay|full|listed) ;; *) exit 2;; esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for tool in start volume test-volume; do
@@ -18,6 +18,12 @@ tar --zstd -xf "$inputs/modules.tar.zst" -C "$tmp/modules"
 base=(--kernel "$inputs/Image" --ramdisk "$inputs/initramfs.cpio.gz")
 apps=(--starter "$tmp/start" --volume "$tmp/volume")
 files=("${base[@]}" "${apps[@]}" --module-tree "$tmp/modules")
+if [ "$mode" = listed ]; then
+  python3 -B "$here/aosp/build.py" "$tmp/listed"
+  python3 -B "$here/test-listed.py" "${files[@]}" --test-volume "$tmp/test-volume" \
+    --dtb "$inputs/ci-only/native-rgb.dtb" --client "$tmp/listed"
+  exit 0
+fi
 python3 -B "$here/test-fragment.py" "${files[@]}"
 python3 -B "$here/test-closure.py" "${files[@]}" --test-volume "$tmp/test-volume" --dtb "$inputs/ci-only/native-rgb.dtb"
 python3 -B "$here/test-report.py" "${base[@]}"

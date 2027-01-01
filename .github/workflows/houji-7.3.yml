@@ -170,6 +170,18 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with: { name: wp-test, path: 'wp-test-*.log', retention-days: 14 }
+  listed:
+    name: Android 17 真实加载器与 ARM64 模块依赖
+    needs: [kernel, initramfs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm g++-aarch64-linux-gnu libc6-dev-arm64-cross zstd
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'houji-*', merge-multiple: true, path: in }
+      - run: bash houji-7.3-sde/native/ci.sh in listed
   native:
     name: 启动入口、原厂 init 前的交接与失败停止
     needs: [kernel, initramfs]
