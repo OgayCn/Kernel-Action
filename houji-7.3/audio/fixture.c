@@ -52,7 +52,12 @@ static const struct snd_soc_component_driver graph = {
 	.name = "ci-apm", .probe = graph_probe, .remove = graph_remove,
 	.remove_order = SND_SOC_COMP_ORDER_LAST,
 };
-static const struct snd_soc_component_driver fe = { .name = "ci-no-dma" };
+/* Match q6apm_fe_dai_component's PCM numbering and removal order. */
+static const struct snd_soc_component_driver fe = {
+	.name = "ci-no-dma",
+	.use_dai_pcm_id = true,
+	.remove_order = SND_SOC_COMP_ORDER_EARLY,
+};
 static const struct snd_soc_component_driver codec = { .name = "ci-no-amp" };
 static struct snd_soc_dai_driver endpoints[] = {
 	{
@@ -127,4 +132,5 @@ static struct platform_driver ci_driver = {
 	.driver = { .name = "houji-ci", .of_match_table = ci_match },
 };
 module_platform_driver(ci_driver);
+MODULE_DESCRIPTION("Disposable ARM64 virt test for AudioReach graph binding");
 MODULE_LICENSE("GPL");

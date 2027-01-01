@@ -16,6 +16,10 @@ fetch() {
 fetch board https://github.com/yoni13/armada-houji "$ARMADA_COMMIT"
 fetch macros https://git.codelinaro.org/linaro/qcomlt/audioreach-topology.git "$AUDIOREACH_COMMIT"
 git -C macros checkout -q FETCH_HEAD -- audioreach util
+# DAPM prefixes the mixer label with the widget name. Keep the complete
+# control name below ALSA's 44-byte limit including NUL. Update both routes.
+sed -i 's/NAME_PREFIX\.vol_ctrl\$/NAME_PREFIX.vol$/g' \
+    macros/audioreach/{module_vol_ctrl,subgraph-stream-vol-playback}.m4
 for file in Xiaomi-14.m4 module_tdm.m4 subgraph-device-tdm-playback.m4 build-topology.py; do
     git -C board show "FETCH_HEAD:ports/houji/audio/$file" > "$file"
 done

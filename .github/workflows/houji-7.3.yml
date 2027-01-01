@@ -132,10 +132,12 @@ jobs:
           T=$(mktemp -d)
           K="$RUNNER_TEMP/k"
           H=houji-7.3/audio
+          python3 -B "$H/test-replay.py"
           bash "$H/build.sh" "$T/firmware"
           cp "$H/fixture.c" "$T/"
           printf '%s\n' 'obj-m := fixture.o' 'ccflags-y := -I$(srctree)/sound/soc/qcom/qdsp6' > "$T/Makefile"
           make -s -C "$K" ARCH=arm64 LLVM=1 M="$T" modules
+          make -s -C "$K" ARCH=arm64 LLVM=1 M="$T" INSTALL_MOD_PATH="$T/installed" INSTALL_MOD_STRIP=1 modules_install
           aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s "$H/client.c" -o "$T/client"
           python3 -B "$H/replay.py" out "$RUNNER_TEMP/m" "$T/firmware" "$T"
   qemu:

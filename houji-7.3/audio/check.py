@@ -85,7 +85,7 @@ def board(tree, modules, release):
 
 # Actual directed paths. Tuples in the middle are (mixer, control).
 PLAY = ["stream0.wrsh_ep1", "stream0.pcm_decoder1", "stream0.pcm_converter1",
-        "stream0.vol_ctrl0", "stream0.mfc1", "stream0.logger1",
+        "stream0.vol0", "stream0.mfc1", "stream0.logger1",
         ("SECONDARY_TDM_RX_0 Audio Mixer", "MultiMedia1"), "device40.logger1",
         "device40.tdm_rx1", "Secondary TDM0 Playback"]
 CAPTURE = ["TX_CODEC_DMA_TX_3 Capture", "device120.codec_dma_tx1", "device120.logger1",
@@ -160,7 +160,7 @@ def topology(data, common):
             raise ValueError(f"unknown block type {kind}")
     require(sorted(pcms) == sorted(PCMS), "PCM pair")
     require(manifest == (112, len(controls), len(streams), len(routes), 2, 0, 0), "counts")
-    expected, names, mixers = [], set(), [("stream0.vol_ctrl0", "MultiMedia1 Playback Volume")]
+    expected, names, mixers = [], set(), [("stream0.vol0", "MultiMedia1 Playback Volume")]
     for chain in (PLAY, CAPTURE):
         prev = None
         for item in chain:
@@ -173,6 +173,7 @@ def topology(data, common):
             if prev:
                 expected.append((name, control, prev))
             prev = name
+    require(all(len(f"{w} {c}".encode()) < 44 for w, c in controls), "DAPM name truncation")
     require(sorted(controls) == sorted(mixers) and sorted(routes) == sorted(expected), "DAPM routes")
     # libatopology knows only the graph. The two external DAI widgets come
     # from the kernel's q6dsp_audio_ports_set_config() table at probe time.

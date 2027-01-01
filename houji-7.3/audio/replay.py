@@ -15,6 +15,24 @@ check = runpy.run_path(str(HERE / "check.py"))
 verify = runpy.run_path(str(HERE.parent / "ci/check-modules.py"))["verify"]
 
 
+def validate(log):
+    # printk and the userspace console have independent queues. Preserve
+    # ordering within each, including both teardown events and both PCMs.
+    kernel = ["CI_GRAPH graphs=4 subgraphs=4 containers=4 modules=15",
+              "CI_GRAPH card instantiated=1", "CI_GRAPH removed"]
+    user = ["AUDIO_PCM registered"] * 2 + ["AUDIO_OK"]
+    pcm = ["00-00: MultiMedia1 Playback (*) :  : playback 1",
+           "00-02: MultiMedia3 Capture (*) :  : capture 1"]
+    if (re.findall(r"CI_GRAPH .*", log) != kernel * 2 or
+            re.findall(r"^AUDIO_.*", log, re.M) != user or
+            re.findall(r"^\d+-\d+: .*", log, re.M) != pcm * 2 or
+            "reboot: Power down" not in log or
+            re.search(r"Kernel panic|WARNING:|BUG:|Oops:|Unknown symbol|AUDIO_FAIL|"
+                      r"ASoC:.*(?:fail|error|not found)|not a valid token|not yet supported|"
+                      r"ALSA: Control name .* truncated|module verification failed", log, re.I)):
+        raise ValueError(log[-4000:])
+
+
 def run(build, modules, firmware, tests):
     check["main"](build, modules, firmware)
     release = (build / "release.txt").read_bytes().strip()
@@ -27,7 +45,7 @@ def run(build, modules, firmware, tests):
              "lib/firmware/" + check["GRAPH"]: (firmware / check["GRAPH"]).read_bytes()}
     for name in ("apr", "snd-q6dsp-common", "snd-q6apm", "q6apm-lpass-dais",
                  "snd-soc-qcom-common", "fixture"):
-        path, = (tests if name == "fixture" else modules).rglob(name + ".ko")
+        path, = (tests / "installed" if name == "fixture" else modules).rglob(name + ".ko")
         verify(path, release, exports)
         files[path.name] = path.read_bytes()
     with tempfile.TemporaryDirectory() as tmp:
@@ -47,13 +65,9 @@ def run(build, modules, firmware, tests):
         log = proc.stdout.decode(errors="replace").replace("\r", "")
         lines = [x for x in log.splitlines() if re.search(r"CI_GRAPH|AUDIO_|MultiMedia|ASoC:|audio-test", x)]
         print(*lines, sep="\n")
-        expected = ["CI_GRAPH graphs=4 subgraphs=4 containers=4 modules=15",
-                    "CI_GRAPH card instantiated=1", "AUDIO_PCM registered", "CI_GRAPH removed"]
-        markers = re.findall(r"(?:CI_GRAPH |AUDIO_).*", log)
-        if (proc.returncode or markers != expected * 2 + ["AUDIO_OK"] or
-                re.search(r"Kernel panic|WARNING:|BUG:|Oops:|Unknown symbol|AUDIO_FAIL|"
-                          r"ASoC:.*(?:fail|error|not found)|not a valid token|not yet supported", log, re.I)):
+        if proc.returncode:
             raise RuntimeError(log[-4000:])
+        validate(log)
         print("PASS ARM64 ASoC registration, removal, rebind and second removal without streaming")
 
 
