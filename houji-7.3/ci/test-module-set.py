@@ -16,7 +16,7 @@ deps = {"bus": [], "core": ["bus"], "test-wifi": ["core", "bus"], "other": []}
 staged = ["bus", "core", "test-wifi"]
 
 
-def fake_imports(path, release, exports, *, verbose):
+def fake_imports(path, release, exports, *, verbose, providers):
     return modules[path.stem]
 
 
@@ -54,6 +54,17 @@ def run(fault):
             replace(dep, row, ko("test-wifi") + ": " + ko("core"))
         elif fault == "provider":
             replace(dep, row, ko("test-wifi") + ": " + ko("bus"))
+        elif fault == "extra":
+            replace(dep, ko("other") + ":", ko("other") + ": " + ko("bus"))
+        elif fault == "extra in both":
+            make_tree(small, modules)
+            for tree in (root, small):
+                replace(tree/"modules.dep", row, row + " " + ko("other"))
+        elif fault == "unused collision":
+            for name in ("extra-bus", "extra_bus"):
+                (root/ko(name)).write_bytes(b"extra")
+                dep.write_text(dep.read_text() + ko(name) + ":\n")
+                order.write_text(order.read_text() + ko(name) + "\n")
         elif fault == "absent":
             replace(dep, row, row + " " + ko("absent"))
         elif fault == "duplicate":
@@ -91,7 +102,8 @@ def run(fault):
 
 validate_set.__globals__["verify"] = fake_imports
 run(None)
-faults = ["transitive", "provider", "absent", "duplicate", "duplicate dependency", "cycle",
+faults = ["transitive", "provider", "extra", "extra in both", "unused collision",
+          "absent", "duplicate", "duplicate dependency", "cycle",
           "self", "missing", "order", "unexpected", "omitted", "copy", "different", "typo", "ambiguous"]
 for fault in faults:
     try:
@@ -100,3 +112,19 @@ for fault in faults:
         continue
     raise AssertionError(fault)
 print(f"PASS module set, normalized names and {len(faults)} rejection cases")
+
+metadata = check["modinfo"]
+good = [b"name=test_wifi", b"depends=core-bus"]
+direct = {ko("core_bus")}
+metadata(ko("test-wifi"), good, direct)
+metadata(ko("test-wifi"), [good[0], b"depends="], set())
+cases = [good[:1], good[1:], good + good[:1], good + good[1:], [b"name=other", good[1]],
+         [good[0], b"depends="], [good[0], b"depends=core_bus,core-bus"],
+         [good[0], b"depends=wrong"], [good[0], b"depends=core_bus,other"]]
+for case in cases:
+    try:
+        metadata(ko("test-wifi"), case, direct)
+    except ValueError:
+        continue
+    raise AssertionError(case)
+print(f"PASS modinfo names and direct providers, {len(cases)} rejection cases")

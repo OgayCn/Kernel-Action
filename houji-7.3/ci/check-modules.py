@@ -33,7 +33,21 @@ def sections(data):
     return result
 
 
-def verify(path, release, exports, *, verbose=True):
+def canonical(path):
+    return Path(path).stem.replace("-", "_")
+
+
+def modinfo(path, info, direct):
+    names = [s[5:].decode("ascii") for s in info if s.startswith(b"name=")]
+    deps = [s[8:].decode("ascii") for s in info if s.startswith(b"depends=")]
+    if names != [canonical(path)] or len(deps) != 1:
+        raise ValueError(f"{path}: missing, duplicate or inconsistent module metadata")
+    declared = [s.replace("-", "_") for s in deps[0].split(",")] if deps[0] else []
+    if len(declared) != len(direct) or set(declared) != set(map(canonical, direct)):
+        raise ValueError(f"{path}: modinfo dependencies disagree with versioned imports")
+
+
+def verify(path, release, exports, *, verbose=True, providers=None):
     sec = sections(path.read_bytes())
     info = sec[b".modinfo"].split(b"\0")
     vermagic = [s.split(b"=", 1)[1].split() for s in info if s.startswith(b"vermagic=")]
@@ -51,10 +65,16 @@ def verify(path, release, exports, *, verbose=True):
     missing = [key.decode() for key, crc in extended.items() if exports.get(key) != crc]
     if missing:
         raise ValueError(f"{path.name}: {len(missing)} missing or incompatible imports, first {missing[:5]}")
+    if providers is not None:
+        modinfo(path, info, direct_providers(extended, providers))
     scm = next((s.decode() for s in info if s.startswith(b"scmversion=")), "no scmversion")
     if verbose:
         print(f"{path.name}: {len(extended)} imports match {release.decode()}, {scm}")
     return extended
+
+
+def direct_providers(names, providers):
+    return {f"kernel/{providers[key]}.ko" for key in names if providers[key] != "vmlinux"}
 
 
 def index(root, *, full):
@@ -68,6 +88,8 @@ def index(root, *, full):
     actual = {p.relative_to(root).as_posix() for p in root.rglob("*.ko") if p.is_file()}
     if not actual or set(deps) != actual:
         raise ValueError(f"files and modules.dep differ: {sorted(actual ^ set(deps))[:3]}")
+    if len(set(map(canonical, actual))) != len(actual):
+        raise ValueError("conflicting normalized module names")
     if full:
         order = (root / "modules.order").read_text().splitlines()
         if len(order) != len(actual) or set(order) != actual:
@@ -97,13 +119,24 @@ def validate_set(root, small, release, exports, providers, wanted):
     # Verify that each row also contains all recursively needed modules.
     deps = index(root, full=True)
     imports = 0
-    for module, closure in deps.items():
-        names = verify(root / module, release, exports, verbose=False)
+    direct = {}
+    for module in deps:
+        names = verify(root / module, release, exports, verbose=False, providers=providers)
         imports += len(names)
-        for symbol in names:
-            provider = providers[symbol]
-            if provider != "vmlinux" and f"kernel/{provider}.ko" not in closure:
-                raise ValueError(f"{module}: modules.dep omits {provider} for {symbol!r}")
+        direct[module] = direct_providers(names, providers)
+    # Reconstruct independently. An extra edge can pull an unrelated driver
+    # into both the archive index and the derived ramdisk without a CRC error.
+    for module, indexed in deps.items():
+        needed, todo = set(), list(direct[module])
+        while todo:
+            name = todo.pop()
+            if name not in direct or name == module:
+                raise ValueError(f"{module}: missing or circular provider {name}")
+            if name not in needed:
+                needed.add(name)
+                todo.extend(direct[name])
+        if indexed != needed:
+            raise ValueError(f"{module}: wrong dependency closure: {sorted(indexed ^ needed)[:5]}")
     subset = index(small, full=False)
     if wanted and set(subset) != selected(deps, wanted):
         raise ValueError("staged module set differs from the requested dependency closure")
@@ -111,7 +144,8 @@ def validate_set(root, small, release, exports, providers, wanted):
         if deps.get(module) != closure or (root / module).read_bytes() != (small / module).read_bytes():
             raise ValueError(f"{module}: ramdisk module or hard dependencies differ from archive")
     print(f"module archive: {len(deps)} modules, {imports} imports, "
-          f"{sum(map(len, deps.values()))} dependency entries, {len(subset)} staged")
+          f"{sum(map(len, deps.values()))} dependency entries, {len(subset)} staged, "
+          f"{sum(map(len, direct.values()))} direct dependencies")
 
 
 def main(folder, root=None, small=None, wanted=()):
@@ -125,7 +159,9 @@ def main(folder, root=None, small=None, wanted=()):
         providers[key] = provider.decode()
     release = (folder / "release.txt").read_bytes().strip()
     for module in ("msm_drm.ko", "msm_kgsl.ko"):
-        verify(folder / module, release, exports)
+        names = verify(folder / module, release, exports, providers=providers)
+        if direct_providers(names, providers):
+            raise ValueError(f"{module}: standalone driver needs additional modules")
     if root is not None and small is not None:
         if root.name != release.decode() or small.name != root.name:
             raise ValueError("module directory does not match kernel release")
