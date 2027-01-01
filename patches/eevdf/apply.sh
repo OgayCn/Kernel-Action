@@ -126,3 +126,16 @@ if [[ $variant == bore703-live ]]; then
     git diff --check -- include/linux/sched/task.h kernel/fork.c kernel/sched
     echo "BORE_VERSION=7.0.3 BORE_LIVE_SWITCH=1 EEVDF_DELAY_DEQUEUE=1"
 fi
+
+# v846 diagnostic experiment: inject the passive userspace interface probe.
+# This branch is only used for offline interface observation; the standard
+# scheduler series above must remain intact.
+if [[ $variant == bore703-live ]]; then
+    probe="$series/iface-probe/houji_iface_probe.c"
+    test -s "$probe"
+    cp -- "$probe" drivers/misc/houji_iface_probe.c
+    grep -Fq 'obj-y += houji_iface_probe.o' drivers/misc/Makefile || \
+        echo 'obj-y += houji_iface_probe.o' >> drivers/misc/Makefile
+    grep -Fq 'houji_iface_probe.o' drivers/misc/Makefile
+    echo "HOUJI_IFACE_PROBE=1"
+fi
