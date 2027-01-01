@@ -67,12 +67,13 @@ def run_guests(kernel, init, probe, modules, extra):
     tree = {"dev": None, "dev/console": (5, 1), "dev/kmsg": (1, 11), "sys": None, "proc": None,
             "lib": None, "lib/firmware": None, "lib/firmware/regulatory.db": regdb,
             "modules": None, "init": init.read_bytes()}
-    tree.update({f"modules/{name}.ko": data for name, data in modules.items()})
+    tree.update({f"modules/{name}.ko": data for name, data in modules.items()
+                 if not ("lookup" in extra and name in ("zram", "zsmalloc"))})
     assert not (tree.keys() & extra.keys())
     tree.update(extra)
     with tempfile.TemporaryDirectory() as td:
         ramdisk = Path(td) / "guest.gz"
-        ramdisk.write_bytes(archive(tree))
+        ramdisk.write_bytes(archive(tree, executables=("init", "lookup")))
         dtb = Path(td) / "virt.dtb"
         for cpu in ("max", "cortex-a76"):
             cmd = ["qemu-system-aarch64", "-no-user-config", "-nodefaults", "-display", "none",
@@ -88,6 +89,10 @@ def run_guests(kernel, init, probe, modules, extra):
             try:
                 assert result.returncode == 0
                 verify(log)
+                if "lookup" in extra:
+                    assert re.findall(r"HOUJI-LOOKUP: (\w+) loaded zsmalloc and zram", log) == [
+                        "automatic", "explicit"]
+                    print(cpu, "PASS Android 17 toolbox auto and explicit 4K module directory")
                 assert log.count("HOUJI-CAPS: evdev and service nodes OK") == binds
             except AssertionError:
                 print(log[-7000:])

@@ -4,6 +4,10 @@
 
 ## 检查内容
 
+本分支在 CONFIG_LOCALVERSION 中标明 -4k，与 ARM64_4K_PAGES 一致。与前一版 e37aa6d 的完整配置相比，只有该字段变动。由 Kbuild 重建内核和所有模块，禁止与旧版混用。此前基于旧版 release 的布局工具和归档仍与其各自版本配套。
+
+在 QEMU 内用 [Android 17 toolbox](https://android.googlesource.com/platform/system/core/+/545d2487e38192a2ce25040897ced877cf6b4f53/toolbox/modprobe.cpp#116) 与同版本 libmodprobe 检查自动查找和显式指定目录。仅提供一个以本次 kernel.release 命名的模块目录，内含 zram 及其依赖。测试客户端只在 4 KiB 页 ARM64 virt 上运行这两种固定调用。每次核对模块和设备出现，先卸载再测试下一种方式。未验证原厂 toolbox 二进制或 Android 的访问策略。
+
 1. 重建内核后核对配置、证书及导出表。新增的 houji_swr_set_wake 必须存在。其他导出表内容的摘要必须与已验证的 7.3.6 一致。
 2. 用同一次 Kbuild 生成的证书签名。统一运行 depmod。check.py 从 3 份 Module.symvers 构建符号索引，逐个读取 306 个模块的版本化导入和依赖声明，独立计算传递依赖，与安装目录的 modules.dep 对照。
 3. 两种 ARM64 虚拟机分别使用同一组 41 件模块。基础模块为 zsmalloc、zram 和 fastrpc。音频组另含其依赖 qcom_common。只有测试设备使用合成参数，未模拟 SPI 控制器或远端 DSP。

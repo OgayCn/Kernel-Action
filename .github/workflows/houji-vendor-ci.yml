@@ -53,7 +53,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
           grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
           sha256sum .config
-          echo '04b5ad498e18c9b90918f8a76d27a7ceaf3a9ddb34c2d121e33adb143ac55f96  .config' > "$RUNNER_TEMP/config.sha256"
+          echo '52167e8a234909fdeef19221086996e58f17531fff3576fa0a4a3bed57df752e  .config' > "$RUNNER_TEMP/config.sha256"
           sha256sum -c "$RUNNER_TEMP/config.sha256"
       - name: 准备固定版本的厂商源码
         run: |
@@ -153,6 +153,7 @@ jobs:
           T="$RUNNER_TEMP"
           H="$GITHUB_WORKSPACE/houji-7.3/touch-vendor"
           # Install cross libc only after the last Kbuild call.
-          sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross wireless-regdb device-tree-compiler
+          sudo apt-get install -y -qq qemu-system-arm g++-aarch64-linux-gnu libc6-dev-arm64-cross wireless-regdb device-tree-compiler
           aarch64-linux-gnu-gcc -DHOUJI_COMBINED -O2 -Wall -Werror -static -s "$H/vm-init.c" -o "$T/vm-init"
-          python3 -B houji-7.3/vendor-integration/check.py "$T/k" "$T/guest-only" "$T/vm-init" "$T/probe" "$T/touch"
+          python3 -B houji-7.3/vendor-integration/toolbox-loader.py houji-7.3-sde/native "$T/lookup"
+          python3 -B houji-7.3/vendor-integration/check.py "$T/k" "$T/guest-only" "$T/vm-init" "$T/probe" "$T/touch" "$T/lookup"

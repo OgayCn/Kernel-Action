@@ -327,8 +327,10 @@ int main(void)
 	CHECK(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL));
 	unsigned long start = taint();
 #ifdef HOUJI_COMBINED
-	module("zsmalloc", 1);
-	module("zram", 1);
+	android_lookup("automatic");
+	module("zram", 0);
+	module("zsmalloc", 0);
+	android_lookup("explicit");
 	module("fastrpc", 1);
 	base_ready();
 #endif

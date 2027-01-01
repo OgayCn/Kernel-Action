@@ -1,5 +1,28 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* QEMU PID 1. The platform has no phone buses or remote DSP. */
+#include <sys/wait.h>
+
+static void android_lookup(const char *mode)
+{
+	int status;
+	pid_t pid;
+
+	presence("/sys/module/zsmalloc", 0);
+	presence("/sys/module/zram", 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		execl("/lookup", "lookup", mode, (char *)NULL);
+		_exit(127);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	presence("/sys/module/zsmalloc", 1);
+	presence("/sys/module/zram", 1);
+	presence("/sys/block/zram0", 1);
+	dprintf(logfd, "<5>HOUJI-LOOKUP: %s loaded zsmalloc and zram\n", mode);
+}
+
 static void base_ready(void)
 {
 	presence("/sys/module/zsmalloc", 1);

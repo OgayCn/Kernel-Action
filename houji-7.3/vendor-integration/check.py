@@ -48,9 +48,20 @@ def validate(root, release, sources):
     return paths, closure
 
 
-def main(kernel, installed, init, audio_dir, touch_dir):
+def lookup_tree(release, modules, client):
+    base = "lib/modules/" + release
+    return {"lib/modules": None, base: None, "lookup": client,
+            base + "/zsmalloc.ko": modules["zsmalloc"], base + "/zram.ko": modules["zram"],
+            base + "/modules.load": b"zsmalloc.ko\nzram.ko\n",
+            base + "/modules.dep": (f"/{base}/zsmalloc.ko:\n"
+                                   f"/{base}/zram.ko: /{base}/zsmalloc.ko\n").encode(),
+            base + "/modules.alias": b"", base + "/modules.softdep": b"",
+            base + "/modules.blocklist": b""}
+
+
+def main(kernel, installed, init, audio_dir, touch_dir, client):
     release = (kernel / "include/config/kernel.release").read_bytes().strip()
-    assert release.startswith(b"7.3.6-android18-houji")
+    assert release.startswith(b"7.3.6-android18-houji-4k-")
     root = installed / "lib/modules" / release.decode()
     paths, closure = validate(root, release, [kernel, audio_dir, touch_dir])
     meta = json.loads((BASE / "audio-vendor/sources.json").read_text())
@@ -74,7 +85,9 @@ def main(kernel, installed, init, audio_dir, touch_dir):
     assert closure["synaptics_tcm2"] == closure["houji_vm_panel"] == {"xiaomi_touch"}
     assert all(closure[name] <= audio.keys() for name in audio)
     print("PASS common signer, 41 modules including one QEMU peer, no cross-group imports", flush=True)
-    TOUCH["run_guests"](kernel, init, touch_dir, combined, {"audio.order": "\n".join(audio) + "\n"})
+    extra = lookup_tree(release.decode(), combined, client.read_bytes())
+    extra["audio.order"] = "\n".join(audio) + "\n"
+    TOUCH["run_guests"](kernel, init, touch_dir, combined, extra)
 
 
 if __name__ == "__main__":
