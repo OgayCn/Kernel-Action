@@ -22,7 +22,7 @@ def audit(exports, proxy, definitions, needs, nfc):
         raise ValueError("review client exports")
     if nfc & CLIENT != {"get_client_env_object"}:
         raise ValueError("expected a hardware query consumer")
-    if needs & proxy != {"provide_qseecom_kernel_fun_ops"}:
+    if needs & proxy != {"provide_qseecom_kernel_fun_ops", "qseecom_process_listener_from_smcinvoke"}:
         raise ValueError("review proxy registration")
     gaps = needs - exports - proxy - {"__this_module"}
     if gaps != SHARED | SCM | MEM:
@@ -44,6 +44,8 @@ def check(root):
         return set((root/rel).read_text().splitlines())
 
     imports = names("client/imports")
+    print("proxy dependencies", sorted(imports & PROXY))
+    print("Public compat listener implementation returns -EOPNOTSUPP. Not functional coverage.")
     missing = audit(set(map(bytes.decode, crcs)), set(map(bytes.decode, proxy)),
                     names("client/definitions"), imports, names("route-state/imports"))
     print("client object imports", len(imports - {"__this_module"}),

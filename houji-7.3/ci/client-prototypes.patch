@@ -1,0 +1,52 @@
+--- a/smcinvoke/compat/smcinvoke.c
++++ b/smcinvoke/compat/smcinvoke.c
+@@ -40,4 +40,5 @@
+ #include "smcinvoke.h"
+ #include "smcinvoke_object.h"
++#include "smcinvoke_internal.h"
+ #include "IClientEnv.h"
+ #if IS_ENABLED(CONFIG_QSEECOM_PROXY)
+@@ -396,5 +397,4 @@
+ 	"smcinvoke_shmbridge_postprocess", "smcinvoke_object_postprocess", "smcinvoke_adci_thread"};
+ static struct Object adci_rootEnv = Object_NULL;
+-extern int get_root_obj(struct Object *rootObj);
+ 
+ static int prepare_send_scm_msg(const uint8_t *in_buf, phys_addr_t in_paddr,
+@@ -3095,5 +3095,5 @@
+ }
+ 
+-int smcinvoke_release_filp(struct file *filp)
++static int smcinvoke_release_filp(struct file *filp)
+ {
+ 	int ret = 0;
+--- a/smcinvoke/compat/smcinvoke_kernel.c
++++ b/smcinvoke/compat/smcinvoke_kernel.c
+@@ -16,4 +16,5 @@
+ #include "smcinvoke.h"
+ #include "smcinvoke_object.h"
++#include "smcinvoke_internal.h"
+ #include "IClientEnv.h"
+ #if IS_ENABLED(CONFIG_QSEECOM_COMPAT)
+@@ -87,5 +88,5 @@
+ }
+ 
+-int getObjectFromHandle(int handle, struct Object *obj)
++static int getObjectFromHandle(int handle, struct Object *obj)
+ {
+ 	int ret = 0;
+@@ -106,5 +107,5 @@
+ }
+ 
+-int getHandleFromObject(struct Object obj, int *handle)
++static int getHandleFromObject(struct Object obj, int *handle)
+ {
+ 	int ret = 0;
+--- /dev/null
++++ b/smcinvoke/compat/smcinvoke_internal.h
+@@ -0,0 +1,6 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef HOUJI_SMCINVOKE_INTERNAL_H
++#define HOUJI_SMCINVOKE_INTERNAL_H
++struct Object;
++int get_root_obj(struct Object *rootObj);
++#endif

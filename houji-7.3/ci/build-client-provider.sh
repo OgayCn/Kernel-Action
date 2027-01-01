@@ -15,6 +15,7 @@ ccflags-y += -I$(src)/include -DCONFIG_QSEECOM_PROXY_MODULE=1
 EOF
 make -s -C k -j"$(nproc)" M="$T/proxy" modules
 cp -r vendor/techpacks-conn/src/securemsm-kernel client
+(cd client && git apply --whitespace=error "$ci/client-prototypes.patch")
 h=client/soc
 mkdir -p "$h"/{linux/{firmware/qcom,gunyah},soc/qcom,uapi/linux}
 cp soc/include/linux/{qtee_shmbridge,mem-buf,qseecom_kernel}.h "$h/linux/"
