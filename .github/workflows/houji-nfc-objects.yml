@@ -68,7 +68,7 @@ jobs:
             test "$(git -C "$dir" rev-parse HEAD)" = "$ref"
           }
           sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/securemsm-kernel/include/linux xiaomi-modules/src/nfc/nxp-nci
-          sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi
+          sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi kernel/trace
       - name: 读入同基线的内核导出表
         uses: actions/download-artifact@v4
         with:
@@ -85,6 +85,20 @@ jobs:
           echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  reference/Module.symvers' | sha256sum -c -
           cmp k/.config reference/kernel.config
           make -s -C k -j"$(nproc)" modules_prepare
+          cmp k/include/config/kernel.release reference/release.txt
+          grep -qx CONFIG_DEBUG_FS=y k/.config
+          grep -qx CONFIG_FTRACE=y k/.config
+          cp reference/Module.symvers k/
+          mkdir -p ipc/include/{linux,soc/qcom}
+          cp soc/kernel/trace/{ipc_logging.c,ipc_logging_debug.c,ipc_logging_private.h} ipc/
+          cp soc/include/linux/ipc_logging.h ipc/include/linux/
+          cp soc/include/soc/qcom/minidump.h ipc/include/soc/qcom/
+          {
+            echo 'obj-m += qcom_ipc_logging.o'
+            echo 'qcom_ipc_logging-y := ipc_logging.o ipc_logging_debug.o'
+            echo 'ccflags-y += -I$(src)/include -DCONFIG_IPC_LOGGING_MODULE=1 -DCONFIG_IPC_LOG_MINIDUMP_BUFFERS=0'
+          } > ipc/Kbuild
+          make -s -C k -j"$(nproc)" M="$T/ipc" modules
           # The public build uses IPC logging and the NXP I2C header.
           # Also compile its optional hardware state query in a separate directory.
           # Neither object is installed, uploaded or loaded.
