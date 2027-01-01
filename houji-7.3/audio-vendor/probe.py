@@ -65,7 +65,19 @@ def report(groups, out, symvers):
             # Generated later by modpost, not a driver dependency.
             if kind == "U" and symbol != "__this_module":
                 uses[symbol].add(name)
-    assert "msm_ext_disp_register_audio_codec" in providers and "socinfo_get_part_info" in uses
+    assert providers["msm_ext_disp_register_audio_codec"] == "msm_ext_display"
+    assert providers["msm_ext_disp_select_audio_codec"] == "msm_ext_display"
+    assert uses["qcom_smem_get"] == {"machine_dlkm"}
+    assert "socinfo_get_part_info" not in uses
+    assert providers["houji_gpr_send_pkt"] == "gpr_dlkm"
+    assert uses["houji_gpr_send_pkt"] == {"audio_pkt_dlkm", "audio_prm_dlkm", "spf_core_dlkm"}
+    assert providers["houji_wcd_clsh_set_hph_mode"] == "wcd9xxx_dlkm"
+    for op in ("init", "deinit", "start", "stop", "get_impedance"):
+        name = "houji_wcd_mbhc_" + op
+        assert providers[name] == "mbhc_dlkm" and uses[name] == {"wcd939x_dlkm"}
+    for sym in providers:
+        if sym.startswith("houji_"):
+            assert sym[6:] in stock and sym[6:] not in uses, sym
     missing = sorted(uses.keys() - providers.keys() - stock.keys())
     overlap = sorted(providers.keys() & stock.keys())
     print("Object-level comparisons only. No .ko, modpost or load test.")
@@ -75,8 +87,10 @@ def report(groups, out, symvers):
         print("DUPLICATE PROVIDERS", sym, providers[sym], stock[sym])
     print(f"{len(groups)} groups, {len(providers)} exports, {len(missing)} unsatisfied, "
           f"{len(overlap)} duplicate exports")
-    if missing or overlap:
-        print("::warning::Vendor audio not linkable alongside current GKI set. See provider report.")
+    if overlap or len(providers) != 176 or missing != ["msm_gpio_mpm_wake_set"]:
+        raise ValueError("Vendor audio provider set changed. Review the complete module graph.")
+    assert uses[missing[0]] == {"wcd_core_dlkm"}
+    print("::warning::Missing TLMM wake provider. Object build only, no loadable set.")
 
 
 def main(k, src, soc, out, symvers):

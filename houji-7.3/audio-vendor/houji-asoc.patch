@@ -11,6 +11,9 @@ negative SoundWire reset results and avoid formatting failed I/O buffers.
 Keep the optional WSA2 v4 declarations under the same condition as users.
 For object checks only. Not a complete DSP or stock HAL port.
 
+Use qcom_smem_get and the Google SoC info layout for the display
+subset entry. Return errors to the caller, including deferred probe.
+
 diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c
 index 3e857fd..3210966 100644
 --- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c
@@ -679,23 +682,95 @@ index 42dde63..8f925ef 100644
  	if (ret < 0) {
  		pr_err("%s: Failed to add kobject %s, err = %d\n",
 diff --git a/techpacks-conn/src/audio-kernel/asoc/pineapple.c b/techpacks-conn/src/audio-kernel/asoc/pineapple.c
-index 3666155..78e288b 100644
+index 3666155..c1add3b 100644
 --- a/techpacks-conn/src/audio-kernel/asoc/pineapple.c
 +++ b/techpacks-conn/src/audio-kernel/asoc/pineapple.c
-@@ -1926,5 +1926,5 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
+@@ -27,5 +27,7 @@
+ #include <sound/info.h>
+ #include <soc/snd_event.h>
+-#include <soc/qcom/socinfo.h>
++#include <linux/soc/qcom/socinfo.h>
++#include <linux/soc/qcom/smem.h>
++#include <linux/unaligned.h>
+ #include <dsp/audio_prm.h>
+ #include <soc/swr-common.h>
+@@ -1478,4 +1480,42 @@ err_hs_detect:
+ }
+ 
++/*
++ * SMEM item 137, format 0.14+: the low bit in subset entry 4 marks
++ * PART_DISPLAY as unavailable. A missing table is not a part verdict.
++ */
++static int pineapple_display_disabled(const void *data, size_t size)
++{
++	const unsigned int display = 4;
++	const size_t base = offsetofend(struct socinfo, nsubset_parts_array_offset);
++	const u8 *p = data;
++	u32 count, offset, fmt;
++
++	if (size < base)
++		return -EINVAL;
++	fmt = get_unaligned_le32(p + offsetof(struct socinfo, fmt));
++	if (SOCINFO_MAJOR(fmt) || SOCINFO_MINOR(fmt) < 14)
++		return -EOPNOTSUPP;
++
++	count = get_unaligned_le32(p + offsetof(struct socinfo, num_subset_parts));
++	offset = get_unaligned_le32(p + offsetof(struct socinfo, nsubset_parts_array_offset));
++	if (offset < base || offset > size || count <= display ||
++	    count > (size - offset) / sizeof(u32))
++		return -EINVAL;
++
++	return get_unaligned_le32(p + offset + display * sizeof(u32)) & 1;
++}
++
++static int pineapple_check_display(void)
++{
++	const void *data;
++	size_t size;
++
++	data = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++
++	return pineapple_display_disabled(data, size);
++}
++
+ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int wsa_max_devs)
+ {
+@@ -1574,5 +1614,8 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int w
+ 					   "qcom,ext-disp-audio-rx", &val);
+ 		if (!rc && val) {
+-			if (!socinfo_get_part_info(PART_DISPLAY)) {
++			rc = pineapple_check_display();
++			if (rc < 0)
++				return ERR_PTR(rc);
++			if (!rc) {
+ 				dev_dbg(dev, "%s(): ext disp audio support present\n",
+ 					__func__);
+@@ -1926,5 +1969,5 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
  	}
  
 -	dapm = snd_soc_component_get_dapm(lpass_cdc_component);
 +	dapm = snd_soc_component_to_dapm(lpass_cdc_component);
  
  	snd_soc_dapm_new_controls(dapm, msm_int_dapm_widgets,
-@@ -1971,5 +1971,5 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
+@@ -1971,5 +2014,5 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
  		return -EINVAL;
  	}
 -	dapm = snd_soc_component_get_dapm(component);
 +	dapm = snd_soc_component_to_dapm(component);
  	card = component->card->snd_card;
  
+@@ -2200,4 +2243,9 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
+ 
+ 	card = populate_snd_card_dailinks(&pdev->dev, pdata->wsa_max_devs);
++	if (IS_ERR(card)) {
++		ret = dev_err_probe(&pdev->dev, PTR_ERR(card),
++				    "Cannot determine display audio support\n");
++		goto err;
++	}
+ 	if (!card) {
+ 		dev_err(&pdev->dev, "%s: Card uninitialized\n", __func__);
 diff --git a/techpacks-conn/src/audio-kernel/dsp/msm_audio_ion.c b/techpacks-conn/src/audio-kernel/dsp/msm_audio_ion.c
 index 10d64c5..ea5ada8 100644
 --- a/techpacks-conn/src/audio-kernel/dsp/msm_audio_ion.c

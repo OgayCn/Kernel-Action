@@ -1,0 +1,1005 @@
+Subject: [PATCH] ASoC: isolate the vendor GPR, WCD and Cirrus interfaces
+
+Source: https://github.com/ninthcj/SM8650-houji
+Base: 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 plus houji-asoc.patch
+License: GPL-2.0-only (retain individual file notices)
+
+Use distinct identifiers for vendor-only entry points throughout the
+audio source tree, including optional WCD callers. The CS35L41 module
+links its own wm_adsp.o. Keep the conflicting DSP functions internal
+to that module. Do not change any GKI providers or driver matches.
+
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/aqt1000/aqt1000-mbhc.c b/techpacks-conn/src/audio-kernel/asoc/codecs/aqt1000/aqt1000-mbhc.c
+index 33a7c97..caa3cfe 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/aqt1000/aqt1000-mbhc.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/aqt1000/aqt1000-mbhc.c
+@@ -855,5 +855,5 @@ static int aqt_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_multi_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+-	wcd_mbhc_get_impedance(&aqt_mbhc->wcd_mbhc, &zl, &zr);
++	houji_wcd_mbhc_get_impedance(&aqt_mbhc->wcd_mbhc, &zl, &zr);
+ 	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__,
+ 		zl, zr);
+@@ -894,5 +894,5 @@ int aqt_mbhc_get_impedance(struct aqt1000_mbhc *aqt_mbhc,
+ 	}
+ 
+-	return wcd_mbhc_get_impedance(&aqt_mbhc->wcd_mbhc, zl, zr);
++	return houji_wcd_mbhc_get_impedance(&aqt_mbhc->wcd_mbhc, zl, zr);
+ }
+ EXPORT_SYMBOL(aqt_mbhc_get_impedance);
+@@ -928,5 +928,5 @@ int aqt_mbhc_hs_detect(struct snd_soc_component *component,
+ 	}
+ 
+-	return wcd_mbhc_start(&aqt_mbhc->wcd_mbhc, mbhc_cfg);
++	return houji_wcd_mbhc_start(&aqt_mbhc->wcd_mbhc, mbhc_cfg);
+ }
+ EXPORT_SYMBOL(aqt_mbhc_hs_detect);
+@@ -958,5 +958,5 @@ void aqt_mbhc_hs_detect_exit(struct snd_soc_component *component)
+ 		return;
+ 	}
+-	wcd_mbhc_stop(&aqt_mbhc->wcd_mbhc);
++	houji_wcd_mbhc_stop(&aqt_mbhc->wcd_mbhc);
+ }
+ EXPORT_SYMBOL(aqt_mbhc_hs_detect_exit);
+@@ -984,6 +984,6 @@ int aqt_mbhc_post_ssr_init(struct aqt1000_mbhc *mbhc,
+ 	}
+ 
+-	wcd_mbhc_deinit(wcd_mbhc);
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
++	houji_wcd_mbhc_deinit(wcd_mbhc);
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
+ 			    wcd_mbhc_registers, AQT_ZDET_SUPPORTED);
+ 	if (ret) {
+@@ -1038,5 +1038,5 @@ int aqt_mbhc_init(struct aqt1000_mbhc **mbhc,
+ 	wcd_mbhc->mbhc_detection_logic = WCD_DETECTION_ADC;
+ 
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
+ 				&intr_ids, wcd_mbhc_registers,
+ 				AQT_ZDET_SUPPORTED);
+@@ -1082,5 +1082,5 @@ void aqt_mbhc_deinit(struct snd_soc_component *component)
+ 	aqt_mbhc = aqt->mbhc;
+ 	if (aqt_mbhc) {
+-		wcd_mbhc_deinit(&aqt_mbhc->wcd_mbhc);
++		houji_wcd_mbhc_deinit(&aqt_mbhc->wcd_mbhc);
+ 		devm_kfree(component->dev, aqt_mbhc);
+ 	}
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.c b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.c
+index 1346947..140a165 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/wm_adsp.c
+@@ -822,5 +822,4 @@ int wm_adsp_fw_get(struct snd_kcontrol *kcontrol,
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_fw_get);
+ 
+ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
+@@ -849,5 +848,4 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_fw_put);
+ 
+ const struct soc_enum wm_adsp_fw_enum[] = {
+@@ -860,5 +858,4 @@ const struct soc_enum wm_adsp_fw_enum[] = {
+ 	SOC_ENUM_SINGLE(0, 6, ARRAY_SIZE(wm_adsp_fw_text), wm_adsp_fw_text),
+ };
+-EXPORT_SYMBOL_GPL(wm_adsp_fw_enum);
+ 
+ static struct wm_adsp_region const *wm_adsp_find_region(struct wm_adsp *dsp,
+@@ -2302,5 +2299,4 @@ int wm_adsp_write_ctl(struct wm_adsp *dsp, const char *name, int type,
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_write_ctl);
+ 
+ int wm_adsp_read_ctl(struct wm_adsp *dsp, const char *name, int type,
+@@ -2318,5 +2314,4 @@ int wm_adsp_read_ctl(struct wm_adsp *dsp, const char *name, int type,
+ 	return wm_coeff_read_ctrl(ctl, buf, len);
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_read_ctl);
+ 
+ static void wm_adsp_ctl_fixup_base(struct wm_adsp *dsp,
+@@ -3100,5 +3095,4 @@ int wm_adsp1_init(struct wm_adsp *dsp)
+ 	return wm_adsp_common_init(dsp);
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp1_init);
+ 
+ int wm_adsp1_event(struct snd_soc_dapm_widget *w,
+@@ -3215,5 +3209,4 @@ err_mutex:
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp1_event);
+ 
+ static int wm_adsp2v2_enable_core(struct wm_adsp *dsp)
+@@ -3451,5 +3444,4 @@ int wm_adsp2_set_dspclk(struct snd_soc_dapm_widget *w, unsigned int freq)
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp2_set_dspclk);
+ 
+ int wm_adsp2_preloader_get(struct snd_kcontrol *kcontrol,
+@@ -3466,5 +3458,4 @@ int wm_adsp2_preloader_get(struct snd_kcontrol *kcontrol,
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp2_preloader_get);
+ 
+ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
+@@ -3494,5 +3485,4 @@ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp2_preloader_put);
+ 
+ static void wm_adsp_stop_watchdog(struct wm_adsp *dsp)
+@@ -3548,5 +3538,4 @@ int wm_adsp_early_event(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_early_event);
+ 
+ static int wm_adsp2_start_core(struct wm_adsp *dsp)
+@@ -3664,5 +3653,4 @@ err:
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_event);
+ 
+ static int wm_halo_start_core(struct wm_adsp *dsp)
+@@ -3718,5 +3706,4 @@ int wm_adsp2_component_probe(struct wm_adsp *dsp, struct snd_soc_component *comp
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp2_component_probe);
+ 
+ int wm_adsp2_component_remove(struct wm_adsp *dsp, struct snd_soc_component *component)
+@@ -3726,5 +3713,4 @@ int wm_adsp2_component_remove(struct wm_adsp *dsp, struct snd_soc_component *com
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp2_component_remove);
+ 
+ int wm_adsp2_init(struct wm_adsp *dsp)
+@@ -3767,5 +3753,4 @@ int wm_adsp2_init(struct wm_adsp *dsp)
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp2_init);
+ 
+ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
+@@ -3792,5 +3777,4 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_halo_init);
+ 
+ int wm_vpu_init(struct wm_adsp *vpu)
+@@ -3827,5 +3811,4 @@ void wm_adsp2_remove(struct wm_adsp *dsp)
+ 	kfree(dsp->tx_rate_cache);
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp2_remove);
+ 
+ static inline int wm_adsp_compr_attached(struct wm_adsp_compr *compr)
+@@ -3944,5 +3927,4 @@ int wm_adsp_compr_free(struct snd_compr_stream *stream)
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_compr_free);
+ 
+ static int wm_adsp_compr_check_params(struct snd_compr_stream *stream,
+@@ -4028,5 +4010,4 @@ int wm_adsp_compr_set_params(struct snd_compr_stream *stream,
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_compr_set_params);
+ 
+ int wm_adsp_compr_get_caps(struct snd_compr_stream *stream,
+@@ -4055,5 +4036,4 @@ int wm_adsp_compr_get_caps(struct snd_compr_stream *stream,
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_compr_get_caps);
+ 
+ static int wm_adsp_read_data_block(struct wm_adsp *dsp, int mem_type,
+@@ -4462,5 +4442,4 @@ int wm_adsp_compr_trigger(struct snd_compr_stream *stream, int cmd)
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_compr_trigger);
+ 
+ static inline int wm_adsp_buffer_size(struct wm_adsp_compr_buf *buf)
+@@ -4562,5 +4541,4 @@ out:
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_compr_handle_irq);
+ 
+ static int wm_adsp_buffer_reenable_irq(struct wm_adsp_compr_buf *buf)
+@@ -4642,5 +4620,4 @@ out:
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_compr_pointer);
+ 
+ static int wm_adsp_buffer_capture_block(struct wm_adsp_compr *compr, int target)
+@@ -4761,5 +4738,4 @@ int wm_adsp_compr_copy(struct snd_compr_stream *stream, char __user *buf,
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp_compr_copy);
+ 
+ static void wm_adsp_fatal_error(struct wm_adsp *dsp)
+@@ -4839,5 +4815,4 @@ error:
+ 	return IRQ_HANDLED;
+ }
+-EXPORT_SYMBOL_GPL(wm_adsp2_bus_error);
+ 
+ irqreturn_t wm_halo_bus_error(int irq, void *data)
+@@ -4896,5 +4871,4 @@ exit_unlock:
+ 	return IRQ_HANDLED;
+ }
+-EXPORT_SYMBOL_GPL(wm_halo_bus_error);
+ 
+ irqreturn_t wm_halo_wdt_expire(int irq, void *data)
+@@ -4912,5 +4886,4 @@ irqreturn_t wm_halo_wdt_expire(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+-EXPORT_SYMBOL_GPL(wm_halo_wdt_expire);
+ 
+ static struct wm_adsp_ops wm_adsp1_ops = {
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/rouleur/rouleur-mbhc.c b/techpacks-conn/src/audio-kernel/asoc/codecs/rouleur/rouleur-mbhc.c
+index 02d20a0..96c62f2 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/rouleur/rouleur-mbhc.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/rouleur/rouleur-mbhc.c
+@@ -916,5 +916,5 @@ static int rouleur_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+-	wcd_mbhc_get_impedance(&rouleur_mbhc->wcd_mbhc, &zl, &zr);
++	houji_wcd_mbhc_get_impedance(&rouleur_mbhc->wcd_mbhc, &zl, &zr);
+ 	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__,
+ 		zl, zr);
+@@ -956,5 +956,5 @@ int rouleur_mbhc_get_impedance(struct rouleur_mbhc *rouleur_mbhc,
+ 	}
+ 
+-	return wcd_mbhc_get_impedance(&rouleur_mbhc->wcd_mbhc, zl, zr);
++	return houji_wcd_mbhc_get_impedance(&rouleur_mbhc->wcd_mbhc, zl, zr);
+ }
+ EXPORT_SYMBOL(rouleur_mbhc_get_impedance);
+@@ -990,5 +990,5 @@ int rouleur_mbhc_hs_detect(struct snd_soc_component *component,
+ 	}
+ 
+-	return wcd_mbhc_start(&rouleur_mbhc->wcd_mbhc, mbhc_cfg);
++	return houji_wcd_mbhc_start(&rouleur_mbhc->wcd_mbhc, mbhc_cfg);
+ }
+ EXPORT_SYMBOL(rouleur_mbhc_hs_detect);
+@@ -1020,5 +1020,5 @@ void rouleur_mbhc_hs_detect_exit(struct snd_soc_component *component)
+ 		return;
+ 	}
+-	wcd_mbhc_stop(&rouleur_mbhc->wcd_mbhc);
++	houji_wcd_mbhc_stop(&rouleur_mbhc->wcd_mbhc);
+ }
+ EXPORT_SYMBOL(rouleur_mbhc_hs_detect_exit);
+@@ -1045,5 +1045,5 @@ void rouleur_mbhc_ssr_down(struct rouleur_mbhc *mbhc,
+ 
+ 	rouleur_mbhc_hs_detect_exit(component);
+-	wcd_mbhc_deinit(wcd_mbhc);
++	houji_wcd_mbhc_deinit(wcd_mbhc);
+ }
+ EXPORT_SYMBOL(rouleur_mbhc_ssr_down);
+@@ -1074,5 +1074,5 @@ int rouleur_mbhc_post_ssr_init(struct rouleur_mbhc *mbhc,
+ 	snd_soc_component_update_bits(component, ROULEUR_ANA_MBHC_MECH,
+ 				0x20, 0x20);
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
+ 			    wcd_mbhc_registers, ROULEUR_ZDET_SUPPORTED);
+ 	if (ret)
+@@ -1133,5 +1133,5 @@ int rouleur_mbhc_init(struct rouleur_mbhc **mbhc,
+ 	wcd_mbhc->micb_mv = pdata->micbias.micb2_mv;
+ 
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
+ 				&intr_ids, wcd_mbhc_registers,
+ 				ROULEUR_ZDET_SUPPORTED);
+@@ -1177,5 +1177,5 @@ void rouleur_mbhc_deinit(struct snd_soc_component *component)
+ 	rouleur_mbhc = rouleur->mbhc;
+ 	if (rouleur_mbhc) {
+-		wcd_mbhc_deinit(&rouleur_mbhc->wcd_mbhc);
++		houji_wcd_mbhc_deinit(&rouleur_mbhc->wcd_mbhc);
+ 		devm_kfree(component->dev, rouleur_mbhc);
+ 	}
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-clsh.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-clsh.c
+index ab1dd21..0b7d0e6 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-clsh.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-clsh.c
+@@ -244,5 +244,5 @@ static void wcd_clsh_flyback_ctrl(struct snd_soc_component *component,
+ 
+ /*
+- * Function: wcd_clsh_set_hph_mode
++ * Function: houji_wcd_clsh_set_hph_mode
+  * Params: soc component, hph mode class
+  * Description:
+@@ -250,5 +250,5 @@ static void wcd_clsh_flyback_ctrl(struct snd_soc_component *component,
+  * the input mode.
+  */
+-void wcd_clsh_set_hph_mode(struct snd_soc_component *component,
++void houji_wcd_clsh_set_hph_mode(struct snd_soc_component *component,
+ 				  int mode)
+ {
+@@ -280,5 +280,5 @@ void wcd_clsh_set_hph_mode(struct snd_soc_component *component,
+ 	snd_soc_component_update_bits(component, WCD9XXX_ANA_HPH, 0x0C, val);
+ }
+-EXPORT_SYMBOL(wcd_clsh_set_hph_mode);
++EXPORT_SYMBOL(houji_wcd_clsh_set_hph_mode);
+ 
+ static void wcd_clsh_set_flyback_current(struct snd_soc_component *component,
+@@ -354,7 +354,7 @@ static void wcd_clsh_state_hph_r(struct snd_soc_component *component,
+ 		wcd_clsh_set_buck_mode(component, mode);
+ 		wcd_clsh_buck_ctrl(component, clsh_d, mode, true);
+-		wcd_clsh_set_hph_mode(component, mode);
++		houji_wcd_clsh_set_hph_mode(component, mode);
+ 	} else {
+-		wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
++		houji_wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
+ 
+ 		/* buck and flyback set to default mode and disable */
+@@ -388,7 +388,7 @@ static void wcd_clsh_state_hph_l(struct snd_soc_component *component,
+ 		wcd_clsh_set_buck_mode(component, mode);
+ 		wcd_clsh_buck_ctrl(component, clsh_d, mode, true);
+-		wcd_clsh_set_hph_mode(component, mode);
++		houji_wcd_clsh_set_hph_mode(component, mode);
+ 	} else {
+-		wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
++		houji_wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
+ 
+ 		/* set buck and flyback to Default Mode */
+@@ -438,7 +438,7 @@ static void wcd_clsh_state_ear(struct snd_soc_component *component,
+ 		wcd_clsh_set_buck_mode(component, mode);
+ 		wcd_clsh_buck_ctrl(component, clsh_d, mode, true);
+-		wcd_clsh_set_hph_mode(component, mode);
++		houji_wcd_clsh_set_hph_mode(component, mode);
+ 	} else {
+-		wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
++		houji_wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
+ 
+ 		/* set buck and flyback to Default Mode */
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-mbhc-v2.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
+index 9620541..3a70f07 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
+@@ -530,5 +530,5 @@ static void wcd_mbhc_set_and_turnoff_hph_padac(struct wcd_mbhc *mbhc)
+ }
+ 
+-int wcd_mbhc_get_impedance(struct wcd_mbhc *mbhc, uint32_t *zl,
++int houji_wcd_mbhc_get_impedance(struct wcd_mbhc *mbhc, uint32_t *zl,
+ 			uint32_t *zr)
+ {
+@@ -541,5 +541,5 @@ int wcd_mbhc_get_impedance(struct wcd_mbhc *mbhc, uint32_t *zl,
+ 		return -EINVAL;
+ }
+-EXPORT_SYMBOL(wcd_mbhc_get_impedance);
++EXPORT_SYMBOL(houji_wcd_mbhc_get_impedance);
+ 
+ void wcd_mbhc_hs_elec_irq(struct wcd_mbhc *mbhc, int irq_type,
+@@ -1784,5 +1784,5 @@ static int wcd_mbhc_usbc_ana_event_handler(struct notifier_block *nb,
+ #endif
+ 
+-int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *mbhc_cfg)
++int houji_wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *mbhc_cfg)
+ {
+ 	int rc = 0;
+@@ -1881,7 +1881,7 @@ err:
+ 	return rc;
+ }
+-EXPORT_SYMBOL(wcd_mbhc_start);
++EXPORT_SYMBOL(houji_wcd_mbhc_start);
+ 
+-void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
++void houji_wcd_mbhc_stop(struct wcd_mbhc *mbhc)
+ {
+ 	pr_debug("%s: enter\n", __func__);
+@@ -1920,12 +1920,12 @@ void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
+ 	pr_debug("%s: leave\n", __func__);
+ }
+-EXPORT_SYMBOL(wcd_mbhc_stop);
++EXPORT_SYMBOL(houji_wcd_mbhc_stop);
+ 
+ /*
+- * wcd_mbhc_init : initialize MBHC internal structures.
++ * houji_wcd_mbhc_init : initialize MBHC internal structures.
+  *
+  * NOTE: mbhc->mbhc_cfg is not YET configure so shouldn't be used
+  */
+-int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
++int houji_wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
+ 		      const struct wcd_mbhc_cb *mbhc_cb,
+ 		      const struct wcd_mbhc_intr *mbhc_cdc_intr_ids,
+@@ -2216,7 +2216,7 @@ err:
+ 	return ret;
+ }
+-EXPORT_SYMBOL(wcd_mbhc_init);
++EXPORT_SYMBOL(houji_wcd_mbhc_init);
+ 
+-void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
++void houji_wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
+ {
+ 	struct snd_soc_component *component = mbhc->component;
+@@ -2244,5 +2244,5 @@ void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
+ 	mutex_destroy(&mbhc->codec_resource_lock);
+ }
+-EXPORT_SYMBOL(wcd_mbhc_deinit);
++EXPORT_SYMBOL(houji_wcd_mbhc_deinit);
+ 
+ static int __init mbhc_init(void)
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9335.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9335.c
+index b35bbbc..403ed39 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9335.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9335.c
+@@ -2278,5 +2278,5 @@ static int tasha_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_multi_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+-	wcd_mbhc_get_impedance(&priv->mbhc, &zl, &zr);
++	houji_wcd_mbhc_get_impedance(&priv->mbhc, &zl, &zr);
+ 	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__,
+ 		zl, zr);
+@@ -4627,5 +4627,5 @@ static int tasha_codec_hphl_dac_event(struct snd_soc_dapm_widget *w,
+ 				WCD9335_CDC_RX1_RX_PATH_CFG0, 0x10, 0x10);
+ 
+-		ret = wcd_mbhc_get_impedance(&tasha->mbhc,
++		ret = houji_wcd_mbhc_get_impedance(&tasha->mbhc,
+ 					&impedl, &impedr);
+ 		if (!ret) {
+@@ -12701,5 +12701,5 @@ int tasha_mbhc_hs_detect(struct snd_soc_component *component,
+ 	struct tasha_priv *tasha = snd_soc_component_get_drvdata(component);
+ 
+-	return wcd_mbhc_start(&tasha->mbhc, mbhc_cfg);
++	return houji_wcd_mbhc_start(&tasha->mbhc, mbhc_cfg);
+ }
+ EXPORT_SYMBOL(tasha_mbhc_hs_detect);
+@@ -12713,5 +12713,5 @@ void tasha_mbhc_hs_detect_exit(struct snd_soc_component *component)
+ 	struct tasha_priv *tasha = snd_soc_component_get_drvdata(component);
+ 
+-	wcd_mbhc_stop(&tasha->mbhc);
++	houji_wcd_mbhc_stop(&tasha->mbhc);
+ }
+ EXPORT_SYMBOL(tasha_mbhc_hs_detect_exit);
+@@ -13837,9 +13837,9 @@ static int tasha_post_reset_cb(struct wcd9xxx *wcd9xxx)
+ 	tasha->ref_count = 0;
+ 	/* MBHC Init */
+-	wcd_mbhc_deinit(&tasha->mbhc);
++	houji_wcd_mbhc_deinit(&tasha->mbhc);
+ 	tasha->mbhc_started = false;
+ 
+ 	/* Initialize MBHC module */
+-	ret = wcd_mbhc_init(&tasha->mbhc, component, &mbhc_cb, &intr_ids,
++	ret = houji_wcd_mbhc_init(&tasha->mbhc, component, &mbhc_cb, &intr_ids,
+ 		      wcd_mbhc_registers, TASHA_ZDET_SUPPORTED);
+ 	if (ret)
+@@ -14015,5 +14015,5 @@ static int tasha_codec_probe(struct snd_soc_component *component)
+ 		wcd_mbhc_registers[WCD_MBHC_FSM_STATUS].mask = 0x01;
+ 	}
+-	ret = wcd_mbhc_init(&tasha->mbhc, component, &mbhc_cb, &intr_ids,
++	ret = houji_wcd_mbhc_init(&tasha->mbhc, component, &mbhc_cb, &intr_ids,
+ 		      wcd_mbhc_registers, TASHA_ZDET_SUPPORTED);
+ 	if (ret) {
+@@ -14162,5 +14162,5 @@ static void tasha_codec_remove(struct snd_soc_component *component)
+ 	tasha_cleanup_irqs(tasha);
+ 	/* Cleanup MBHC */
+-	wcd_mbhc_deinit(&tasha->mbhc);
++	houji_wcd_mbhc_deinit(&tasha->mbhc);
+ 	/* Cleanup resmgr */
+ 
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd934x/wcd934x-mbhc.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd934x/wcd934x-mbhc.c
+index 49d8820..4a842c2 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd934x/wcd934x-mbhc.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd934x/wcd934x-mbhc.c
+@@ -963,5 +963,5 @@ static int tavil_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_multi_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+-	wcd_mbhc_get_impedance(&wcd934x_mbhc->wcd_mbhc, &zl, &zr);
++	houji_wcd_mbhc_get_impedance(&wcd934x_mbhc->wcd_mbhc, &zl, &zr);
+ 	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__,
+ 		zl, zr);
+@@ -1002,5 +1002,5 @@ int tavil_mbhc_get_impedance(struct wcd934x_mbhc *wcd934x_mbhc,
+ 	}
+ 
+-	return wcd_mbhc_get_impedance(&wcd934x_mbhc->wcd_mbhc, zl, zr);
++	return houji_wcd_mbhc_get_impedance(&wcd934x_mbhc->wcd_mbhc, zl, zr);
+ }
+ EXPORT_SYMBOL(tavil_mbhc_get_impedance);
+@@ -1023,5 +1023,5 @@ int tavil_mbhc_hs_detect(struct snd_soc_component *component,
+ 	}
+ 
+-	return wcd_mbhc_start(&wcd934x_mbhc->wcd_mbhc, mbhc_cfg);
++	return houji_wcd_mbhc_start(&wcd934x_mbhc->wcd_mbhc, mbhc_cfg);
+ }
+ EXPORT_SYMBOL(tavil_mbhc_hs_detect);
+@@ -1040,5 +1040,5 @@ void tavil_mbhc_hs_detect_exit(struct snd_soc_component *component)
+ 		return;
+ 	}
+-	wcd_mbhc_stop(&wcd934x_mbhc->wcd_mbhc);
++	houji_wcd_mbhc_stop(&wcd934x_mbhc->wcd_mbhc);
+ }
+ EXPORT_SYMBOL(tavil_mbhc_hs_detect_exit);
+@@ -1067,6 +1067,6 @@ int tavil_mbhc_post_ssr_init(struct wcd934x_mbhc *mbhc,
+ 
+ 	tavil_mbhc_hs_detect_exit(component);
+-	wcd_mbhc_deinit(wcd_mbhc);
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
++	houji_wcd_mbhc_deinit(wcd_mbhc);
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
+ 			    wcd_mbhc_registers, TAVIL_ZDET_SUPPORTED);
+ 	if (ret) {
+@@ -1132,5 +1132,5 @@ int tavil_mbhc_init(struct wcd934x_mbhc **mbhc,
+ 	wcd_mbhc->micb_mv = pdata->micbias.micb2_mv;
+ 
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
+ 				&intr_ids, wcd_mbhc_registers,
+ 				TAVIL_ZDET_SUPPORTED);
+@@ -1181,5 +1181,5 @@ void tavil_mbhc_deinit(struct snd_soc_component *component)
+ 
+ 	if (wcd934x_mbhc) {
+-		wcd_mbhc_deinit(&wcd934x_mbhc->wcd_mbhc);
++		houji_wcd_mbhc_deinit(&wcd934x_mbhc->wcd_mbhc);
+ 		devm_kfree(component->dev, wcd934x_mbhc);
+ 	}
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9378/wcd9378-mbhc.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9378/wcd9378-mbhc.c
+index c874027..6e4cecf 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9378/wcd9378-mbhc.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9378/wcd9378-mbhc.c
+@@ -917,5 +917,5 @@ static int wcd9378_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+-	wcd_mbhc_get_impedance(&wcd9378_mbhc->wcd_mbhc, &zl, &zr);
++	houji_wcd_mbhc_get_impedance(&wcd9378_mbhc->wcd_mbhc, &zl, &zr);
+ 	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__, zl, zr);
+ 	ucontrol->value.integer.value[0] = hphr ? zr : zl;
+@@ -956,5 +956,5 @@ int wcd9378_mbhc_get_impedance(struct wcd9378_mbhc *wcd9378_mbhc,
+ 	}
+ 
+-	return wcd_mbhc_get_impedance(&wcd9378_mbhc->wcd_mbhc, zl, zr);
++	return houji_wcd_mbhc_get_impedance(&wcd9378_mbhc->wcd_mbhc, zl, zr);
+ }
+ EXPORT_SYMBOL_GPL(wcd9378_mbhc_get_impedance);
+@@ -989,5 +989,5 @@ int wcd9378_mbhc_hs_detect(struct snd_soc_component *component,
+ 	}
+ 
+-	return wcd_mbhc_start(&wcd9378_mbhc->wcd_mbhc, mbhc_cfg);
++	return houji_wcd_mbhc_start(&wcd9378_mbhc->wcd_mbhc, mbhc_cfg);
+ }
+ EXPORT_SYMBOL_GPL(wcd9378_mbhc_hs_detect);
+@@ -1018,5 +1018,5 @@ void wcd9378_mbhc_hs_detect_exit(struct snd_soc_component *component)
+ 		return;
+ 	}
+-	wcd_mbhc_stop(&wcd9378_mbhc->wcd_mbhc);
++	houji_wcd_mbhc_stop(&wcd9378_mbhc->wcd_mbhc);
+ 
+ 	if (wcd9378_mbhc->wcd_mbhc.micbias_enable) {
+@@ -1049,5 +1049,5 @@ void wcd9378_mbhc_ssr_down(struct wcd9378_mbhc *mbhc,
+ 
+ 	wcd9378_mbhc_hs_detect_exit(component);
+-	wcd_mbhc_deinit(wcd_mbhc);
++	houji_wcd_mbhc_deinit(wcd_mbhc);
+ }
+ EXPORT_SYMBOL_GPL(wcd9378_mbhc_ssr_down);
+@@ -1086,5 +1086,5 @@ int wcd9378_mbhc_post_ssr_init(struct wcd9378_mbhc *mbhc,
+ 	snd_soc_component_update_bits(component, WCD9378_ANA_MBHC_MECH,
+ 				0x20, 0x20);
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
+ 			    wcd_mbhc_registers, WCD9378_ZDET_SUPPORTED);
+ 	if (ret) {
+@@ -1161,5 +1161,5 @@ int wcd9378_mbhc_init(struct wcd9378_mbhc **mbhc,
+ 	wcd_mbhc->micb_mv = pdata->micbias.micb2_mv;
+ 
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
+ 				&intr_ids, wcd_mbhc_registers,
+ 				WCD9378_ZDET_SUPPORTED);
+@@ -1213,5 +1213,5 @@ void wcd9378_mbhc_deinit(struct snd_soc_component *component)
+ 	wcd9378_mbhc = wcd9378->mbhc;
+ 	if (wcd9378_mbhc)
+-		wcd_mbhc_deinit(&wcd9378_mbhc->wcd_mbhc);
++		houji_wcd_mbhc_deinit(&wcd9378_mbhc->wcd_mbhc);
+ }
+ EXPORT_SYMBOL_GPL(wcd9378_mbhc_deinit);
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd937x/wcd937x-mbhc.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd937x/wcd937x-mbhc.c
+index bb8d24c..8fd15da 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd937x/wcd937x-mbhc.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd937x/wcd937x-mbhc.c
+@@ -889,5 +889,5 @@ static int wcd937x_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+-	wcd_mbhc_get_impedance(&wcd937x_mbhc->wcd_mbhc, &zl, &zr);
++	houji_wcd_mbhc_get_impedance(&wcd937x_mbhc->wcd_mbhc, &zl, &zr);
+ 	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__,
+ 		zl, zr);
+@@ -929,5 +929,5 @@ int wcd937x_mbhc_get_impedance(struct wcd937x_mbhc *wcd937x_mbhc,
+ 	}
+ 
+-	return wcd_mbhc_get_impedance(&wcd937x_mbhc->wcd_mbhc, zl, zr);
++	return houji_wcd_mbhc_get_impedance(&wcd937x_mbhc->wcd_mbhc, zl, zr);
+ }
+ EXPORT_SYMBOL(wcd937x_mbhc_get_impedance);
+@@ -963,5 +963,5 @@ int wcd937x_mbhc_hs_detect(struct snd_soc_component *component,
+ 	}
+ 
+-	return wcd_mbhc_start(&wcd937x_mbhc->wcd_mbhc, mbhc_cfg);
++	return houji_wcd_mbhc_start(&wcd937x_mbhc->wcd_mbhc, mbhc_cfg);
+ }
+ EXPORT_SYMBOL(wcd937x_mbhc_hs_detect);
+@@ -993,5 +993,5 @@ void wcd937x_mbhc_hs_detect_exit(struct snd_soc_component *component)
+ 		return;
+ 	}
+-	wcd_mbhc_stop(&wcd937x_mbhc->wcd_mbhc);
++	houji_wcd_mbhc_stop(&wcd937x_mbhc->wcd_mbhc);
+ }
+ EXPORT_SYMBOL(wcd937x_mbhc_hs_detect_exit);
+@@ -1018,5 +1018,5 @@ void wcd937x_mbhc_ssr_down(struct wcd937x_mbhc *mbhc,
+ 
+ 	wcd937x_mbhc_hs_detect_exit(component);
+-	wcd_mbhc_deinit(wcd_mbhc);
++	houji_wcd_mbhc_deinit(wcd_mbhc);
+ }
+ EXPORT_SYMBOL(wcd937x_mbhc_ssr_down);
+@@ -1047,5 +1047,5 @@ int wcd937x_mbhc_post_ssr_init(struct wcd937x_mbhc *mbhc,
+ 	snd_soc_component_update_bits(component, WCD937X_ANA_MBHC_MECH,
+ 				0x20, 0x20);
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
+ 			    wcd_mbhc_registers, WCD937X_ZDET_SUPPORTED);
+ 	if (ret) {
+@@ -1109,5 +1109,5 @@ int wcd937x_mbhc_init(struct wcd937x_mbhc **mbhc,
+ 	wcd_mbhc->micb_mv = pdata->micbias.micb2_mv;
+ 
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
+ 				&intr_ids, wcd_mbhc_registers,
+ 				WCD937X_ZDET_SUPPORTED);
+@@ -1153,5 +1153,5 @@ void wcd937x_mbhc_deinit(struct snd_soc_component *component)
+ 	wcd937x_mbhc = wcd937x->mbhc;
+ 	if (wcd937x_mbhc) {
+-		wcd_mbhc_deinit(&wcd937x_mbhc->wcd_mbhc);
++		houji_wcd_mbhc_deinit(&wcd937x_mbhc->wcd_mbhc);
+ 		devm_kfree(component->dev, wcd937x_mbhc);
+ 	}
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
+index 3c0284f..f809951 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
+@@ -879,5 +879,5 @@ static int wcd938x_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+-	wcd_mbhc_get_impedance(&wcd938x_mbhc->wcd_mbhc, &zl, &zr);
++	houji_wcd_mbhc_get_impedance(&wcd938x_mbhc->wcd_mbhc, &zl, &zr);
+ 	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__, zl, zr);
+ 	ucontrol->value.integer.value[0] = hphr ? zr : zl;
+@@ -918,5 +918,5 @@ int wcd938x_mbhc_get_impedance(struct wcd938x_mbhc *wcd938x_mbhc,
+ 	}
+ 
+-	return wcd_mbhc_get_impedance(&wcd938x_mbhc->wcd_mbhc, zl, zr);
++	return houji_wcd_mbhc_get_impedance(&wcd938x_mbhc->wcd_mbhc, zl, zr);
+ }
+ EXPORT_SYMBOL(wcd938x_mbhc_get_impedance);
+@@ -951,5 +951,5 @@ int wcd938x_mbhc_hs_detect(struct snd_soc_component *component,
+ 	}
+ 
+-	return wcd_mbhc_start(&wcd938x_mbhc->wcd_mbhc, mbhc_cfg);
++	return houji_wcd_mbhc_start(&wcd938x_mbhc->wcd_mbhc, mbhc_cfg);
+ }
+ EXPORT_SYMBOL(wcd938x_mbhc_hs_detect);
+@@ -980,5 +980,5 @@ void wcd938x_mbhc_hs_detect_exit(struct snd_soc_component *component)
+ 		return;
+ 	}
+-	wcd_mbhc_stop(&wcd938x_mbhc->wcd_mbhc);
++	houji_wcd_mbhc_stop(&wcd938x_mbhc->wcd_mbhc);
+ }
+ EXPORT_SYMBOL(wcd938x_mbhc_hs_detect_exit);
+@@ -1005,5 +1005,5 @@ void wcd938x_mbhc_ssr_down(struct wcd938x_mbhc *mbhc,
+ 
+ 	wcd938x_mbhc_hs_detect_exit(component);
+-	wcd_mbhc_deinit(wcd_mbhc);
++	houji_wcd_mbhc_deinit(wcd_mbhc);
+ }
+ EXPORT_SYMBOL(wcd938x_mbhc_ssr_down);
+@@ -1035,5 +1035,5 @@ int wcd938x_mbhc_post_ssr_init(struct wcd938x_mbhc *mbhc,
+ 	snd_soc_component_update_bits(component, WCD938X_ANA_MBHC_MECH,
+ 				0x20, 0x20);
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
+ 			    wcd_mbhc_registers, WCD938X_ZDET_SUPPORTED);
+ 	if (ret) {
+@@ -1096,5 +1096,5 @@ int wcd938x_mbhc_init(struct wcd938x_mbhc **mbhc,
+ 	wcd_mbhc->micb_mv = pdata->micbias.micb2_mv;
+ 
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
+ 				&intr_ids, wcd_mbhc_registers,
+ 				WCD938X_ZDET_SUPPORTED);
+@@ -1140,5 +1140,5 @@ void wcd938x_mbhc_deinit(struct snd_soc_component *component)
+ 	wcd938x_mbhc = wcd938x->mbhc;
+ 	if (wcd938x_mbhc) {
+-		wcd_mbhc_deinit(&wcd938x_mbhc->wcd_mbhc);
++		houji_wcd_mbhc_deinit(&wcd938x_mbhc->wcd_mbhc);
+ 		devm_kfree(component->dev, wcd938x_mbhc);
+ 	}
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd938x/wcd938x.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd938x/wcd938x.c
+index c0afaba..b850874 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd938x/wcd938x.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd938x/wcd938x.c
+@@ -888,5 +888,5 @@ static int wcd938x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
+ 			     WCD_CLSH_STATE_HPHR,
+ 			     hph_mode);
+-		wcd_clsh_set_hph_mode(component, CLS_H_HIFI);
++		houji_wcd_clsh_set_hph_mode(component, CLS_H_HIFI);
+ 		if (hph_mode == CLS_H_LP || hph_mode == CLS_H_LOHIFI ||
+ 		    hph_mode == CLS_H_ULP) {
+@@ -896,5 +896,5 @@ static int wcd938x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
+ 		snd_soc_component_update_bits(component, WCD938X_ANA_HPH,
+ 					      0x10, 0x10);
+-		wcd_clsh_set_hph_mode(component, hph_mode);
++		houji_wcd_clsh_set_hph_mode(component, hph_mode);
+ 		/* 100 usec delay as per HW requirement */
+ 		usleep_range(100, 110);
+@@ -1024,5 +1024,5 @@ static int wcd938x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
+ 			     WCD_CLSH_STATE_HPHL,
+ 			     hph_mode);
+-		wcd_clsh_set_hph_mode(component, CLS_H_HIFI);
++		houji_wcd_clsh_set_hph_mode(component, CLS_H_HIFI);
+ 		if (hph_mode == CLS_H_LP || hph_mode == CLS_H_LOHIFI ||
+ 		    hph_mode == CLS_H_ULP) {
+@@ -1032,5 +1032,5 @@ static int wcd938x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
+ 		snd_soc_component_update_bits(component, WCD938X_ANA_HPH,
+ 						0x20, 0x20);
+-		wcd_clsh_set_hph_mode(component, hph_mode);
++		houji_wcd_clsh_set_hph_mode(component, hph_mode);
+ 		/* 100 usec delay as per HW requirement */
+ 		usleep_range(100, 110);
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x-mbhc.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x-mbhc.c
+index b3c1aae..2cccb46 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x-mbhc.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x-mbhc.c
+@@ -2118,5 +2118,5 @@ static int wcd939x_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+-	wcd_mbhc_get_impedance(&wcd939x_mbhc->wcd_mbhc, &zl, &zr);
++	houji_wcd_mbhc_get_impedance(&wcd939x_mbhc->wcd_mbhc, &zl, &zr);
+ 	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__, zl, zr);
+ 	ucontrol->value.integer.value[0] = hphr ? zr : zl;
+@@ -2157,5 +2157,5 @@ int wcd939x_mbhc_get_impedance(struct wcd939x_mbhc *wcd939x_mbhc,
+ 	}
+ 
+-	return wcd_mbhc_get_impedance(&wcd939x_mbhc->wcd_mbhc, zl, zr);
++	return houji_wcd_mbhc_get_impedance(&wcd939x_mbhc->wcd_mbhc, zl, zr);
+ }
+ EXPORT_SYMBOL(wcd939x_mbhc_get_impedance);
+@@ -2190,5 +2190,5 @@ int wcd939x_mbhc_hs_detect(struct snd_soc_component *component,
+ 	}
+ 
+-	return wcd_mbhc_start(&wcd939x_mbhc->wcd_mbhc, mbhc_cfg);
++	return houji_wcd_mbhc_start(&wcd939x_mbhc->wcd_mbhc, mbhc_cfg);
+ }
+ EXPORT_SYMBOL(wcd939x_mbhc_hs_detect);
+@@ -2219,5 +2219,5 @@ void wcd939x_mbhc_hs_detect_exit(struct snd_soc_component *component)
+ 		return;
+ 	}
+-	wcd_mbhc_stop(&wcd939x_mbhc->wcd_mbhc);
++	houji_wcd_mbhc_stop(&wcd939x_mbhc->wcd_mbhc);
+ }
+ EXPORT_SYMBOL(wcd939x_mbhc_hs_detect_exit);
+@@ -2244,5 +2244,5 @@ void wcd939x_mbhc_ssr_down(struct wcd939x_mbhc *mbhc,
+ 
+ 	wcd939x_mbhc_hs_detect_exit(component);
+-	wcd_mbhc_deinit(wcd_mbhc);
++	houji_wcd_mbhc_deinit(wcd_mbhc);
+ }
+ EXPORT_SYMBOL(wcd939x_mbhc_ssr_down);
+@@ -2274,5 +2274,5 @@ int wcd939x_mbhc_post_ssr_init(struct wcd939x_mbhc *mbhc,
+ 	snd_soc_component_update_bits(component, WCD939X_MBHC_MECH,
+ 				0x20, 0x20);
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb, &intr_ids,
+ 			    wcd_mbhc_registers, WCD939X_ZDET_SUPPORTED);
+ 	if (ret) {
+@@ -2341,5 +2341,5 @@ int wcd939x_mbhc_init(struct wcd939x_mbhc **mbhc,
+ 	wcd_mbhc->micb_mv = pdata->micbias.micb2_mv;
+ 
+-	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
++	ret = houji_wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
+ 				&intr_ids, wcd_mbhc_registers,
+ 				WCD939X_ZDET_SUPPORTED);
+@@ -2404,5 +2404,5 @@ void wcd939x_mbhc_deinit(struct snd_soc_component *component)
+ 		timer_delete(&wcd939x_mbhc->rdown_timer);
+ #endif
+-		wcd_mbhc_deinit(&wcd939x_mbhc->wcd_mbhc);
++		houji_wcd_mbhc_deinit(&wcd939x_mbhc->wcd_mbhc);
+ 		devm_kfree(component->dev, wcd939x_mbhc);
+ 	}
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x.c
+index 088fe0c..400134f 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd939x/wcd939x.c
+@@ -1234,5 +1234,5 @@ static void wcd939x_config_2Vpk_mode(struct snd_soc_component *component,
+ 		return;
+ 
+-	rc = wcd_mbhc_get_impedance(&wcd939x->mbhc->wcd_mbhc, &zl, &zr);
++	rc = houji_wcd_mbhc_get_impedance(&wcd939x->mbhc->wcd_mbhc, &zl, &zr);
+ 	if (rc) {
+ 		dev_err_ratelimited(component->dev, "%s: Unable to get impedance for 2Vpk mode", __func__);
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9xxx-common-v2.c b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9xxx-common-v2.c
+index 9143269..8bb1d44 100644
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9xxx-common-v2.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/wcd9xxx-common-v2.c
+@@ -616,5 +616,5 @@ static void wcd_clsh_set_gain_path(struct snd_soc_component *component,
+ }
+ 
+-static void wcd_clsh_set_hph_mode(struct snd_soc_component *component,
++static void houji_wcd_clsh_set_hph_mode(struct snd_soc_component *component,
+ 				  int mode)
+ {
+@@ -952,5 +952,5 @@ static void wcd_clsh_state_hph_lo(struct snd_soc_component *component,
+ 				wcd_clsh_set_flyback_vneg_ctl(component, false);
+ 				wcd_clsh_set_buck_mode(component, mode);
+-				wcd_clsh_set_hph_mode(component, mode);
++				houji_wcd_clsh_set_hph_mode(component, mode);
+ 				wcd_clsh_set_gain_path(component, mode);
+ 			} else {
+@@ -1044,5 +1044,5 @@ static void wcd_clsh_state_hph_lo(struct snd_soc_component *component,
+ 						WCD9XXX_A_CDC_RX2_RX_PATH_CFG0,
+ 						0x40, 0x40);
+-			wcd_clsh_set_hph_mode(component, hph_mode);
++			houji_wcd_clsh_set_hph_mode(component, hph_mode);
+ 		}
+ 	}
+@@ -1122,8 +1122,8 @@ static void wcd_clsh_state_hph_r(struct snd_soc_component *component,
+ 		wcd_clsh_set_buck_mode(component, mode);
+ 		wcd_clsh_buck_ctrl(component, clsh_d, mode, true);
+-		wcd_clsh_set_hph_mode(component, mode);
++		houji_wcd_clsh_set_hph_mode(component, mode);
+ 		wcd_clsh_set_gain_path(component, mode);
+ 	} else {
+-		wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
++		houji_wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
+ 
+ 		if (mode != CLS_AB && mode != CLS_AB_HIFI) {
+@@ -1183,8 +1183,8 @@ static void wcd_clsh_state_hph_l(struct snd_soc_component *component,
+ 		wcd_clsh_set_buck_mode(component, mode);
+ 		wcd_clsh_buck_ctrl(component, clsh_d, mode, true);
+-		wcd_clsh_set_hph_mode(component, mode);
++		houji_wcd_clsh_set_hph_mode(component, mode);
+ 		wcd_clsh_set_gain_path(component, mode);
+ 	} else {
+-		wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
++		houji_wcd_clsh_set_hph_mode(component, CLS_H_NORMAL);
+ 
+ 		if (mode != CLS_AB && mode != CLS_AB_HIFI) {
+diff --git a/techpacks-conn/src/audio-kernel/dsp/audio_prm.c b/techpacks-conn/src/audio-kernel/dsp/audio_prm.c
+index 3f47a18..cacc52a 100644
+--- a/techpacks-conn/src/audio-kernel/dsp/audio_prm.c
++++ b/techpacks-conn/src/audio-kernel/dsp/audio_prm.c
+@@ -126,5 +126,5 @@ static int prm_gpr_send_pkt(struct gpr_pkt *pkt, wait_queue_head_t *wait)
+ 	pr_info("prm sending pkt with token 0x%x, opcode 0x%x\n", pkt->hdr.token, pkt->hdr.opcode);
+ 
+-	ret = gpr_send_pkt(g_prm.adev, pkt);
++	ret = houji_gpr_send_pkt(g_prm.adev, pkt);
+ 	if (ret < 0) {
+ 		pr_err("%s: packet not transmitted %d\n", __func__, ret);
+diff --git a/techpacks-conn/src/audio-kernel/dsp/spf-core.c b/techpacks-conn/src/audio-kernel/dsp/spf-core.c
+index 54cb44b..fd02ce9 100644
+--- a/techpacks-conn/src/audio-kernel/dsp/spf-core.c
++++ b/techpacks-conn/src/audio-kernel/dsp/spf-core.c
+@@ -135,5 +135,5 @@ static bool __spf_core_is_apm_ready(struct spf_core *core)
+ 	dev_err_ratelimited(spf_core_priv->dev, "%s: send_command ret\n", __func__);
+ 
+-	rc = gpr_send_pkt(adev, &pkt);
++	rc = houji_gpr_send_pkt(adev, &pkt);
+ 	if (rc < 0) {
+ 		ret = false;
+@@ -239,5 +239,5 @@ void spf_core_apm_close_all(void)
+ 	dev_info_ratelimited(spf_core_priv->dev, "%s: send_command \n", __func__);
+ 
+-	rc = gpr_send_pkt(adev, &pkt);
++	rc = houji_gpr_send_pkt(adev, &pkt);
+ 	if (rc < 0) {
+ 		dev_err_ratelimited(spf_core_priv->dev, "%s: send_pkt_failed %d\n",
+diff --git a/techpacks-conn/src/audio-kernel/include/asoc/wcd-clsh.h b/techpacks-conn/src/audio-kernel/include/asoc/wcd-clsh.h
+index f190bd1..06b6280 100644
+--- a/techpacks-conn/src/audio-kernel/include/asoc/wcd-clsh.h
++++ b/techpacks-conn/src/audio-kernel/include/asoc/wcd-clsh.h
+@@ -97,5 +97,5 @@ extern void wcd_cls_h_fsm(struct snd_soc_component *component,
+ 
+ extern void wcd_cls_h_init(struct wcd_clsh_cdc_info *clsh);
+-extern void wcd_clsh_set_hph_mode(struct snd_soc_component *component,
++extern void houji_wcd_clsh_set_hph_mode(struct snd_soc_component *component,
+ 				  int mode);
+ #else
+@@ -111,5 +111,5 @@ static inline extern void wcd_cls_h_init(struct wcd_clsh_cdc_info *clsh)
+ }
+ 
+-static inline extern void wcd_clsh_set_hph_mode(struct snd_soc_component *component,
++static inline extern void houji_wcd_clsh_set_hph_mode(struct snd_soc_component *component,
+ 				  int mode)
+ {
+diff --git a/techpacks-conn/src/audio-kernel/include/asoc/wcd-mbhc-v2-api.h b/techpacks-conn/src/audio-kernel/include/asoc/wcd-mbhc-v2-api.h
+index ef5efc6..7c8f7ff 100644
+--- a/techpacks-conn/src/audio-kernel/include/asoc/wcd-mbhc-v2-api.h
++++ b/techpacks-conn/src/audio-kernel/include/asoc/wcd-mbhc-v2-api.h
+@@ -8,21 +8,21 @@
+ 
+ #if IS_ENABLED(CONFIG_SND_SOC_WCD_MBHC)
+-int wcd_mbhc_start(struct wcd_mbhc *mbhc,
++int houji_wcd_mbhc_start(struct wcd_mbhc *mbhc,
+ 		       struct wcd_mbhc_config *mbhc_cfg);
+-void wcd_mbhc_stop(struct wcd_mbhc *mbhc);
+-int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
++void houji_wcd_mbhc_stop(struct wcd_mbhc *mbhc);
++int houji_wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
+ 		      const struct wcd_mbhc_cb *mbhc_cb,
+ 		      const struct wcd_mbhc_intr *mbhc_cdc_intr_ids,
+ 		      struct wcd_mbhc_register *wcd_mbhc_regs,
+ 		      bool impedance_det_en);
+-int wcd_mbhc_get_impedance(struct wcd_mbhc *mbhc, uint32_t *zl,
++int houji_wcd_mbhc_get_impedance(struct wcd_mbhc *mbhc, uint32_t *zl,
+ 			   uint32_t *zr);
+-void wcd_mbhc_deinit(struct wcd_mbhc *mbhc);
++void houji_wcd_mbhc_deinit(struct wcd_mbhc *mbhc);
+ 
+ #else
+-static inline void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
++static inline void houji_wcd_mbhc_stop(struct wcd_mbhc *mbhc)
+ {
+ }
+-int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
++int houji_wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
+ 		      const struct wcd_mbhc_cb *mbhc_cb,
+ 		      const struct wcd_mbhc_intr *mbhc_cdc_intr_ids,
+@@ -32,10 +32,10 @@ int wcd_mbhc_init(struct wcd_mbhc *mbhc, struct snd_soc_component *component,
+ 	return 0;
+ }
+-static inline int wcd_mbhc_start(struct wcd_mbhc *mbhc,
++static inline int houji_wcd_mbhc_start(struct wcd_mbhc *mbhc,
+ 				 struct wcd_mbhc_config *mbhc_cfg)
+ {
+ 	return 0;
+ }
+-static inline int wcd_mbhc_get_impedance(struct wcd_mbhc *mbhc,
++static inline int houji_wcd_mbhc_get_impedance(struct wcd_mbhc *mbhc,
+ 					 uint32_t *zl,
+ 					 uint32_t *zr)
+@@ -45,5 +45,5 @@ static inline int wcd_mbhc_get_impedance(struct wcd_mbhc *mbhc,
+ 	return -EINVAL;
+ }
+-static inline void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
++static inline void houji_wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
+ {
+ }
+diff --git a/techpacks-conn/src/audio-kernel/include/ipc/gpr-lite.h b/techpacks-conn/src/audio-kernel/include/ipc/gpr-lite.h
+index 9f5e3cf..7cfed5f 100644
+--- a/techpacks-conn/src/audio-kernel/include/ipc/gpr-lite.h
++++ b/techpacks-conn/src/audio-kernel/include/ipc/gpr-lite.h
+@@ -283,5 +283,5 @@ void gpr_driver_unregister(struct gpr_driver *drv);
+ 			gpr_driver_unregister)
+ 
+-int gpr_send_pkt(struct gpr_device *adev, struct gpr_pkt *pkt);
++int houji_gpr_send_pkt(struct gpr_device *adev, struct gpr_pkt *pkt);
+ 
+ enum gpr_subsys_state gpr_get_modem_state(void);
+diff --git a/techpacks-conn/src/audio-kernel/ipc/audio-pkt.c b/techpacks-conn/src/audio-kernel/ipc/audio-pkt.c
+index 3878096..ad111fa 100644
+--- a/techpacks-conn/src/audio-kernel/ipc/audio-pkt.c
++++ b/techpacks-conn/src/audio-kernel/ipc/audio-pkt.c
+@@ -592,5 +592,5 @@ static ssize_t audio_pkt_write(struct file *file, const char __user *buf,
+ 		goto free_kbuf;
+ 	}
+-	ret = gpr_send_pkt(ap_priv->adev,(struct gpr_pkt *) kbuf);
++	ret = houji_gpr_send_pkt(ap_priv->adev,(struct gpr_pkt *) kbuf);
+ 	if (ret < 0) {
+ 		AUDIO_PKT_ERR("APR Send Packet Failed ret -%d\n", ret);
+diff --git a/techpacks-conn/src/audio-kernel/ipc/gpr-lite.c b/techpacks-conn/src/audio-kernel/ipc/gpr-lite.c
+index 80ec08a..4ec542e 100644
+--- a/techpacks-conn/src/audio-kernel/ipc/gpr-lite.c
++++ b/techpacks-conn/src/audio-kernel/ipc/gpr-lite.c
+@@ -82,5 +82,5 @@ static void gpr_subsys_notif_deregister(char *client_name)
+ 
+ /**
+- * gpr_send_pkt() - Send a gpr message from gpr device
++ * houji_gpr_send_pkt() - Send a gpr message from gpr device
+  *
+  * @adev: Pointer to previously registered gpr device.
+@@ -89,5 +89,5 @@ static void gpr_subsys_notif_deregister(char *client_name)
+  * Return: Will be an negative and/or packet size on success.
+  */
+-int gpr_send_pkt(struct gpr_device *adev, struct gpr_pkt *pkt)
++int houji_gpr_send_pkt(struct gpr_device *adev, struct gpr_pkt *pkt)
+ {
+ 	struct gpr *gpr;
+@@ -146,5 +146,5 @@ int gpr_send_pkt(struct gpr_device *adev, struct gpr_pkt *pkt)
+ 	return ret ? ret : pkt_size;
+ }
+-EXPORT_SYMBOL_GPL(gpr_send_pkt);
++EXPORT_SYMBOL_GPL(houji_gpr_send_pkt);
+ 
+  /**
