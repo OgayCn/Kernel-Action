@@ -64,7 +64,7 @@ def disk(path, mode):
         f.truncate(length)
 
 
-def guest(binary, mode):
+def guard(mode):
     script = (HERE / "guard-storage.sh").read_text(encoding="utf-8")
     # This guest has a PCI UFS host. Keep the phone-only guard in one test.
     if mode != "foreign":
@@ -79,6 +79,11 @@ def guest(binary, mode):
     if mode == "nonzero":
         assert script.count('if="$node"') == 1
         script = script.replace('if="$node"', 'if=/original')
+    return script
+
+
+def guest(binary, mode):
+    script = guard(mode)
     init = r"""#!/bin/busybox sh
 export PATH=/bin LC_ALL=C
 /bin/busybox --install -s /bin || poweroff -f

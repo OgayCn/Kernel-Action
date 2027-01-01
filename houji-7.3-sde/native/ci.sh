@@ -19,6 +19,7 @@ base=(--kernel "$inputs/Image" --ramdisk "$inputs/initramfs.cpio.gz")
 apps=(--starter "$tmp/start" --volume "$tmp/volume")
 files=("${base[@]}" "${apps[@]}" --module-tree "$tmp/modules")
 python3 -B "$here/test-fragment.py" "${files[@]}"
+python3 -B "$here/test-closure.py" "${files[@]}" --test-volume "$tmp/test-volume" --dtb "$inputs/ci-only/native-rgb.dtb"
 python3 -B "$here/test-report.py" "${base[@]}"
 python3 -B "$here/test-start.py" "${base[@]}" "${apps[@]}" --test-volume "$tmp/test-volume"
 if [ "$mode" = full ]; then
