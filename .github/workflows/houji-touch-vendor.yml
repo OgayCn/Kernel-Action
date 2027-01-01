@@ -59,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           cd houji-7.3/touch-vendor
-          for test in core frame panel; do
+          for test in core frame panel power spi connect panel-id; do
             gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
               "test-$test.c" -o "$RUNNER_TEMP/test-$test"
             "$RUNNER_TEMP/test-$test"
@@ -95,6 +95,12 @@ jobs:
           grep -E 'warning:' build.log | sort -u | head -40 || true
           echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  Module.symvers' | sha256sum -c -
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-cert-list.py" .
+      - uses: actions/cache/save@v5
+        if: steps.kernel.outcome == 'success'
+        continue-on-error: true
+        with:
+          path: ~/.cache/ccache
+          key: houji73-ccache-${{ github.run_id }}
       - name: 链接并验证全部版本化导入、模块依赖和设备别名
         run: |
           set -euo pipefail

@@ -50,7 +50,7 @@ def patch(out):
         data = "".join(rows + original[pos:]).encode()
         assert result == "result " + sha(data), name
         path.write_bytes(data)
-    assert len(seen) == 13
+    assert len(seen) == 14
 
 
 def stage(repo, out):
@@ -70,7 +70,9 @@ def stage(repo, out):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(item.read_bytes().replace(b"\r\n", b"\n"))
     patch(out)
-    for header in ("houji-panel.h", "houji-core.h", "houji-platform.h", "houji-frame.h"):
+    for header in ("houji-panel.h", "houji-core.h", "houji-platform.h", "houji-frame.h",
+                   "houji-power.h", "houji-spi.h", "houji-io.h", "houji-connect.h",
+                   "houji-report.h", "houji-panel-id.h"):
         shutil.copyfile(HERE / header, out / header)
     lines = ["ccflags-y += -I$(src) -I$(src)/xiaomi -I$(src)/synaptics_tcm2 -I$(src)/synaptics_tcm2/tcm"]
     common = set(meta["options"][CORE])
@@ -89,7 +91,7 @@ def stage(repo, out):
         for s in sources:
             assert re.fullmatch(r"[\w/]+\.c", s) and (out / s).is_file()
     (out / "Kbuild").write_text("\n".join(lines) + "\n")
-    print("PASS 13 source pairs, 19 inputs, 2 modules")
+    print("PASS 14 source pairs, 19 inputs, 2 modules")
 
 
 def verify(k, out):

@@ -1,33 +1,48 @@
 file synaptics_tcm2/syna_tcm2.c
 base ebd1bdd54b39d5886ee429f057f106bb30a26844d6d092dd7758a2212c16946a
-result ac2d9cd64402806358d7df9a0a444bba3c209b4f462eb45f9a834d542d6f0829
+result 14dfd466f5e120cd3be101a6622061582f9fb718094e07e09cad6758118ac73b
 edit 41 0 1
 +#include <linux/spi/spi.h>
 edit 42 0 1
 +#include "houji-core.h"
+edit 588 0 2
++	if (!input_dev)
++		return -ENODEV;
+edit 842 1 1
++	if (READ_ONCE(tcm->enable_touch_raw) && (tcm->pwr_state == PWR_ON) && (code == REPORT_THP))
+edit 897 1 4
++	retval = gpiod_to_irq(attn->irq_gpiod);
++	if (retval <= 0)
++		return retval ?: -EINVAL;
++	attn->irq_id = retval;
+edit 916 0 1
++		attn->irq_id = 0;
+edit 1131 27 0
+edit 1653 6 0
 edit 1662 0 1
 +	syna_xiaomi_touch_remove(tcm);
+edit 1684 0 2
++#include "houji-connect.h"
++
 edit 1723 1 1
 +		goto err_detect_dev;
-edit 1797 1 5
-+	retval = syna_xiaomi_touch_probe(tcm);
-+	if (retval) {
-+		syna_dev_release_irq(tcm);
-+		goto err_request_irq;
-+	}
-edit 1801 0 6
-+	if (!tcm->reflash_workqueue) {
-+		syna_dev_release_irq(tcm);
-+		syna_xiaomi_touch_remove(tcm);
-+		retval = -ENOMEM;
-+		goto err_request_irq;
-+	}
+edit 1750 55 3
++	retval = houji_touch_connect(tcm, retval);
++	if (retval)
++		goto err_detect_dev;
+edit 1827 4 0
 edit 1865 0 5
 +static void houji_touch_panel_update(bool awake)
 +{
 +	schedule_resume_suspend_work(TOUCH_ID, awake);
 +}
 +
+edit 1887 1 3
++	if (!pdev->dev.parent || pdev->dev.parent->bus != &spi_bus_type)
++		return -ENODEV;
++	hw_if = dev_get_drvdata(pdev->dev.parent);
+edit 1921 3 0
+edit 1925 1 0
 edit 1950 0 11
 +	if (!hw_if->pdev) {
 +		retval = -ENODEV;
@@ -57,12 +72,23 @@ edit 2071 1 1
 edit 2112 0 2
 +	device_init_wakeup(&pdev->dev, false);
 +	platform_set_drvdata(pdev, NULL);
+edit 2153 1 1
++		.name = "houji-tcm-child",
+edit 2185 1 4
++	retval = platform_driver_register(&syna_dev_driver);
++	if (retval)
++		syna_hw_interface_exit();
++	return retval;
 end
 file synaptics_tcm2/syna_tcm2.h
 base f7afc6983f14aee73f5b8052663a425cb7e26fabea3c85fdb610a480173bdbb6
-result 4b393cc4e18c62306fc4841b314992a87e71cf3f685c596e11ab94676b0df3ce
+result 8d3d972e096f43f62c5ef9016ae341cabc3315cfd6c0ee2be96f61f3c999e5d4
 edit 47 0 1
 +#include "houji-panel.h"
+edit 158 9 2
++/* Keep explicit firmware maintenance available to the existing driver.
++ * The N3 connect path never schedules a firmware update. */
+edit 355 2 0
 edit 489 0 2
 +	struct houji_panel_link panel_link;
 +	u64 houji_frame_count;
@@ -71,11 +97,62 @@ edit 527 1 1
 end
 file synaptics_tcm2/syna_tcm2_platform_spi.c
 base fae4a43215e6593ee855513bfb8a2ad57c18cfc9ee8a58a487e748111d2cbcbf
-result 506985c339d43f3ca5dd7082aba5ee28aa72e5efb6cbbb29bb96d908c960dafa
+result 5113621d6940e7d0aa1bec0d36500398a7b93dd5e2440885ee2f38ba1ba722b7
 edit 52 1 1
 +#define SPI_MODULE_NAME "houji-n3-tcm"
+edit 58 0 8
++static unsigned int xfer_count;
++static atomic_t houji_spi_claimed = ATOMIC_INIT(0);
++#include "houji-power.h"
++struct houji_transport {
++	struct syna_hw_interface hw;
++	struct houji_rails rails;
++	struct mutex power_lock;
++};
+edit 193 10 0
+edit 280 1 1
++	retval = syna_spi_parse_gpiod(dev, "irq", &attn->irq_gpiod);
+edit 357 1 1
++	retval = syna_spi_parse_gpiod(dev, "reset", &rst->reset_gpiod);
+edit 486 46 1
++#include "houji-io.h"
+edit 601 1 1
++		retval = syna_spi_alloc_mem(&spi->dev, 1, rd_len);
+edit 603 1 1
++		retval = syna_spi_alloc_mem(&spi->dev, rd_len, rd_len);
+edit 730 1 1
++		retval = syna_spi_alloc_mem(&spi->dev, 1, wr_len);
+edit 732 1 1
++		retval = syna_spi_alloc_mem(&spi->dev, wr_len, wr_len);
+edit 820 27 0
+edit 897 14 1
++static int syna_spi_power_on(struct syna_hw_interface *hw, bool enable)
+edit 912 40 9
++	struct houji_transport *bus = container_of(hw, struct houji_transport, hw);
++	int ret;
++
++	mutex_lock(&bus->power_lock);
++	ret = houji_rails_set(&bus->rails, enable);
++	if (!ret)
++		syna_pal_sleep_ms(hw->bdata_pwr.power_delay_ms);
++	mutex_unlock(&bus->power_lock);
++	return ret;
+edit 954 14 1
++static void houji_rails_cleanup(void *data)
+edit 969 2 3
++	struct houji_transport *bus = data;
++	struct spi_device *spi = bus->hw.pdev;
++	int ret = houji_rails_set(&bus->rails, false);
+edit 972 164 2
++	if (ret)
++		dev_err(&spi->dev, "N3 rail shutdown failed: %d\n", ret);
+edit 1204 1 1
++static const struct syna_hw_interface houji_defaults = {
+edit 1231 137 1
++#include "houji-spi.h"
 edit 1381 1 1
 +		.compatible = "xiaomi,houji-n3-tcm",
+edit 1432 15 0
 end
 file synaptics_tcm2/syna_tcm2_runtime.h
 base b933f6052558b51e81ea60d4c3c78645c004b8bcc4873357e6fea2ae260eba34
@@ -85,10 +162,45 @@ edit 643 31 0
 end
 file synaptics_tcm2/syna_xiaomi_driver.c
 base 7bd6af87a974052cbf323128816ef54d4de86288bd4e88d26fadf82c55aa3a40
-result 6116f838a3248be8f6fe9c9a986ba4c47b02250bd63d08d6b863c3b16cb280b7
+result ba7e1994cbced7320bf8842dfba5525f63afb79457b10d812bd39aff22f42f6a
 edit 2 1 0
 edit 7 0 1
 +#include "houji-frame.h"
+edit 358 0 2
++#include "houji-panel-id.h"
++
+edit 361 2 0
+edit 365 0 1
++	static_assert(BOOT_CONFIG_SIZE == sizeof(xiaomi_driver_data.lockdown_info));
+edit 384 24 9
++	syna_tcm_buf_init(&rd_data);
++	retval = syna_tcm_read_flash_area(tcm->tcm_dev, AREA_BOOT_CONFIG, &rd_data,
++					  DEFAULT_FLASH_READ_DELAY);
++	if (retval >= 0 && IS_NOT_APP_FW_MODE(tcm->tcm_dev->dev_mode))
++		retval = -EIO;
++	if (retval >= 0)
++		retval = houji_panel_id(&rd_data, xiaomi_driver_data.lockdown_info);
++	syna_tcm_buf_release(&rd_data);
++	if (!retval)
+edit 409 4 0
+edit 508 0 4
++#include "houji-report.h"
++
++static DEFINE_MUTEX(houji_route_lock);
++
+edit 510 2 1
++	int ret;
+edit 513 23 4
++	mutex_lock(&houji_route_lock);
++	ret = tcm ? houji_report_select(tcm, en) : -ENODEV;
++	mutex_unlock(&houji_route_lock);
++	return ret;
+edit 702 1 5
++	retval = of_property_read_u32(np, "synaptics,config-array-size", &value);
++	if (!retval && (value != 1 || of_get_child_count(np) != value))
++		return -EINVAL;
++	if (!retval)
++		xiaomi_bdata.config_array_size = value;
 edit 1180 3 3
 +	struct tp_frame *thp_frame;
 +	struct tcm_buffer *pevent_data = &tcm_hcd->event_data;
@@ -105,19 +217,58 @@ edit 1212 1 1
 +	thp_frame->frm_cnt = tcm_hcd->houji_frame_count++;
 edit 1217 14 0
 edit 1741 1 1
-+int syna_xiaomi_touch_probe(struct syna_tcm *syna_tcm)
-edit 1743 0 1
++static int houji_setup_xiaomi(struct syna_tcm *syna_tcm)
+edit 1743 1 1
 +	int ret;
-edit 1751 1 1
+edit 1751 1 4
 +		return -EINVAL;
-edit 1823 3 3
++	memset(&hardware_param, 0, sizeof(hardware_param));
++	memset(&hardware_operation, 0, sizeof(hardware_operation));
++	mutex_lock(&houji_route_lock);
+edit 1753 0 1
++	mutex_unlock(&houji_route_lock);
+edit 1757 8 8
++	/* The controller metadata read can briefly leave application mode.
++	 * Refresh app info and touch report state after returning. */
++	ret = syna_tcm_lockdown_info();
++	if (ret < 0)
++		return ret;
++	ret = tcm->dev_set_up_app_fw(tcm);
++	if (ret < 0)
++		return ret;
+edit 1766 0 3
++	if (!xiaomi_bdata.config_file_name ||
++	    strcmp(xiaomi_bdata.config_file_name, "houji_syna_thp_config.ini"))
++		return -EINVAL;
+edit 1823 4 3
 +	ret = register_touch_panel(&spi->dev, TOUCH_ID, &hardware_param, &hardware_operation);
 +	if (ret)
 +		return ret;
 edit 1844 0 1
 +	return 0;
-edit 1848 4 1
+edit 1846 1 1
++static void houji_drop_route(struct syna_tcm *controller)
+edit 1848 1 5
++	mutex_lock(&houji_route_lock);
++	if (tcm == controller)
++		tcm = NULL;
++	mutex_unlock(&houji_route_lock);
++}
+edit 1850 2 12
++int syna_xiaomi_touch_probe(struct syna_tcm *syna_tcm)
++{
++	int ret = houji_setup_xiaomi(syna_tcm);
++
++	if (ret)
++		houji_drop_route(syna_tcm);
++	return ret;
++}
++
++void syna_xiaomi_touch_remove(struct syna_tcm *syna_tcm)
++{
 +	cancel_delayed_work_sync(&syna_tcm->signal_work);
+edit 1853 0 1
++	houji_drop_route(syna_tcm);
 end
 file synaptics_tcm2/syna_xiaomi_driver.h
 base d56a39bc27efe5926f24e0f656e122a21b655febd88f5d1e90a08a8d35c30a36
@@ -282,6 +433,30 @@ edit 900 0 2
 +
 edit 904 1 1
 +		.name	= "houji-touch-core",
+end
+file xiaomi/xiaomi_touch_device.c
+base 699c1561e5d1c03ec6db79f977af4ea00d37ca5fec6d0213e5b5b18d5be65bcf
+result 3f3fed505a22dde4172d1fbf4682bc60b74faf64bee18686d1eb638f5029ff98
+edit 145 1 5
++	ret = input_mt_init_slots(input_dev, MAX_TOUCH_ID, INPUT_MT_DIRECT);
++	if (ret) {
++		input_free_device(input_dev);
++		return NULL;
++	}
+edit 150 0 5
++	report_point_mmap_addr_init();
++	if (!report_point_mmap_base) {
++		input_free_device(input_dev);
++		return NULL;
++	}
+edit 151 1 2
++	if (ret) {
++		report_point_mmap_addr_release();
+edit 158 1 0
+edit 174 2 0
+edit 177 0 2
++	input_unregister_device(input_dev);
++	mutex_destroy(&ts_report_mutex[touch_id]);
 end
 file xiaomi/xiaomi_touch_evdev.c
 base 35ff84b63c3665a8a93739cba5b5c440efddc96ca2a952affd7511bd3e9c4218
