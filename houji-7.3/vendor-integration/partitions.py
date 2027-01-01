@@ -20,6 +20,25 @@ TRANSPORT = {"virtio_pci", "virtio_blk"}
 BOARD = set("""fastrpc hci_uart nxp_nci_i2c qcom_battmgr pci_pwrctrl_pwrseq coresight_funnel
                qcom_hv_haptics qcom_q6v5_pas ath12k_wifi7""".split())
 BUS = {"bam_dma", "slimbus", "slim_qcom_ngd_ctrl"}
+GRAPHICS = {"msm_drm": "gabe499b28a74-dirty", "msm_kgsl": "g7f4e7b2763c0-dirty"}
+BUILTIN = ["arm_smmu", "nvmem_qfprom", "socinfo"]
+GOVERNORS = ["governor_msm_adreno_tz", "governor_gpubw_mon", "governor_msm_adreno_ro"]
+
+
+def guest_dtb(cmd, dst):
+    # Only this disposable virt machine gets the empty, disabled container.
+    # Do not describe an MDSS, panel, GPU, interrupts or phone addresses.
+    probe = cmd.copy()
+    probe[probe.index("-machine") + 1] += ",dumpdtb=" + str(dst)
+    sp.run(probe, check=True, stdin=sp.DEVNULL, timeout=30)
+    assert sp.check_output(["fdtget", dst, "/", "compatible"], text=True).strip() == "linux,dummy-virt"
+    node = "/houji-display-test"
+    assert "houji-display-test" not in sp.check_output(["fdtget", "-l", dst, "/"], text=True).split()
+    sp.run(["fdtput", "-c", dst, node], check=True)
+    for key, val in (("status", "disabled"), ("compatible", "houji,sde-holder")):
+        sp.run(["fdtput", "-t", "s", dst, node, key, val], check=True)
+        assert sp.check_output(["fdtget", dst, node, key], text=True).strip() == val
+    assert not sp.check_output(["fdtget", "-l", dst, node]).strip()
 
 
 def resolve(roots, deps):
@@ -68,34 +87,57 @@ def softdeps(root, vendor):
     # reported separately and never treated as an operational audio path.
     rows = []
     missing = set()
+    gpu = False
     for row in (root/"modules.softdep").read_text().splitlines():
         data = row.split("#")[0].split()
         if not data:
             continue
-        assert data[0] == "softdep" and data[1].replace("-", "_") in vendor, data
-        assert data[2] == "pre:" and len(data) == 4, data
+        assert len(data) >= 4 and data[0] == "softdep" and data[2] == "pre:", data
+        client = data[1].replace("-", "_")
+        assert client in vendor, data
+        if client == "msm_kgsl":
+            assert not gpu and data[3:] == BUILTIN + GOVERNORS, data
+            built = {field.split(b".", 1)[0] for field in
+                     (root/"modules.builtin.modinfo").read_bytes().split(b"\0")}
+            assert all(name.encode() in built for name in BUILTIN)
+            assert all(name.encode() not in built and name not in vendor for name in GOVERNORS)
+            missing.update(GOVERNORS)
+            rows.append(row)
+            gpu = True
+            print("KGSL built-in providers", BUILTIN, "vendor governors absent", GOVERNORS)
+            continue
+        assert len(data) == 4, data
         target = data[3].replace("-", "_")
         if target not in vendor:
             assert target in {"bt_fm_slim", "btfmcodec", "bt_fm_swr"}, target
             missing.add(target)
         rows.append(row)
-    assert any("qcom_q6v5_pas" in line for line in rows)
+    assert any("qcom_q6v5_pas" in line for line in rows) and gpu == ("msm_kgsl" in vendor)
     print("QEMU optional requests", len(rows), "unavailable", sorted(missing), flush=True)
     return ("\n".join(rows) + "\n").encode()
 
 
-def main(kernel, installed, init, audio_dir, touch_dir):
+def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
+    assert len(graphics) in (0, 2)
     release = (kernel/"include/config/kernel.release").read_text().strip()
     assert release.startswith("7.3.6-android18-houji-4k-")
     root = installed / "lib/modules" / release
-    paths, deps = CHECK["validate"](root, release.encode(), [kernel, audio_dir, touch_dir])
+    paths, deps = CHECK["validate"](root, release.encode(), [kernel, audio_dir, touch_dir, *graphics])
+    assert len(paths) == 309 + len(graphics)
+    late = set(GRAPHICS) if graphics else set()
+    assert set(paths) & GRAPHICS.keys() == late
+    for name in sorted(late):
+        path = root/paths[name]
+        assert not deps[name] and path.name == name + ".ko"
+        assert CHECK["AUDIO"]["info"](path, "scmversion") == GRAPHICS[name]
+        print("PASS same-build graphics", name, GRAPHICS[name], flush=True)
     meta = json.loads((HERE.parent/"audio-vendor/sources.json").read_bytes())
     audio = set(CHECK["AUDIO"]["collect"](meta, root))
     touch = set(CHECK["TOUCH"]["collect"](root)) - {"houji_vm_panel"}
     assert len(audio) == 35 and len(touch) == 2 and "qcom_common" in audio
     assert BOARD <= (PHASE["drivers"]["OF"] | {n for _, n in PHASE["drivers"]["BUS"].values()})
     assert not (audio & touch or (audio | touch) & BOARD)
-    roots = BOARD | audio | touch | BUS
+    roots = BOARD | audio | touch | BUS | late
     sys = resolve(SYSTEM, deps)
     disk = resolve(TRANSPORT, deps)
     vendor = resolve(roots, deps)
@@ -109,6 +151,13 @@ def main(kernel, installed, init, audio_dir, touch_dir):
     base = "lib/modules/" + release
     system, locations = layout(root, paths, deps, batch("kheaders", SYSTEM), {}, "system_dlkm/"+base)
     board, _ = layout(root, paths, deps, batch("fastrpc", roots), locations, "vendor_dlkm/lib/modules")
+    if late:
+        # Keep the same dependency index but make the driver order explicit.
+        load = "vendor_dlkm/lib/modules/modules.load"
+        board[load] = b"".join(line for line in board[load].splitlines(True)
+                              if Path(line.decode().strip()).stem not in late)
+        assert len(board[load].splitlines()) == len(roots - late)
+        board["vendor_dlkm/lib/modules/graphics.load"] = b"msm_drm.ko\nmsm_kgsl.ko\n"
     board["vendor_dlkm/lib/modules/modules.softdep"] = softdeps(root, vendor)
     early, _ = layout(root, paths, deps, ["zsmalloc", "zram"], {}, base)
     drivers, _ = layout(root, paths, deps, ["virtio_pci", "virtio_blk"], {}, "transport")
@@ -119,7 +168,10 @@ def main(kernel, installed, init, audio_dir, touch_dir):
     tree.update({"init": init.read_bytes(), "dev/console": (5,1), "dev/null": (1,3),
                  "lib/firmware/regulatory.db": Path("/lib/firmware/regulatory.db").read_bytes(),
                  **early, **drivers})
-    seen = {"early": EARLY, "system": disk | sys, "board": disk | sys | vendor}
+    seen = {"early": EARLY, "system": disk | sys, "board": disk | sys | (vendor - late)}
+    if late:
+        assert not any(deps[n] & late for n in seen["board"])
+        tree["expected-graphics"] = "\n".join(sorted(seen["board"] | late)) + "\n"
     for stage, names in seen.items():
         tree["expected-"+stage] = "\n".join(sorted(names))+"\n"
     print(f"PASS topology: {len(sys)} system, {len(vendor-sys)} additional vendor, "
@@ -127,8 +179,10 @@ def main(kernel, installed, init, audio_dir, touch_dir):
     with tempfile.TemporaryDirectory() as temp:
         td = Path(temp)
         disks = [create(td, "system_dlkm", system), create(td, "vendor_dlkm", board)]
-        for cpu, alias in (("max", False), ("cortex-a76", True)):
+        for cpu, alias, mode in ((c, a, m) for c, a in (("max", False), ("cortex-a76", True))
+                                 for m in (("absent", "empty") if late else ("base",))):
             tree["use-alias"] = "yes" if alias else "no"
+            tree["graphics-mode"] = mode
             rd = td / "test.gz"
             rd.write_bytes(ARCHIVE(tree))
             cmd = ["qemu-system-aarch64", "-no-user-config", "-nodefaults", "-display", "none",
@@ -136,18 +190,28 @@ def main(kernel, installed, init, audio_dir, touch_dir):
                    "-machine", "virt,gic-version=3", "-cpu", cpu, "-smp", "4", "-m", "2G",
                    *disks[int(alias)], *disks[int(not alias)], "-kernel", kernel/"arch/arm64/boot/Image",
                    "-initrd", rd, "-append", "console=ttyAMA0 rdinit=/init panic=-1 loglevel=7"]
+            if mode == "empty":
+                dtb = td / (cpu + ".dtb")
+                guest_dtb(cmd, dtb)
+                cmd += ["-dtb", dtb]
             p = sp.run(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=180)
             log = p.stdout.decode(errors="replace").replace("\r", "")
             fail = (r"Kernel panic|Internal error:|BUG:|WARNING:|Oops:|Call trace:|Unknown symbol|"
                     r"disagrees about version|module verification failed|already registered|"
                     r"duplicate filename|failed to load regulatory.db|PARTITION fail|CFI failure")
-            expected = [f"{key} live={len(value)}" for key, value in seen.items()] + ["PASS"]
+            expected = [f"{key} live={len(value)}" for key, value in seen.items()]
+            if mode == "empty":
+                expected.append(f"graphics live={len(seen['board'] | late)}")
+            elif mode == "absent":
+                expected.append("no-holder ENODEV")
+                expected.append(f"board live={len(seen['board'])}")
+            expected.append("PASS")
             if (p.returncode or re.search(fail, log) or "reboot: Power down" not in log
                     or re.findall(r"PARTITION (.+)", log) != expected):
                 print([s for s in log.splitlines() if re.search(fail, s) or "PARTITION" in s][:20])
                 print(log[-2400:])
                 raise RuntimeError(cpu + " module replay")
-            print(cpu, "read-only EROFS", "alias" if alias else "direct", expected, flush=True)
+            print(cpu, "read-only EROFS", "alias" if alias else "direct", mode, expected, flush=True)
 
 
 if __name__ == "__main__":

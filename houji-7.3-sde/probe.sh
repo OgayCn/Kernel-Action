@@ -143,6 +143,16 @@ if [ "$full" ]; then
       echo '::error::显示模块没有记录正确的小米源码版本'; exit 1; }
   fi
   echo '显示驱动编译并链接通过'
+  # Optional private install for the joint QEMU test. Keep this separate
+  # from both the normal board output and the original guest module tree.
+  if [[ ${3:-} == --joint-guest ]]; then
+    test "$k" = "$RUNNER_TEMP/k" && test "$out" = "$RUNNER_TEMP/joint-sde" || exit 1
+    test -d "$RUNNER_TEMP/joint-guest/lib/modules"
+    make -s -C "$k" ARCH=arm64 LLVM=1 M="$s/msm" module_srcpath="$s" KERNEL_SRC="$k" DISPLAY_ROOT="$s" \
+      CONFIG_ARCH_PINEAPPLE=y CONFIG_DRM_MSM_DP= CONFIG_DRM_MSM_DP_MST= \
+      INSTALL_MOD_PATH="$RUNNER_TEMP/joint-guest" INSTALL_MOD_STRIP=1 modules_install
+    cp "$s/msm/Module.symvers" "$out/Module.symvers"
+  fi
   # CI 单独编译同一份 Google 源码的虚拟显示模块。只供 QEMU 使用，
   # 不改手机配置、modules_install 结果或任何 AK3 的 ramdisk。
   if [[ ${GITHUB_ACTIONS:-} == true && -d "$GITHUB_WORKSPACE/out" ]]; then

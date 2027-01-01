@@ -4,6 +4,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/statvfs.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <set>
 #include <sstream>
@@ -32,8 +33,8 @@ static void finish(pid_t child, const string& name) {
 }
 
 // Separate process per module. Only PID 1 in the test VM can start this code.
-static void batch(string dir, bool board) {
-    std::istringstream input(read_file(dir + "/modules.load"));
+static void batch(string dir, bool board, bool graphics = false) {
+    std::istringstream input(read_file(dir + (graphics ? "/graphics.load" : "/modules.load")));
     std::vector<std::pair<pid_t, string>> jobs;
     string item;
     bool first = true;
@@ -50,7 +51,7 @@ static void batch(string dir, bool board) {
             char* normal[] = {cmd, b, d, dir.data(), a, item.data(), nullptr};
             _exit((first || !board) ? modprobe_main(7, quiet) : modprobe_main(6, normal));
         }
-        if (first) finish(child, item);
+        if (first || graphics) finish(child, item);
         else jobs.emplace_back(child, item);
         first = false;
     }
@@ -73,6 +74,58 @@ static void verify(const string& stage) {
         if (!actual.count(mod)) dprintf(logfd, "<3>PARTITION missing %s\n", mod.c_str());
     ENSURE(expected == actual);
     dprintf(logfd, "<5>PARTITION %s live=%zu\n", stage.c_str(), actual.size());
+}
+
+static void missing(const string& path) {
+    struct stat st {};
+    ENSURE(lstat(path.c_str(), &st) == -1 && errno == ENOENT);
+}
+
+static void owner(const string& driver, const string& mod) {
+    struct stat actual {}, expected {};
+    string path = "/sys/bus/platform/drivers/" + driver + "/module";
+    ENSURE(!stat(path.c_str(), &actual) && !stat(("/sys/module/" + mod).c_str(), &expected));
+    ENSURE(actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino);
+}
+
+static void graphics_test(const string& path) {
+    string mode = read_file("/graphics-mode");
+    string node = "/sys/firmware/devicetree/base/houji-display-test";
+    missing("/sys/module/msm_drm");
+    missing("/sys/module/msm_kgsl");
+    missing("/sys/bus/platform/drivers/msm_drm");
+    missing("/sys/bus/platform/drivers/kgsl-3d");
+    if (mode == "empty") {
+        ENSURE(read_file(node + "/compatible") == string("houji,sde-holder\0", 17));
+        ENSURE(read_file(node + "/status") == string("disabled\0", 9));
+        ENSURE(read_file(path + "/graphics.load") == "msm_drm.ko\nmsm_kgsl.ko\n");
+        batch(path, true, true);
+        verify("graphics");
+        owner("msm_drm", "msm_drm");
+        owner("msm-dsi-display", "msm_drm");
+        owner("drm_dsi_ctrl", "msm_drm");
+        owner("dsi_phy", "msm_drm");
+        owner("kgsl-3d", "msm_kgsl");
+        owner("kgsl-iommu", "msm_kgsl");
+    } else if (mode == "absent") {
+        missing(node);
+        int fd = open((path + "/msm_drm.ko").c_str(), O_RDONLY | O_CLOEXEC);
+        ENSURE(fd >= 0);
+        ENSURE(syscall(SYS_finit_module, fd, "", 0) == -1 && errno == ENODEV);
+        ENSURE(!close(fd));
+        missing("/sys/module/msm_drm");
+        missing("/sys/bus/platform/drivers/msm_drm");
+        missing("/sys/bus/platform/drivers/msm-dsi-display");
+        dprintf(logfd, "<5>PARTITION no-holder ENODEV\n");
+        verify("board");
+    } else {
+        ENSURE(mode == "base");
+        missing(path + "/graphics.load");
+    }
+    missing("/dev/kgsl-3d0");
+    missing("/sys/class/kgsl/kgsl-3d0");
+    missing("/dev/dri/card0");
+    missing("/sys/class/drm/card0");
 }
 
 static void attach(const string& disk, std::set<string>& mounted) {
@@ -118,6 +171,7 @@ int main() {
     string path = read_file("/use-alias") == "yes" ? "/vendor/lib/modules" : "/vendor_dlkm/lib/modules";
     batch(path, true);
     verify("board");
+    graphics_test(path);
     ENSURE(!access("/sys/bus/slimbus", F_OK));
     ENSURE(!access("/sys/bus/platform/drivers/bam-dma-engine", F_OK));
     ENSURE(!access("/sys/bus/platform/drivers/qcom,slim-ngd", F_OK));
