@@ -91,3 +91,4 @@
 0093-init-keep-sm8650-ram-trial-from-falling-through.patch
 0094-input-haptics-export-the-OF-module-aliases.patch
 0095-misc-fastrpc-houji-retain-sensor-listener-over-suspend.patch
+0096-certs-exclude-alignment-from-X509-list.patch

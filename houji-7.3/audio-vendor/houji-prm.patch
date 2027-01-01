@@ -1,0 +1,362 @@
+Subject: [PATCH] ASoC: match PRM resource completions and require a positive APM reply
+
+Source: https://github.com/ninthcj/SM8650-houji
+Base: 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 after houji-exports
+License: GPL-2.0-only
+
+Initialize synchronization before publishing the GPR driver. Keep the
+existing PRM token format, require the correct service, request and
+resource, and ignore late or duplicate responses. Never mark a failed
+SPF readiness check successful. Keep the request timeout unchanged.
+
+diff --git a/techpacks-conn/src/audio-kernel/dsp/audio_prm.c b/techpacks-conn/src/audio-kernel/dsp/audio_prm.c
+--- a/techpacks-conn/src/audio-kernel/dsp/audio_prm.c
++++ b/techpacks-conn/src/audio-kernel/dsp/audio_prm.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/slab.h>
+ #include <linux/wait.h>
++#include <linux/unaligned.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/sched.h>
+@@ -33,11 +34,14 @@
+ 	struct gpr_device *adev;
+ 	wait_queue_head_t wait;
+ 	struct mutex lock;
++	spinlock_t rx_lock;
++	bool pending;
+ 	bool resp_received;
+-	atomic_t state;
+-	atomic_t status;
++	u32 token;
++	u32 opcode;
++	u32 resource;
++	int result;
+ 	int lpi_pcm_logging_enable;
+-	bool is_adsp_up;
+ 	u32 prm_sleep_api_supported;
+ };
+ 
+@@ -45,120 +49,94 @@
+ 
+ static bool is_apm_ready_check_done = false;
+ 
++static bool prm_accept(struct audio_prm *prm, const struct gpr_hdr *hdr)
++{
++	u32 size = GPR_PKT_GET_PACKET_BYTE_SIZE(hdr->header);
++	u32 offset = GPR_PKT_GET_HEADER_BYTE_SIZE(hdr->header);
++	const u8 *payload;
++	u32 expected;
++
++	if (!prm->pending || hdr->token != prm->token ||
++	    hdr->src_port != PRM_MODULE_INSTANCE_ID || hdr->dst_port != GPR_SVC_ASM ||
++	    hdr->src_domain_id != GPR_IDS_DOMAIN_ID_ADSP_V ||
++	    hdr->dst_domain_id != GPR_IDS_DOMAIN_ID_APPS_V ||
++	    offset < sizeof(*hdr) || size < offset + 2 * sizeof(u32))
++		return false;
++	payload = (const u8 *)hdr + offset;
++	expected = prm->opcode == PRM_CMD_REQUEST_HW_RSC ?
++		   PRM_CMD_RSP_REQUEST_HW_RSC : PRM_CMD_RSP_RELEASE_HW_RSC;
++	if (hdr->opcode == GPR_IBASIC_RSP_RESULT) {
++		if (get_unaligned_le32(payload) != prm->opcode)
++			return false;
++	} else if (hdr->opcode != expected || get_unaligned_le32(payload) != prm->resource) {
++		return false;
++	}
++	prm->result = get_unaligned_le32(payload + sizeof(u32)) ? -EIO : 0;
++	prm->pending = false;
++	WRITE_ONCE(prm->resp_received, true);
++	return true;
++}
++
+ static int audio_prm_callback(struct gpr_device *adev, void *data)
+ {
+-	struct gpr_hdr *hdr = (struct gpr_hdr *)data;
+-	uint32_t *payload =  GPR_PKT_GET_PAYLOAD(uint32_t, data);
+-
+-	//dev_err(&adev->dev, "%s: Payload %x", __func__, hdr->opcode);
+-	switch (hdr->opcode) {
+-	case GPR_IBASIC_RSP_RESULT:
+-		pr_err("%s: Failed response received",__func__);
+-		atomic_set(&g_prm.status, payload[1]);
+-		g_prm.resp_received = true;
+-		break;
+-	case PRM_CMD_RSP_REQUEST_HW_RSC:
+-	case PRM_CMD_RSP_RELEASE_HW_RSC:
+-		/* payload[1] contains the error status for response */
+-		if (payload[1] != 0) {
+-			atomic_set(&g_prm.status, payload[1]);
+-			pr_err("%s: cmd = 0x%x returned error = 0x%x\n",
+-				__func__, payload[0], payload[1]);
+-		}
+-		g_prm.resp_received = true;
+-		/* payload[0] contains the param_ID for response */
+-		switch (payload[0]) {
+-		case PARAM_ID_RSC_AUDIO_HW_CLK:
+-		case PARAM_ID_RSC_LPASS_CORE:
+-		case PARAM_ID_RSC_HW_CORE:
+-		case PARAM_ID_RSC_CPU_LPR:
+-			if (payload[1] != 0)
+-				pr_err("%s: PRM command failed with error %d\n",
+-					__func__, payload[1]);
+-			atomic_set(&g_prm.state, payload[1]);
+-			break;
+-		default:
+-			pr_err("%s: hit default case",__func__);
+-		};
+-		break;
+-	default:
+-		break;
+-	};
+-	if (g_prm.resp_received)
++	unsigned long flags;
++
++	spin_lock_irqsave(&g_prm.rx_lock, flags);
++	if (data && prm_accept(&g_prm, data))
+ 		wake_up(&g_prm.wait);
++	spin_unlock_irqrestore(&g_prm.rx_lock, flags);
+ 	return 0;
+ }
+ 
+-static int prm_gpr_send_pkt(struct gpr_pkt *pkt, wait_queue_head_t *wait)
+-{
+-	int ret = 0;
+-	int retry;
+-	static uint32_t debug_token;
+-
+-	mutex_lock(&g_prm.lock);
+-	pr_debug("%s: enter",__func__);
+-
+-	if (wait)
+-		atomic_set(&g_prm.state, 1);
+-	atomic_set(&g_prm.status, 0);
+-
+-	if (g_prm.adev == NULL) {
+-		pr_err("%s: apr is unregistered\n", __func__);
+-		mutex_unlock(&g_prm.lock);
++static int prm_gpr_send_pkt(struct gpr_pkt *pkt, u32 resource)
++{
++	static u32 debug_token;
++	unsigned long flags;
++	int ret;
++
++	guard(mutex)(&g_prm.lock);
++	if (!g_prm.adev)
+ 		return -ENODEV;
+-	}
+-	if (!is_apm_ready_check_done && g_prm.is_adsp_up &&
+-			(gpr_get_q6_state() == GPR_SUBSYS_LOADED)) {
+-		pr_info("%s: apm ready check not done\n", __func__);
+-		retry = 0;
+-		while (!spf_core_is_apm_ready(GPR_SEND_PKT_APM_TIMEOUT_MS) &&
+-							retry < MAX_RETRY_COUNT) {
++	if (gpr_get_q6_state() != GPR_SUBSYS_LOADED)
++		return -ENETRESET;
++	if (!is_apm_ready_check_done) {
++		int retry = 0;
++
++		while (!spf_core_is_apm_ready(GPR_SEND_PKT_APM_TIMEOUT_MS)) {
++			if (++retry > MAX_RETRY_COUNT)
++				return -EAGAIN;
+ 			msleep(APM_READY_WAIT_DURATION);
+-			++retry;
+ 		}
+ 		is_apm_ready_check_done = true;
+-		pr_info("%s: apm ready check done\n", __func__);
+ 	}
+-	g_prm.resp_received = false;
+-
+-	INSERT_DEBUG_TOKEN(pkt->hdr.token, debug_token);
+-	++debug_token;
+-	pr_info("prm sending pkt with token 0x%x, opcode 0x%x\n", pkt->hdr.token, pkt->hdr.opcode);
++
++	INSERT_DEBUG_TOKEN(pkt->hdr.token, ++debug_token);
++	spin_lock_irqsave(&g_prm.rx_lock, flags);
++	g_prm.pending = true;
++	WRITE_ONCE(g_prm.resp_received, false);
++	g_prm.token = pkt->hdr.token;
++	g_prm.resource = resource;
++	g_prm.opcode = pkt->hdr.opcode;
++	g_prm.result = -ETIMEDOUT;
++	spin_unlock_irqrestore(&g_prm.rx_lock, flags);
+ 
+ 	ret = houji_gpr_send_pkt(g_prm.adev, pkt);
+-	if (ret < 0) {
+-		pr_err("%s: packet not transmitted %d\n", __func__, ret);
+-		mutex_unlock(&g_prm.lock);
+-		return ret;
+-	}
+-
+-	if (wait) {
+-		ret = wait_event_timeout(g_prm.wait,
+-				(g_prm.resp_received),
+-				msecs_to_jiffies(TIMEOUT_MS));
+-		if (!ret) {
+-			pr_err("%s: pkt send timeout\n", __func__);
+-			ret = -ETIMEDOUT;
+-		} else if (atomic_read(&g_prm.status) > 0) {
+-			pr_err("%s: DSP returned error %d\n", __func__,
+-				atomic_read(&g_prm.status));
+-			ret = -EINVAL;
+-		} else {
+-			ret = 0;
+-		}
+-	}
+-
+-	pr_info("rcvd pkt token : 0x%x\n", pkt->hdr.token);
++	if (ret >= 0)
++		wait_event_timeout(g_prm.wait, READ_ONCE(g_prm.resp_received),
++				   msecs_to_jiffies(TIMEOUT_MS));
++
++	spin_lock_irqsave(&g_prm.rx_lock, flags);
++	g_prm.pending = false;
++	if (ret >= 0)
++		ret = g_prm.result;
++	spin_unlock_irqrestore(&g_prm.rx_lock, flags);
+ 	REMOVE_DEBUG_TOKEN(pkt->hdr.token);
+-
+-	pr_debug("%s: exit",__func__);
+-	mutex_unlock(&g_prm.lock);
+ 	return ret;
+ }
+ 
+ void audio_prm_set_lpi_logging_status(int lpi_pcm_logging_enable)
+ {
+-	g_prm.lpi_pcm_logging_enable = lpi_pcm_logging_enable;
++	WRITE_ONCE(g_prm.lpi_pcm_logging_enable, lpi_pcm_logging_enable);
+ }
+ EXPORT_SYMBOL(audio_prm_set_lpi_logging_status);
+ 
+@@ -207,7 +185,7 @@
+ 
+ 	memcpy(&pkt->payload, &prm_lpr_request, sizeof(struct prm_cpu_lpr_request_t));
+ 
+-	ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
++	ret = prm_gpr_send_pkt(pkt, PARAM_ID_RSC_CPU_LPR);
+ 
+ 	kfree(pkt);
+ 	return ret;
+@@ -258,7 +236,7 @@
+ 
+         memcpy(&pkt->payload, &prm_rsc_request, sizeof(prm_cmd_request_hw_core_t));
+ 
+-        ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
++	ret = prm_gpr_send_pkt(pkt, PARAM_ID_RSC_HW_CORE);
+ 
+         kfree(pkt);
+         return ret;
+@@ -329,7 +307,7 @@
+ 	 * Set TX RCG to RCO if lpi pcm logging is enabled and any one of the
+ 	 * tx core clocks are enabled
+ 	 */
+-	if (g_prm.lpi_pcm_logging_enable &&
++	if (READ_ONCE(g_prm.lpi_pcm_logging_enable) &&
+ 		((cfg->clk_id == CLOCK_ID_TX_CORE_MCLK) ||
+ 		 (cfg->clk_id == CLOCK_ID_WSA_CORE_TX_MCLK) ||
+ 		 (cfg->clk_id == CLOCK_ID_WSA2_CORE_TX_MCLK) ||
+@@ -340,7 +318,7 @@
+ 
+ 	memcpy(&pkt->payload, &prm_rsc_request, sizeof(prm_cmd_request_rsc_t));
+ 
+-	ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
++	ret = prm_gpr_send_pkt(pkt, PARAM_ID_RSC_AUDIO_HW_CLK);
+ 
+ 	kfree(pkt);
+ 	return ret;
+@@ -390,7 +368,7 @@
+ 
+         memcpy(&pkt->payload, &prm_rsc_release, sizeof(prm_cmd_release_rsc_t));
+ 
+-        ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
++	ret = prm_gpr_send_pkt(pkt, PARAM_ID_RSC_AUDIO_HW_CLK);
+ 
+         kfree(pkt);
+         return ret;
+@@ -481,7 +459,7 @@
+ 					earpa_config->ear_pa_pkd_cfg.ear_pa_disable_pkd_reg_addr;
+ 
+ 	memcpy(&pkt->payload, &prm_rsc_request_reg_info, sizeof(prm_cmd_request_cdc_duty_cycling_t));
+-	ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
++	ret = prm_gpr_send_pkt(pkt, PARAM_ID_RSC_HW_CODEC_REG_INFO);
+ 	kfree(pkt);
+ 	return ret;
+ }
+@@ -517,12 +495,6 @@
+ 		mutex_lock(&g_prm.lock);
+ 		pr_debug("%s: making apm_ready check false\n", __func__);
+ 		is_apm_ready_check_done = false;
+-		g_prm.is_adsp_up = false;
+-		mutex_unlock(&g_prm.lock);
+-		break;
+-	case AUDIO_NOTIFIER_SERVICE_UP:
+-		mutex_lock(&g_prm.lock);
+-		g_prm.is_adsp_up = true;
+ 		mutex_unlock(&g_prm.lock);
+ 		break;
+ 	default:
+@@ -546,6 +518,7 @@
+ 		return -EPROBE_DEFER;
+ 	}
+ 
++	g_prm.prm_sleep_api_supported = 0;
+ 	ret = of_property_read_u32(adev->dev.of_node,
+ 		"qcom,sleep-api-supported", &g_prm.prm_sleep_api_supported);
+ 	if (ret < 0)
+@@ -566,14 +539,11 @@
+ 	}
+ 
+ 	dev_set_drvdata(&adev->dev, &g_prm);
+-
++	mutex_lock(&g_prm.lock);
+ 	g_prm.adev = adev;
+-
+-	init_waitqueue_head(&g_prm.wait);
+-	g_prm.is_adsp_up = true;
+-	pr_err("%s: prm probe success, Sleep API supported :%d\n",
+-				__func__, g_prm.prm_sleep_api_supported);
+-	return ret;
++	is_apm_ready_check_done = false;
++	mutex_unlock(&g_prm.lock);
++	return 0;
+ }
+ 
+ static int audio_prm_remove(struct gpr_device *adev)
+@@ -582,8 +552,9 @@
+ 
+ 	audio_notifier_deregister("audio_prm");
+ 	mutex_lock(&g_prm.lock);
+-	g_prm.is_adsp_up = false;
+ 	g_prm.adev = NULL;
++	is_apm_ready_check_done = false;
++	dev_set_drvdata(&adev->dev, NULL);
+ 	mutex_unlock(&g_prm.lock);
+ 	return ret;
+ }
+@@ -607,20 +578,20 @@
+ static int __init audio_prm_module_init(void)
+ {
+ 	int ret;
++
++	mutex_init(&g_prm.lock);
++	spin_lock_init(&g_prm.rx_lock);
++	init_waitqueue_head(&g_prm.wait);
+ 	ret = gpr_driver_register(&qcom_audio_prm_driver);
+-
+ 	if (ret)
+-		pr_err("%s: gpr driver register failed = %d\n", __func__, ret);
+-
+-	mutex_init(&g_prm.lock);
+-
++		mutex_destroy(&g_prm.lock);
+ 	return ret;
+ }
+ 
+ static void __exit audio_prm_module_exit(void)
+ {
++	gpr_driver_unregister(&qcom_audio_prm_driver);
+ 	mutex_destroy(&g_prm.lock);
+-	gpr_driver_unregister(&qcom_audio_prm_driver);
+ }
+ 
+ module_init(audio_prm_module_init);
