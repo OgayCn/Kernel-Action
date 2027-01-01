@@ -9,7 +9,7 @@
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v, set) ((v) = (set))
 #define LOGE(...) (logs++)
-struct syna_tcm { void *tcm_dev; bool enable_touch_raw; };
+struct syna_tcm { void *tcm_dev; bool enable_touch_raw, houji_route_confirmed; };
 static struct syna_tcm controller;
 static int events, requests, logs, fail, error;
 static bool input, irq, panel;
@@ -65,8 +65,9 @@ static void syna_dev_release_irq(struct syna_tcm *t)
 }
 static void syna_xiaomi_touch_remove(struct syna_tcm *t)
 {
-	assert(t == &controller && input && !irq && panel);
+	assert(t == &controller && input && irq && panel);
 	panel = false;
+	syna_dev_release_irq(t);
 }
 static void syna_dev_release_input_device(struct syna_tcm *t)
 {
@@ -88,7 +89,6 @@ int main(void)
 		}
 	assert(!houji_touch_connect(&controller, 1));
 	assert(input && irq && panel);
-	syna_dev_release_irq(&controller);
 	syna_xiaomi_touch_remove(&controller);
 	syna_dev_release_input_device(&controller);
 	for (int prior = 0; prior <= 1; prior++)
@@ -96,10 +96,12 @@ int main(void)
 			for (events = 0; events <= 2; events++)
 				for (fail = 0; fail <= 1; fail++) {
 					controller.enable_touch_raw = prior;
+					controller.houji_route_confirmed = true;
 					logs = requests = 0;
 					int restore = events == 2 && prior != next;
 					assert(houji_report_select(&controller, next) == (events ? -EIO : 0));
 					assert(controller.enable_touch_raw == (events ? prior : next));
+					assert(controller.houji_route_confirmed == !events);
 					assert(requests == (events == 1 ? 1 : 2 + restore));
 					assert(report[0] == -(next ? REPORT_TOUCH : REPORT_THP));
 					if (requests >= 2)

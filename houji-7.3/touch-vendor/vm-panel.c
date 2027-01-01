@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Disposable test peer. No SPI, firmware, input events or phone device nodes. */
+#include <linux/input.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/of_platform.h>
+#include <linux/power_supply.h>
+#include "xiaomi_touch.h"
+
+static struct platform_device *core;
+static struct platform_device *peer;
+static int test_metadata(u8 value[8])
+{
+	memcpy(value, "VM-QUEUE", 8);
+	return 0;
+}
+
+static int test_select(int value)
+{
+	return value ? -EIO : 0;
+}
+
+static int test_current(void)
+{
+	return 0;
+}
+
+static hardware_operation_t ops = {
+	.ic_get_lockdown_info = test_metadata,
+	.enable_touch_raw = test_select,
+	.houji_selected_report = test_current,
+};
+static hardware_param_t shape = {
+	.rx_num = 17, .tx_num = 38,
+	.frame_data_page_size = 1, .frame_data_buf_size = 10,
+	.raw_data_page_size = 5, .raw_data_buf_size = 5,
+	.x_resolution = 640, .y_resolution = 480,
+};
+
+static int __init guest_start(void)
+{
+	struct device_node *np;
+	int ret;
+
+	static_assert(sizeof(shape) == 214);
+	static_assert(offsetof(hardware_param_t, lockdown_info) == 13);
+	if (!of_machine_is_compatible("linux,dummy-virt") ||
+	    of_machine_is_compatible("xiaomi,houji"))
+		return -ENODEV;
+	np = of_find_compatible_node(NULL, NULL, "test,houji-queue-only");
+	if (!np)
+		return -ENODEV;
+	peer = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!peer)
+		return -ENODEV;
+
+	core = platform_device_register_simple("houji-touch-core", PLATFORM_DEVID_NONE, NULL, 0);
+	if (IS_ERR(core)) {
+		ret = PTR_ERR(core);
+		goto put;
+	}
+	device_lock(&core->dev);
+	ret = device_is_bound(&core->dev) ? 0 : -ENODEV;
+	device_unlock(&core->dev);
+	if (ret)
+		goto unregister;
+	if (!register_xiaomi_input_dev(0, 640, 480, 0)) {
+		ret = -ENODEV;
+		goto unregister;
+	}
+	ret = register_touch_panel(&peer->dev, 0, &shape, &ops);
+	if (!ret)
+		return 0;
+	unregister_xiaomi_input_dev(0);
+unregister:
+	platform_device_unregister(core);
+put:
+	put_device(&peer->dev);
+	return ret;
+}
+
+static void __exit guest_stop(void)
+{
+	unregister_touch_panel(0);
+	unregister_xiaomi_input_dev(0);
+	platform_device_unregister(core);
+	put_device(&peer->dev);
+}
+
+module_init(guest_start);
+module_exit(guest_stop);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("QEMU virt only, synthetic queue lifecycle test");

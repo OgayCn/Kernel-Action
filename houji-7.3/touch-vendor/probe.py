@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Rebuild the two Houji touch modules in a staging directory. Never install them."""
+"""Build and verify the two Houji modules in a private staging directory."""
 from pathlib import Path
 import hashlib
 import json
@@ -50,7 +50,7 @@ def patch(out):
         data = "".join(rows + original[pos:]).encode()
         assert result == "result " + sha(data), name
         path.write_bytes(data)
-    assert len(seen) == 14
+    assert len(seen) == 15
 
 
 def stage(repo, out):
@@ -72,7 +72,7 @@ def stage(repo, out):
     patch(out)
     for header in ("houji-panel.h", "houji-core.h", "houji-platform.h", "houji-frame.h",
                    "houji-power.h", "houji-spi.h", "houji-io.h", "houji-connect.h",
-                   "houji-report.h", "houji-panel-id.h"):
+                   "houji-report.h", "houji-panel-id.h", "houji-session.h", "houji-wake.h"):
         shutil.copyfile(HERE / header, out / header)
     lines = ["ccflags-y += -I$(src) -I$(src)/xiaomi -I$(src)/synaptics_tcm2 -I$(src)/synaptics_tcm2/tcm"]
     common = set(meta["options"][CORE])
@@ -91,7 +91,7 @@ def stage(repo, out):
         for s in sources:
             assert re.fullmatch(r"[\w/]+\.c", s) and (out / s).is_file()
     (out / "Kbuild").write_text("\n".join(lines) + "\n")
-    print("PASS 14 source pairs, 19 inputs, 2 modules")
+    print("PASS 15 source pairs, 19 inputs, 2 modules")
 
 
 def verify(k, out):
@@ -116,7 +116,10 @@ def verify(k, out):
         required = {b"drm_panel_add_follower", b"drm_panel_remove_follower", b"device_link_add",
                     b"register_touch_panel", b"unregister_touch_panel"}
         if name == TCM:
-            assert required <= set(symbols)
+            assert required | {b"cdev_alloc", b"cdev_del"} <= set(symbols)
+        else:
+            assert {b"vmalloc_user_noprof", b"vfree", b"remap_vmalloc_range"} <= set(symbols)
+            assert b"remap_pfn_range" not in symbols
         assert {owners[s] for s in symbols if owners[s] in IDS} == ({CORE} if name == TCM else set())
         aliases = sp.check_output(["modinfo", "-F", "alias", path], text=True).splitlines()
         of = "of:N*T*C" + ident

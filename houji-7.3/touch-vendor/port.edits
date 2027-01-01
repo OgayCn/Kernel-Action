@@ -1,10 +1,30 @@
 file synaptics_tcm2/syna_tcm2.c
 base ebd1bdd54b39d5886ee429f057f106bb30a26844d6d092dd7758a2212c16946a
-result 14dfd466f5e120cd3be101a6622061582f9fb718094e07e09cad6758118ac73b
+result 748dec276b2002169f6160864232d05264d45d7b011d533fce2dca0153e874f2
 edit 41 0 1
 +#include <linux/spi/spi.h>
 edit 42 0 1
 +#include "houji-core.h"
+edit 193 0 9
++#include "houji-wake.h"
++static DEFINE_MUTEX(houji_wake_lock);
++int houji_set_irq_wake(struct syna_tcm *controller, bool on)
++{
++	guard(mutex)(&houji_wake_lock);
++	return houji_wake_vote(&controller->irq_wake,
++			       controller->hw_if->bdata_attn.irq_id, on);
++}
++
+edit 219 4 3
++		retval = houji_set_irq_wake(tcm, true);
++		if (retval)
++			return retval;
+edit 238 4 3
++		retval = houji_set_irq_wake(tcm, false);
++		if (retval)
++			return retval;
+edit 458 1 1
++	if ((tcm->pwr_state == LOW_PWR) && READ_ONCE(tcm->irq_wake)) {
 edit 588 0 2
 +	if (!input_dev)
 +		return -ENODEV;
@@ -17,9 +37,19 @@ edit 897 1 4
 +	attn->irq_id = retval;
 edit 916 0 1
 +		attn->irq_id = 0;
+edit 953 0 2
++	if (houji_set_irq_wake(tcm, false))
++		LOGE("N3: wake request still active at teardown\n");
 edit 1131 27 0
-edit 1653 6 0
-edit 1662 0 1
+edit 1386 2 3
++	retval = houji_restore_report(tcm);
++	if (retval < 0)
++		goto exit;
+edit 1456 4 2
++		if (houji_set_irq_wake(tcm, false))
++			LOGE("N3: failed to release wake request at suspend\n");
+edit 1653 9 2
++	/* The panel owns the IRQ from registration until its queues are drained. */
 +	syna_xiaomi_touch_remove(tcm);
 edit 1684 0 2
 +#include "houji-connect.h"
@@ -60,15 +90,23 @@ edit 1976 1 0
 edit 2023 0 2
 +	if (tcm->pwr_state != BARE_MODE)
 +		houji_panel_start(&tcm->panel_link);
-edit 2027 1 0
-edit 2033 0 5
+edit 2027 1 4
++#ifdef SYNAPTICS_DEBUGFS_ENABLE
++	debugfs_remove_recursive(tcm->debugfs);
++	tcm->debugfs = NULL;
++#endif
+edit 2033 3 5
 +	device_init_wakeup(&pdev->dev, false);
 +	platform_set_drvdata(pdev, NULL);
 +	houji_panel_detach(&tcm->panel_link);
 +err_panel:
 +	syna_tcm_remove_device(tcm->tcm_dev);
-edit 2071 1 1
+edit 2071 1 5
 +	houji_panel_detach(&tcm->panel_link);
++#ifdef SYNAPTICS_DEBUGFS_ENABLE
++	debugfs_remove_recursive(tcm->debugfs);
++	tcm->debugfs = NULL;
++#endif
 edit 2112 0 2
 +	device_init_wakeup(&pdev->dev, false);
 +	platform_set_drvdata(pdev, NULL);
@@ -82,18 +120,127 @@ edit 2185 1 4
 end
 file synaptics_tcm2/syna_tcm2.h
 base f7afc6983f14aee73f5b8052663a425cb7e26fabea3c85fdb610a480173bdbb6
-result 8d3d972e096f43f62c5ef9016ae341cabc3315cfd6c0ee2be96f61f3c999e5d4
+result 3ddab3950883a93223452569641f48ffe03dc2887ee07c31cb208ecc3a544aa5
 edit 47 0 1
 +#include "houji-panel.h"
 edit 158 9 2
 +/* Keep explicit firmware maintenance available to the existing driver.
 + * The N3 connect path never schedules a firmware update. */
+edit 337 1 1
++	struct cdev *char_dev;
 edit 355 2 0
+edit 482 0 1
++	bool houji_route_confirmed;
 edit 489 0 2
 +	struct houji_panel_link panel_link;
 +	u64 houji_frame_count;
-edit 527 1 1
+edit 527 1 3
 +int syna_xiaomi_touch_probe(struct syna_tcm *syna_tcm);
++int houji_restore_report(struct syna_tcm *controller);
++int houji_set_irq_wake(struct syna_tcm *controller, bool on);
+end
+file synaptics_tcm2/syna_tcm2_cdev.c
+base a2b1ea75eba31f902955121f9698f17779464cd67e1d853bd9e431d2d1b7612f
+result dd5a25ad6f7b7faab42e073ebc9e04e2e4142d04ffffbf0c39b5d94f9741a3a6
+edit 120 0 9
++/* chrdev_open pins this cdev through ->release. The controller may unbind first. */
++static DECLARE_RWSEM(houji_cdev_lock);
++static struct cdev *houji_published;
++static bool houji_retiring = true;
++
++static bool houji_current_file(struct cdev *id)
++{
++	return id && id == houji_published && !READ_ONCE(houji_retiring);
++}
+edit 455 1 1
++				READ_ONCE(houji_retiring) || READ_ONCE(tcm->fifo_remaining_frame),
+edit 457 0 4
++		if (READ_ONCE(houji_retiring)) {
++			retval = -ENODEV;
++			goto exit;
++		}
+edit 584 1 1
++				READ_ONCE(houji_retiring) || READ_ONCE(tcm->fifo_remaining_frame),
+edit 586 0 4
++		if (READ_ONCE(houji_retiring)) {
++			retval = -ENODEV;
++			goto exit;
++		}
+edit 1608 0 3
++	guard(rwsem_read)(&houji_cdev_lock);
++	if (!houji_current_file(filp->private_data))
++		return -ENODEV;
+edit 1685 0 3
++	guard(rwsem_read)(&houji_cdev_lock);
++	if (!houji_current_file(filp->private_data))
++		return -ENODEV;
+edit 1778 0 3
++	guard(rwsem_read)(&houji_cdev_lock);
++	if (!houji_current_file(filp->private_data))
++		return -ENODEV;
+edit 1815 0 3
++	guard(rwsem_read)(&houji_cdev_lock);
++	if (!houji_current_file(filp->private_data))
++		return -ENODEV;
+edit 1848 0 4
++	guard(rwsem_read)(&houji_cdev_lock);
++	if (!houji_current_file(inp->i_cdev))
++		return -ENODEV;
++	filp->private_data = inp->i_cdev;
+edit 1891 0 3
++	guard(rwsem_read)(&houji_cdev_lock);
++	if (!houji_current_file(filp->private_data))
++		return 0;
+edit 1896 0 1
++		syna_pal_mutex_unlock(&g_cdev_data.mutex);
+edit 1907 1 0
+edit 1921 0 1
++	syna_pal_mutex_unlock(&g_cdev_data.mutex);
+edit 2112 0 3
++	guard(rwsem_write)(&houji_cdev_lock);
++	if (houji_published)
++		return -EBUSY;
+edit 2122 1 1
++	/* Queue inspection and cleanup also exist when external forwarding is off. */
+edit 2124 1 3
++	INIT_LIST_HEAD(&tcm->frame_fifo_queue);
++	init_waitqueue_head(&tcm->wait_frame);
++	tcm->fifo_remaining_frame = 0;
+edit 2146 6 10
++	tcm->char_dev = cdev_alloc();
++	if (!tcm->char_dev) {
++		retval = -ENOMEM;
++		goto err_add_chardev;
++	}
++	tcm->char_dev->owner = THIS_MODULE;
++	tcm->char_dev->ops = &device_fops;
++	retval = cdev_add(tcm->char_dev, tcm->char_dev_num, 1);
++	if (retval) {
++		kobject_put(&tcm->char_dev->kobj);
+edit 2182 4 0
+edit 2196 0 2
++	houji_published = tcm->char_dev;
++	WRITE_ONCE(houji_retiring, false);
+edit 2205 1 1
++	cdev_del(tcm->char_dev);
+edit 2210 0 7
++	tcm->char_dev = NULL;
++	tcm->device = NULL;
++	tcm->device_class = NULL;
++	syna_tcm_buf_release(&g_cdev_data.buffer);
++	syna_pal_mutex_free(&g_cdev_data.queue_mutex);
++	syna_pal_mutex_free(&g_cdev_data.mutex);
++	g_cdev_data.dev = NULL;
+edit 2230 0 6
++	WRITE_ONCE(houji_retiring, true);
++	wake_up_all(&tcm->wait_frame);
++	scoped_guard(rwsem_write, &houji_cdev_lock) {
++		houji_published = NULL;
++	}
++
+edit 2244 1 2
++		cdev_del(tcm->char_dev);
++		tcm->char_dev = NULL;
 end
 file synaptics_tcm2/syna_tcm2_platform_spi.c
 base fae4a43215e6593ee855513bfb8a2ad57c18cfc9ee8a58a487e748111d2cbcbf
@@ -162,7 +309,7 @@ edit 643 31 0
 end
 file synaptics_tcm2/syna_xiaomi_driver.c
 base 7bd6af87a974052cbf323128816ef54d4de86288bd4e88d26fadf82c55aa3a40
-result ba7e1994cbced7320bf8842dfba5525f63afb79457b10d812bd39aff22f42f6a
+result 99718792fd2996b5e2fdcb85f6f341449da648e1e529175ba7b6f27ddbc6fd88
 edit 2 1 0
 edit 7 0 1
 +#include "houji-frame.h"
@@ -183,14 +330,31 @@ edit 384 24 9
 +	syna_tcm_buf_release(&rd_data);
 +	if (!retval)
 edit 409 4 0
-edit 508 0 4
+edit 508 1 5
 +#include "houji-report.h"
 +
 +static DEFINE_MUTEX(houji_route_lock);
 +
-edit 510 2 1
++static int houji_selected_report(void)
+edit 510 2 5
++	guard(mutex)(&houji_route_lock);
++	if (!tcm)
++		return -ENODEV;
++	return tcm->houji_route_confirmed ? (int)tcm->enable_touch_raw : -EIO;
++}
+edit 513 21 7
++int houji_restore_report(struct syna_tcm *controller)
++{
++	guard(mutex)(&houji_route_lock);
++	if (!controller || controller != tcm)
++		return -ENODEV;
++	return houji_report_select(controller, controller->enable_touch_raw);
++}
+edit 535 1 8
++int syna_tcm_enable_touch_raw(int en)
++{
 +	int ret;
-edit 513 23 4
++
 +	mutex_lock(&houji_route_lock);
 +	ret = tcm ? houji_report_select(tcm, en) : -ENODEV;
 +	mutex_unlock(&houji_route_lock);
@@ -216,7 +380,24 @@ edit 1208 1 0
 edit 1212 1 1
 +	thp_frame->frm_cnt = tcm_hcd->houji_frame_count++;
 edit 1217 14 0
-edit 1741 1 1
+edit 1355 3 3
++		if (houji_set_irq_wake(tcm, true)) {
++			LOGE("N3: could not arm gesture wake\n");
++			return;
+edit 1382 11 2
++	if (houji_set_irq_wake(tcm, enable))
++		LOGE("N3: failed to change IRQ wake state\n");
+edit 1462 1 1
++		if (READ_ONCE(tcm_hcd->enable_touch_raw))
+edit 1467 1 1
++		if (READ_ONCE(tcm_hcd->enable_touch_raw))
+edit 1741 1 7
++static void houji_stop_controller(void)
++{
++	cancel_delayed_work_sync(&tcm->signal_work);
++	tcm->dev_release_irq(tcm);
++}
++
 +static int houji_setup_xiaomi(struct syna_tcm *syna_tcm)
 edit 1743 1 1
 +	int ret;
@@ -240,7 +421,10 @@ edit 1766 0 3
 +	if (!xiaomi_bdata.config_file_name ||
 +	    strcmp(xiaomi_bdata.config_file_name, "houji_syna_thp_config.ini"))
 +		return -EINVAL;
-edit 1823 4 3
+edit 1812 0 1
++	hardware_operation.houji_selected_report = houji_selected_report;
+edit 1823 4 4
++	hardware_operation.houji_quiesce = houji_stop_controller;
 +	ret = register_touch_panel(&spi->dev, TOUCH_ID, &hardware_param, &hardware_operation);
 +	if (ret)
 +		return ret;
@@ -254,7 +438,7 @@ edit 1848 1 5
 +		tcm = NULL;
 +	mutex_unlock(&houji_route_lock);
 +}
-edit 1850 2 12
+edit 1850 2 11
 +int syna_xiaomi_touch_probe(struct syna_tcm *syna_tcm)
 +{
 +	int ret = houji_setup_xiaomi(syna_tcm);
@@ -266,7 +450,6 @@ edit 1850 2 12
 +
 +void syna_xiaomi_touch_remove(struct syna_tcm *syna_tcm)
 +{
-+	cancel_delayed_work_sync(&syna_tcm->signal_work);
 edit 1853 0 1
 +	houji_drop_route(syna_tcm);
 end
@@ -278,27 +461,49 @@ edit 61 1 1
 end
 file xiaomi/xiaomi_touch.h
 base 7b2655b6c138ff2f3373860ae0590b0ca02c928bd2755e65fdc6ecdcec4a6deb
-result e067c04950541c10cee769d1675a3e3a71772f2228601a55464c92406f2bf7d3
+result 1b10b30876a7ca7396c51367c84d779a95843f765258427cd75456eefa074797
+edit 149 0 2
++	u64 houji_epoch;
++	struct mutex houji_select;
+edit 169 1 1
++
+edit 175 1 1
++
 edit 190 5 0
+edit 204 0 1
++	void (*houji_quiesce)(void);
+edit 220 0 1
++	int (*houji_selected_report)(void);
+edit 256 2 2
++
++
 edit 297 3 0
+edit 354 1 1
++
 end
 file xiaomi/xiaomi_touch_core.c
 base b8a763206046bd212dacf90562f84b3acd7cb0596d9ac3339d5413f4fd9a73c4
-result f946c0d6a168c5cbd2cb0938466a55aa350453880db9f687266f2c690e695c0e
+result 27579c99c43d0d4bd2dc1907ec64314795f6347fce8ce3add99a959565a0b5e2
 edit 11 3 0
+edit 19 0 3
++#include "houji-session.h"
++DECLARE_RWSEM(houji_panel_rwsem);
++struct houji_session houji_panel_session;
 edit 21 0 3
 +static DEFINE_MUTEX(houji_charge_lock);
 +static void xiaomi_touch_suspend_work(struct work_struct *work);
 +static void xiaomi_touch_resume_work(struct work_struct *work);
+edit 170 1 1
++	list_for_each_entry(client_private_data, &xiaomi_touch_data->private_data_list, node) {
 edit 239 5 4
 +	/* Single producer in the threaded IRQ. Publish a valid index in one step. */
 +	atomic_set_release(&xiaomi_touch_data->frame_data_buf_index,
 +		(atomic_read(&xiaomi_touch_data->frame_data_buf_index) + 1) %
 +		xiaomi_touch_data->frame_data_buf_size);
 edit 280 1 1
-+ * temperature change of the mobile phone in the range of 25ÃƒÂ¢Ã¢â‚¬Å¾Ã†â€™ ~ 53ÃƒÂ¢Ã¢â‚¬Å¾Ã†â€™. It can be obtained through
++ * temperature change of the mobile phone in the range of 25ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ ~ 53ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢. It can be obtained through
 edit 284 1 1
-+ * And VIRTUAL-SENSOR cannot guarantee the detection accuracy below 25ÃƒÂ¢Ã¢â‚¬Å¾Ã†â€™.
++ * And VIRTUAL-SENSOR cannot guarantee the detection accuracy below 25ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢.
 edit 290 1 1
 +	int last_temp = 1000;
 edit 302 1 3
@@ -323,14 +528,35 @@ edit 401 0 4
 +	INIT_WORK(&xiaomi_touch_data->suspend_work, xiaomi_touch_suspend_work);
 +	INIT_WORK(&xiaomi_touch_data->resume_work, xiaomi_touch_resume_work);
 +
+edit 402 1 1
++
+edit 408 1 1
++		xiaomi_touch_data->frame_data_mmap_base = vmalloc_user(alloc_size);
 edit 411 1 1
 +			goto err_out;
+edit 414 1 1
++
+edit 417 1 0
+edit 424 1 1
++		xiaomi_touch_data->raw_data_mmap_base = vmalloc_user(alloc_size);
 edit 427 1 1
 +			goto err_out;
+edit 430 1 1
++
 edit 437 1 1
 +		goto err_out;
 edit 444 1 1
 +		goto err_out;
+edit 450 2 4
++	/* Publish the cached panel bytes in the same snapshot the client reads. */
++	if (hardware_operation->ic_get_lockdown_info) {
++		int status = hardware_operation->ic_get_lockdown_info(
++			xiaomi_touch_driver_param->hardware_param.lockdown_info);
+edit 453 2 3
++		if (status) {
++			ret = status < 0 ? status : -EIO;
++			goto err_out;
+edit 456 13 0
 edit 471 6 3
 +	ret = xiaomi_touch_init_touch_mode(touch_id, dev);
 +	if (ret)
@@ -339,8 +565,23 @@ edit 482 1 2
 +			ret = PTR_ERR(xiaomi_touch_temp_thread);
 +			xiaomi_touch_temp_thread = NULL;
 edit 485 2 0
-edit 488 1 14
+edit 488 1 26
 +	ret = xiaomi_touch_create_proc(xiaomi_touch_driver_param);
++	if (!ret) {
++		down_write(&houji_panel_rwsem);
++		ret = houji_knock_start();
++		if (!ret) {
++			ret = houji_session_start(&houji_panel_session);
++			if (ret)
++				houji_knock_stop();
++		}
++		if (!ret) {
++			mutex_lock(&houji_charge_lock);
++			xiaomi_touch.panel_register_mask |= BIT(touch_id);
++			mutex_unlock(&houji_charge_lock);
++		}
++		up_write(&houji_panel_rwsem);
++	}
 +	if (ret) {
 +		xiaomi_touch_remove_proc(touch_id);
 +		if (xiaomi_touch_temp_thread) {
@@ -349,42 +590,58 @@ edit 488 1 14
 +		}
 +		goto err_out;
 +	}
-+	mutex_lock(&houji_charge_lock);
-+	xiaomi_touch.panel_register_mask |= BIT(touch_id);
-+	mutex_unlock(&houji_charge_lock);
 +	if (xiaomi_touch_temp_thread)
 +		wake_up_process(xiaomi_touch_temp_thread);
 edit 492 5 9
 +	if (xiaomi_touch_data->event_wq)
 +		destroy_workqueue(xiaomi_touch_data->event_wq);
 +	kzalloc_free(xiaomi_touch_data->poll_data);
-+	kzalloc_free(xiaomi_touch_data->raw_data_mmap_base);
-+	kzalloc_free(xiaomi_touch_data->frame_data_mmap_base);
++	vfree(xiaomi_touch_data->raw_data_mmap_base);
++	vfree(xiaomi_touch_data->frame_data_mmap_base);
 +	mutex_destroy(&xiaomi_touch_data->common_data_buf_lock);
 +	memset(xiaomi_touch_data, 0, sizeof(*xiaomi_touch_data));
 +	memset(xiaomi_touch_driver_param, 0, sizeof(*xiaomi_touch_driver_param));
 +	return ret;
-edit 502 13 2
+edit 502 6 2
 +	xiaomi_touch_data_t *d = get_xiaomi_touch_data(touch_id);
 +	xiaomi_touch_driver_param_t *param = get_xiaomi_touch_driver_param(touch_id);
-edit 516 6 5
+edit 509 11 1
++	private_data_t *client, *next;
+edit 521 1 17
 +	if (!d || !param)
 +		return;
++	down_write(&houji_panel_rwsem);
++	houji_panel_session.online = false;
++	spin_lock(&d->private_data_lock);
++	list_for_each_entry_safe(client, next, &d->private_data_list, node) {
++		list_del_init(&client->node);
++		wake_up_all(&client->poll_wait_queue_head);
++		wake_up_all(&client->poll_wait_queue_head_for_cmd);
++		wake_up_all(&client->poll_wait_queue_head_for_frame);
++		wake_up_all(&client->poll_wait_queue_head_for_raw);
++	}
++	spin_unlock(&d->private_data_lock);
 +	mutex_lock(&houji_charge_lock);
 +	xiaomi_touch.panel_register_mask &= ~BIT(touch_id);
 +	mutex_unlock(&houji_charge_lock);
-edit 523 22 13
++	up_write(&houji_panel_rwsem);
+edit 523 22 18
 +	if (xiaomi_touch_temp_thread) {
 +		kthread_stop(xiaomi_touch_temp_thread);
 +		xiaomi_touch_temp_thread = NULL;
 +	}
 +	cancel_work_sync(&d->suspend_work);
 +	cancel_work_sync(&d->resume_work);
++	/* No new user commands. Drain the controller before retiring any queue. */
++	if (param->hardware_operation.houji_quiesce)
++		param->hardware_operation.houji_quiesce();
++	houji_knock_stop();
++	release_input_event_timeline();
 +	destroy_workqueue(d->event_wq);
 +	mutex_destroy(&d->common_data_buf_lock);
 +	kzalloc_free(d->poll_data);
-+	kzalloc_free(d->raw_data_mmap_base);
-+	kzalloc_free(d->frame_data_mmap_base);
++	vfree(d->raw_data_mmap_base);
++	vfree(d->frame_data_mmap_base);
 +	memset(param, 0, sizeof(*param));
 +	memset(d, 0, sizeof(*d));
 edit 627 92 0
@@ -436,7 +693,20 @@ edit 904 1 1
 end
 file xiaomi/xiaomi_touch_device.c
 base 699c1561e5d1c03ec6db79f977af4ea00d37ca5fec6d0213e5b5b18d5be65bcf
-result 3f3fed505a22dde4172d1fbf4682bc60b74faf64bee18686d1eb638f5029ff98
+result 29467c9ced1473a8b8dd59344f02c76377a85bd20717557440756a14c45aa18b
+edit 65 1 2
++#include "houji-session.h"
++static unsigned long finger_report_point_bitmap;
+edit 72 1 1
++	report_point_mmap_base = vmalloc_user(PAGE_SIZE);
+edit 77 1 1
++	finger_report_point_bitmap = 0;
+edit 92 2 1
++	vfree(report_point_mmap_base);
+edit 98 1 1
++void *houji_report_buffer(void)
+edit 100 1 1
++	return report_point_mmap_base;
 edit 145 1 5
 +	ret = input_mt_init_slots(input_dev, MAX_TOUCH_ID, INPUT_MT_DIRECT);
 +	if (ret) {
@@ -457,14 +727,96 @@ edit 174 2 0
 edit 177 0 2
 +	input_unregister_device(input_dev);
 +	mutex_destroy(&ts_report_mutex[touch_id]);
+edit 267 1 0
+edit 273 0 3
++	static_assert(MAX_TOUCH_ID <= BITS_PER_LONG);
++	if ((u32)report_point->finger.prop[FINGER_SLOT] >= MAX_TOUCH_ID)
++		return NULL;
+edit 282 1 1
++		__set_bit(report_point->finger.prop[FINGER_SLOT], &finger_report_point_bitmap);
+edit 286 1 1
++		__clear_bit(report_point->finger.prop[FINGER_SLOT], &finger_report_point_bitmap);
+edit 339 0 2
++	if (event_count > PAGE_SIZE / sizeof(*event))
++		return -EINVAL;
+edit 342 4 7
++		hal_report_piont_t point;
++
++		memcpy(&point, &event[index], sizeof(point));
++		if (point.input_style == INPUT_STYLE_FINGER) {
++			input_dev = report_finger_event(touch_id, &point);
++		} else if (point.input_style == INPUT_STYLE_STYLUS) {
++			stylus_input_dev = report_stylus_event(touch_id, &point);
+edit 347 1 1
++			LOG_ERROR("input style %d is invalid", point.input_style);
 end
 file xiaomi/xiaomi_touch_evdev.c
 base 35ff84b63c3665a8a93739cba5b5c440efddc96ca2a952affd7511bd3e9c4218
-result b4a9e22d4ac18db5b5186352735c767c8856c9640c4877173fa6630fd71d80ab
+result d82af7577194c287da896790183d2f881ec062c22d66cc9c84250158752c8897
+edit 66 1 6
++#include "houji-session.h"
++static DEFINE_MUTEX(houji_timeline_pages);
++static DEFINE_SPINLOCK(houji_timeline_events);
++static u64 old_frame_count;
++static s64 old_event_time;
++static unsigned int houji_pending;
 edit 82 6 2
 +		strscpy_pad(last_touch_events.touch_event_buf[last_touch_events.head].name,
 +			    handle->dev->name ?: DEFAULT_INPUT_DEVICE_NAME);
-edit 380 0 1
+edit 170 1 1
++	guard(spinlock_irqsave)(&houji_timeline_events);
+edit 179 1 1
++		if (houji_pending >= NO_EVENT_TIME_BUF_SIZE) {
+edit 188 1 1
++			index = houji_pending;
+edit 195 3 3
++		houji_pending++;
++		if (houji_pending >= NO_EVENT_TIME_BUF_SIZE) {
++			houji_pending = NO_EVENT_TIME_BUF_SIZE;
+edit 199 0 1
++		input_event_time_line->noEventTimeCount = houji_pending;
+edit 200 8 1
++		if (frame_count > old_frame_count || old_frame_count - frame_count >= houji_pending)
+edit 209 1 1
++		index = houji_pending - 1 - (old_frame_count - frame_count);
+edit 219 1 1
++	guard(spinlock_irqsave)(&houji_timeline_events);
+edit 238 1 1
++	if (houji_pending >= NO_EVENT_TIME_BUF_SIZE) {
+edit 253 0 1
++	houji_pending = 0;
+edit 344 1 4
++	void *pages;
++
++	static_assert(sizeof(input_event_time_line_t) * INPUT_EVENT_TIME_LINE_BUF_SIZE <= 45 * PAGE_SIZE);
++	guard(mutex)(&houji_timeline_pages);
+edit 347 5 2
++	pages = vmalloc_user(45 * PAGE_SIZE);
++	if (!pages)
+edit 353 4 6
++	scoped_guard(spinlock_irqsave, &houji_timeline_events) {
++		input_event_time_line_index = 0;
++		old_frame_count = 0;
++		old_event_time = 0;
++		houji_pending = 0;
++		input_event_time_line_base = pages;
+edit 361 0 6
++int houji_map_timeline(struct vm_area_struct *vma)
++{
++	guard(mutex)(&houji_timeline_pages);
++	return houji_map_pages(vma, input_event_time_line_base, 45);
++}
++
+edit 363 2 1
++	void *pages;
+edit 366 6 6
++	guard(mutex)(&houji_timeline_pages);
++	scoped_guard(spinlock_irqsave, &houji_timeline_events) {
++		pages = input_event_time_line_base;
++		input_event_time_line_base = NULL;
++	}
++	vfree(pages);
+edit 379 1 1
 +	memset(&last_touch_events, 0, sizeof(last_touch_events));
 edit 381 0 2
 +	if (ret)
@@ -479,20 +831,200 @@ edit 398 0 1
 end
 file xiaomi/xiaomi_touch_knock_data.c
 base 79b3ea77dbc8c3fe1de81b5b632580fed297b522bcdc3301a3825168f2cc3041
-result f7e320846ef9cf4dc728ce36af63fbd8a44421437d865e9b52190544e7f5df72
-edit 253 0 1
-+	misc_deregister(&(knock_data.misc_dev));
-edit 257 1 0
+result d9e81b27e63ae6c549e536a0579c8a6b1a9e2b63ba69d1725b42a43e941c8298
+edit 23 2 0
+edit 31 0 2
++#include "houji-session.h"
++static DECLARE_WAIT_QUEUE_HEAD(houji_knock_wait);
+edit 44 1 1
++	wake_up_all(&houji_knock_wait);
+edit 54 0 2
++	if (!buf || !knock_data.raw_data || size <= 0 || size > KNOCK_RAW_DATA_SIZE)
++		return;
+edit 90 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_session_valid(&houji_panel_session, *(u64 *)file->private_data))
++		return -ENODEV;
+edit 109 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_session_valid(&houji_panel_session, *(u64 *)file->private_data))
++		return -ENODEV;
+edit 143 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_session_valid(&houji_panel_session, *(u64 *)file->private_data))
++		return -ENODEV;
+edit 153 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_session_valid(&houji_panel_session, *(u64 *)file->private_data))
++		return EPOLLERR | EPOLLHUP;
+edit 155 1 1
++	poll_wait(file, &houji_knock_wait, wait);
+edit 171 10 1
++	int ret;
+edit 182 2 6
++	if (!houji_enter_mapping(*(u64 *)file->private_data))
++		return -ENODEV;
++	ret = houji_map_pages(vma, knock_data.raw_data, 1);
++	houji_leave();
++	return ret;
++}
+edit 185 4 14
++static int houji_knock_open(struct inode *inode, struct file *file)
++{
++	u64 *ticket;
++
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_panel_session.online)
++		return -ENODEV;
++	ticket = kmalloc(sizeof(*ticket), GFP_KERNEL);
++	if (!ticket)
++		return -ENOMEM;
++	*ticket = houji_panel_session.sequence;
++	file->private_data = ticket;
++	return 0;
++}
+edit 190 0 3
++static int houji_knock_close(struct inode *inode, struct file *file)
++{
++	kfree(file->private_data);
+edit 194 0 2
++	.open = houji_knock_open,
++	.release = houji_knock_close,
+edit 205 1 1
++int houji_knock_start(void)
+edit 207 5 5
++	if (knock_data.raw_data)
++		return -EBUSY;
++	knock_data.raw_data = vmalloc_user(KNOCK_RAW_DATA_SIZE);
++	return knock_data.raw_data ? 0 : -ENOMEM;
++}
+edit 213 11 11
++void houji_knock_stop(void)
++{
++	wake_up_all(&houji_knock_wait);
++	vfree(knock_data.raw_data);
++	knock_data.raw_data = NULL;
++	knock_data.has_data_update = false;
++	knock_data.raw_data_length = 0;
++	knock_data.current_frame_count = 0;
++	knock_data.need_frame_count = 0;
++	knock_data.need_frame_count_change_listener = NULL;
++}
+edit 225 0 2
++int knock_node_init(void)
++{
+edit 229 17 1
++	return misc_register(&knock_data.misc_dev);
+edit 248 3 0
+edit 253 5 1
++	misc_deregister(&knock_data.misc_dev);
 end
 file xiaomi/xiaomi_touch_operations.c
 base 473eea133057951ca3b3ab35186d10eabe28018095fea5af1fe8fe4c7b1012f1
-result 713f5d9c0dcff78a44f9e59351c0bd58c4f199ca1b81d9325a5b8843b39846f0
+result f24afa8825acd89be1d0bf705d617cb3cd108def687094e3068e6c51bf08c586
+edit 8 0 1
++#include "houji-session.h"
+edit 20 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_panel_session.online)
++		return -ENODEV;
+edit 25 1 2
++	client_private_data->houji_epoch = houji_panel_session.sequence;
++	mutex_init(&client_private_data->houji_select);
+edit 34 1 0
+edit 41 4 1
++	guard(rwsem_read)(&houji_panel_rwsem);
+edit 46 4 3
++	if (client_private_data->touch_id == 0 &&
++	    houji_session_valid(&houji_panel_session, client_private_data->houji_epoch)) {
++		xiaomi_touch_data_t *d = get_xiaomi_touch_data(0);
+edit 51 3 5
++		spin_lock(&d->private_data_lock);
++		list_del_init(&client_private_data->node);
++		spin_unlock(&d->private_data_lock);
++	}
++	mutex_destroy(&client_private_data->houji_select);
+edit 60 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_session_valid(&houji_panel_session, ((private_data_t *)file->private_data)->houji_epoch))
++		return -ENODEV;
+edit 61 1 1
++	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(smp_load_acquire(&client_private_data->touch_id));
+edit 103 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_session_valid(&houji_panel_session, ((private_data_t *)file->private_data)->houji_epoch))
++		return -ENODEV;
+edit 104 1 1
++	char temp_buf[1024] __aligned(8);
+edit 136 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_session_valid(&houji_panel_session, ((private_data_t *)file->private_data)->houji_epoch))
++		return EPOLLERR | EPOLLHUP;
+edit 137 1 1
++	u32 wait_event = poll_requested_events(wait) & poll_event;
+edit 140 1 1
++	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(smp_load_acquire(&client_private_data->touch_id));
 edit 159 1 1
 +	if (atomic_read(&client_private_data->frame_data_index) != atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index)) {
+edit 172 36 26
++	xiaomi_touch_data_t *d;
++	u8 area;
++	int ret;
++
++	if (!houji_enter_mapping(client_private_data->houji_epoch))
++		return -ENODEV;
++	area = READ_ONCE(client_private_data->mmap_area);
++	if (area == 3) {
++		ret = houji_map_timeline(vma);
++	} else if (smp_load_acquire(&client_private_data->touch_id) != 0) {
++		ret = -ENODEV;
++	} else {
++		d = get_xiaomi_touch_data(0);
++		switch (area) {
++		case 1:
++			ret = houji_map_pages(vma, d->frame_data_mmap_base, 10);
++			break;
++		case 2:
++			ret = houji_map_pages(vma, d->raw_data_mmap_base, 25);
++			break;
++		case 4:
++			ret = houji_map_pages(vma, houji_report_buffer(), 1);
++			break;
++		default:
++			ret = -EINVAL;
++		}
+edit 209 2 2
++	houji_leave();
++	return ret;
+edit 215 0 3
++	guard(rwsem_read)(&houji_panel_rwsem);
++	if (!houji_session_valid(&houji_panel_session, ((private_data_t *)file->private_data)->houji_epoch))
++		return -ENODEV;
+edit 227 1 1
++		xiaomi_touch_data = get_xiaomi_touch_data(smp_load_acquire(&client_private_data->touch_id));
+edit 250 1 1
++		xiaomi_touch_data = get_xiaomi_touch_data(smp_load_acquire(&client_private_data->touch_id));
 edit 254 1 1
 +		if (temp_index == atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index))
-edit 281 1 1
+edit 265 1 3
++		if (!arg || arg > 4)
++			return -EINVAL;
++		WRITE_ONCE(client_private_data->mmap_area, arg);
+edit 268 3 5
++		if (arg > U8_MAX)
++			return -EINVAL;
++		return report_touch_event(smp_load_acquire(&client_private_data->touch_id), arg);
++	case SELECT_TOUCH_ID: {
++		guard(mutex)(&client_private_data->houji_select);
+edit 280 2 1
 +			atomic_set(&client_private_data->frame_data_index, atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index));
+edit 286 1 2
++			list_add_tail(&client_private_data->node, &xiaomi_touch_data->private_data_list);
++			smp_store_release(&client_private_data->touch_id, (s8)arg);
+edit 292 0 1
++	}
+edit 297 1 1
++			xiaomi_touch_driver_param_t *xiaomi_touch_driver_param = get_xiaomi_touch_driver_param(smp_load_acquire(&client_private_data->touch_id));
 edit 340 1 0
 edit 342 0 1
 +	ret = misc_register(&misc_dev);
@@ -507,7 +1039,46 @@ edit 302 0 3
 end
 file xiaomi/xiaomi_touch_sys.c
 base 570c3a0630a4bc54840bb4b1ddb12cddd2a514b3eb8b7d3743f2e62bc6e0bfef
-result 44b2272f922e44b1254fbffa90f3a3c4cca7e1657edd6f7ffc80f548c7fb762f
+result 3ff453fd00162acf7b4c9a207e16c73dbc1eb335ac947cb92e2c9fadebe1599e
+edit 51 1 0
+edit 59 0 2
++#include "houji-session.h"
++
+edit 60 2 12
++	static ssize_t show_##name(struct device *dev, struct device_attribute *attr, char *buf) { \
++		guard(rwsem_read)(&houji_panel_rwsem); \
++		if (!houji_panel_session.online) \
++			return -ENODEV; \
++		show_func \
++	} \
++	static ssize_t store_##name(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
++		guard(rwsem_read)(&houji_panel_rwsem); \
++		if (!houji_panel_session.online) \
++			return -ENODEV; \
++		store_func \
++	} \
+edit 365 1 9
++		xiaomi_touch_driver_param_t *p = get_xiaomi_touch_driver_param(0);
++		int state;
++
++		if (!p || !p->hardware_operation.houji_selected_report)
++			return -ENODEV;
++		state = p->hardware_operation.houji_selected_report();
++		if (state < 0)
++			return state;
++		return sysfs_emit(buf, "%d\n", state);
+edit 368 2 3
++		xiaomi_touch_driver_param_t *p = get_xiaomi_touch_driver_param(0);
++		int requested;
++		int ret;
+edit 371 1 3
++		if (!p || !p->hardware_operation.enable_touch_raw)
++			return -ENODEV;
++		if (kstrtoint(buf, 10, &requested) || (requested != 0 && requested != 1))
+edit 373 5 3
++		ret = p->hardware_operation.enable_touch_raw(requested);
++		if (ret < 0)
++			return ret;
 edit 647 3 4
 +	if (IS_ERR(xiaomi_touch_class)) {
 +		ret = PTR_ERR(xiaomi_touch_class);

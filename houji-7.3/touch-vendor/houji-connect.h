@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Register input against the running N3 firmware. No automatic update or mode switch. */
+/* No automatic reflash. Panel identification can temporarily change mode. */
 static int houji_touch_connect(struct syna_tcm *tcm, int mode)
 {
 	int ret;
@@ -21,7 +21,7 @@ static int houji_touch_connect(struct syna_tcm *tcm, int mode)
 	ret = syna_tcm_enable_touch_raw(0);
 	if (ret >= 0)
 		return 0;
-	syna_dev_release_irq(tcm);
+	/* Panel removal stops new commands and then releases the IRQ. */
 	syna_xiaomi_touch_remove(tcm);
 	goto input;
 irq:

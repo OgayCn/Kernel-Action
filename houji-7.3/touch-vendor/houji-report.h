@@ -5,6 +5,7 @@ static int houji_report_select(struct syna_tcm *controller, bool raw)
 	bool previous = READ_ONCE(controller->enable_touch_raw);
 	int ret;
 
+	controller->houji_route_confirmed = false;
 	ret = syna_tcm_enable_report(controller->tcm_dev,
 				     raw ? REPORT_TOUCH : REPORT_THP, false);
 	if (ret < 0)
@@ -19,5 +20,6 @@ static int houji_report_select(struct syna_tcm *controller, bool raw)
 		return ret;
 	}
 	WRITE_ONCE(controller->enable_touch_raw, raw);
+	controller->houji_route_confirmed = true;
 	return 0;
 }

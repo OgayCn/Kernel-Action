@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Disposable QEMU PID 1. No user data or hardware. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static int logfd = -1;
+static _Noreturn void fail(const char *op, int line)
+{
+	int e = errno;
+	dprintf(logfd < 0 ? 2 : logfd, "<3>HOUJI-VM: FAIL line=%d %s errno=%d\n", line, op, e);
+	reboot(RB_POWER_OFF);
+	_exit(1);
+}
+
+#define CHECK(x) do { if (!(x)) fail(#x, __LINE__); } while (0)
+#define PEER "houji_vm_panel"
+#define CORE "xiaomi_touch"
+#define TCM "synaptics_tcm2"
+#define TOUCH "/dev/xiaomi-touch"
+#define KNOCK "/dev/xiaomi-touch-knock"
+#define AREA _IO('T', 2)
+#define SELECT _IO('T', 3)
+
+static unsigned long taint(void)
+{
+	FILE *f = fopen("/proc/sys/kernel/tainted", "r");
+	unsigned long value;
+
+	CHECK(f && fscanf(f, "%lu", &value) == 1);
+	fclose(f);
+	return value;
+}
+
+static void presence(const char *path, int wanted)
+{
+	int ret = access(path, F_OK);
+	CHECK(wanted ? !ret : ret == -1 && errno == ENOENT);
+}
+
+static void module(const char *name, int load)
+{
+	char path[128];
+
+	if (load) {
+		snprintf(path, sizeof(path), "/modules/%.63s.ko", name);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+		CHECK(fd >= 0);
+		if (syscall(SYS_finit_module, fd, "", 0))
+			fail(name, __LINE__);
+		CHECK(!close(fd));
+	} else if (syscall(SYS_delete_module, name, O_NONBLOCK)) {
+		fail(name, __LINE__);
+	}
+	snprintf(path, sizeof(path), "/sys/module/%.63s", name);
+	presence(path, load);
+}
+
+#ifndef GUEST_LOADER_TEST
+static const size_t sizes[] = {10, 25, 45, 1, 1};
+static void check_status(void)
+{
+	char text[4] = {0};
+	int fd = open("/sys/class/touch/touch_dev/enable_touch_raw", O_RDWR);
+
+	CHECK(fd >= 0);
+	CHECK(read(fd, text, sizeof(text)) == 2 && !memcmp(text, "0\n", 2));
+	CHECK(!lseek(fd, 0, SEEK_SET) && write(fd, "1", 1) == -1 && errno == EIO);
+	CHECK(!lseek(fd, 0, SEEK_SET) && read(fd, text, sizeof(text)) == 2);
+	CHECK(!memcmp(text, "0\n", 2));
+	CHECK(!lseek(fd, 0, SEEK_SET) && write(fd, "0", 1) == 1);
+	CHECK(!close(fd));
+}
+
+struct view {
+	int touch, knock, watcher;
+	unsigned char *page[5];
+};
+
+static void acquire(struct view *v, int mark)
+{
+	static const char enable[] = "enable_input_timeline1";
+	unsigned char param[214];
+	int flags = PROT_READ | PROT_WRITE;
+
+	check_status();
+	v->touch = open(TOUCH, O_RDWR);
+	v->knock = open(KNOCK, O_RDWR);
+	CHECK(v->touch >= 0 && v->knock >= 0);
+	CHECK(!ioctl(v->touch, SELECT, 0UL));
+	CHECK(!ioctl(v->touch, _IOR('T', 1, unsigned char[214]), param));
+	CHECK(param[9] == 1 && param[10] == 10 && param[11] == 5 && param[12] == 5);
+	CHECK(!memcmp(param + 13, "VM-QUEUE", 8));
+	CHECK(write(v->touch, enable, sizeof(enable)-1) == (ssize_t)sizeof(enable)-1);
+	for (int i = 0; i < 5; i++) {
+		int fd = i == 4 ? v->knock : v->touch;
+		size_t len = sizes[i] * 4096;
+
+		if (i != 4)
+			CHECK(!ioctl(fd, AREA, (unsigned long)i + 1));
+		v->page[i] = mmap(NULL, len, flags, MAP_SHARED, fd, 0);
+		CHECK(v->page[i] != MAP_FAILED);
+		CHECK(!v->page[i][len-1]);
+		v->page[i][len-1] = mark + i;
+		unsigned char *tail = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, len - 4096);
+		CHECK(tail != MAP_FAILED && tail[4095] == mark + i);
+		CHECK(!munmap(tail, 4096));
+	}
+	v->watcher = epoll_create1(EPOLL_CLOEXEC);
+	CHECK(v->watcher >= 0);
+	struct epoll_event interest = {.events = EPOLLPRI | EPOLLONESHOT, .data.u32 = 1};
+	CHECK(!epoll_ctl(v->watcher, EPOLL_CTL_ADD, v->touch, &interest));
+	interest.events = EPOLLIN | EPOLLONESHOT;
+	interest.data.u32 = 2;
+	CHECK(!epoll_ctl(v->watcher, EPOLL_CTL_ADD, v->knock, &interest));
+	CHECK(!epoll_wait(v->watcher, &interest, 1, 0));
+}
+
+static void disconnected(struct view *v)
+{
+	unsigned int seen = 0;
+
+	for (int i = 0; i < 2; i++) {
+		struct epoll_event event;
+
+		CHECK(epoll_wait(v->watcher, &event, 1, 1000) == 1);
+		CHECK((event.events & (EPOLLERR | EPOLLHUP)) == (EPOLLERR | EPOLLHUP));
+		seen |= event.data.u32;
+	}
+	CHECK(seen == 3);
+	CHECK(!close(v->watcher));
+}
+
+static void stale(int fd)
+{
+	struct pollfd p = {.fd = fd, .events = POLLIN | POLLPRI};
+	CHECK(poll(&p, 1, 0) == 1);
+	CHECK((p.revents & (POLLERR | POLLHUP)) == (POLLERR | POLLHUP));
+	CHECK(ioctl(fd, AREA, 1UL) == -1 && errno == ENODEV);
+}
+
+static void release_view(struct view *v, int mark)
+{
+	stale(v->touch);
+	stale(v->knock);
+	CHECK(!close(v->touch) && !close(v->knock));
+	for (int i = 0; i < 5; i++) {
+		size_t len = sizes[i] * 4096;
+
+		CHECK(v->page[i][len-1] == mark + i);
+		CHECK(!munmap(v->page[i], len));
+	}
+}
+
+static void exercise(void)
+{
+	struct view first, second;
+
+	presence("/sys/bus/platform/drivers/houji-touch-core", 1);
+	presence("/sys/bus/platform/drivers/houji-tcm-child", 1);
+	presence("/sys/bus/spi/drivers/houji-n3-tcm", 1);
+	presence(TOUCH, 0);
+	module(PEER, 1);
+	acquire(&first, 16);
+	module(PEER, 0);
+	disconnected(&first);
+	presence(TOUCH, 0);
+	presence(KNOCK, 0);
+	stale(first.touch);
+	stale(first.knock);
+	module(PEER, 1);
+	acquire(&second, 32);
+	release_view(&first, 16);
+	CHECK(!ioctl(second.touch, AREA, 1UL));
+	module(PEER, 0);
+	disconnected(&second);
+	release_view(&second, 32);
+	presence(TOUCH, 0);
+	presence(KNOCK, 0);
+}
+#endif
+
+int main(void)
+{
+	if (getpid() != 1)
+		return 2;
+	CHECK(!mount("proc", "/proc", "proc", 0, NULL));
+	CHECK(!mount("sysfs", "/sys", "sysfs", 0, NULL));
+	logfd = open("/dev/kmsg", O_WRONLY);
+	CHECK(logfd >= 0 && sysconf(_SC_PAGESIZE) == 4096);
+	presence("/sys/firmware/devicetree/base/houji-queue-only", 1);
+	CHECK(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL));
+	unsigned long start = taint();
+	for (int round = 1; round <= 2; round++) {
+#ifdef GUEST_LOADER_TEST
+		module("qcom_common", 1);
+		module("qcom_common", 0);
+		dprintf(logfd, "<5>HOUJI-VM: preflight %d\n", round);
+#else
+		module(CORE, 1);
+		module(TCM, 1);
+		exercise();
+		module(TCM, 0);
+		module(CORE, 0);
+		presence("/sys/bus/spi/drivers/houji-n3-tcm", 0);
+		presence("/sys/bus/platform/drivers/houji-touch-core", 0);
+		dprintf(logfd, "<5>HOUJI-VM: round %d complete\n", round);
+#endif
+		CHECK((taint() & ~(1UL << 12)) == (start & ~(1UL << 12)));
+	}
+	dprintf(logfd, "<5>HOUJI-VM: PASS\n");
+	reboot(RB_POWER_OFF);
+	return 1;
+}
