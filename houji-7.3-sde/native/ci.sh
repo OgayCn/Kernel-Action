@@ -19,6 +19,9 @@ base=(--kernel "$inputs/Image" --ramdisk "$inputs/initramfs.cpio.gz")
 apps=(--starter "$tmp/start" --volume "$tmp/volume")
 files=("${base[@]}" "${apps[@]}" --module-tree "$tmp/modules")
 if [ "$mode" = listed ]; then
+  aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s \
+    "$here/test-binder.c" -o "$tmp/binder"
+  python3 -B "$here/test-binder.py" "${base[@]}" --client "$tmp/binder"
   python3 -B "$here/aosp/build.py" "$tmp/listed"
   python3 -B "$here/test-listed.py" "${files[@]}" --test-volume "$tmp/test-volume" \
     --dtb "$inputs/ci-only/native-rgb.dtb" --client "$tmp/listed"

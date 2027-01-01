@@ -108,6 +108,10 @@ python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
 
 顺序和并发分别在新客体测试。并发测试先等待各清单首项成功，再为每个余项单独启动进程，核对所有退出码。对同一文件同时调用 `finit_module` 可能共享一次成功结果，不能将进程计数简单相加。每阶段要求 `module_load` 事件的完整名称列表与 `/proc/modules` 完全一致，另逐项核实 `live` 和预期集合。这里没有运行厂商服务、启动真实 Android 或生成分区镜像。
 
+### 图形缓冲区的进程间传递
+
+`test-binder.py` 在新的 ARM64 virt 客体用 `stats=global` 挂载 binderfs，在独立 tmpfs 的 /dev 下建立三条 Android 标准链接和当前内核的 DMA heap 设备节点。每次先分叉，再由子进程分配 1200 × 2670 的线性缓冲区。父进程只通过 Binder 收到文件描述符，核对 inode、关闭执行标志、每行首尾像素，再改写并关闭。子进程接收回复后核对同一缓冲区的变化。分别验证 binder、hwbinder 和 vndbinder。这只检查内核 IPC 与共享内存，未启动显示 HAL，也不涉及 GPU 渲染或物理屏幕。
+
 ### 原厂挂载表的选择
 
 按 [Android 17 libfstab](https://android.googlesource.com/platform/system/fs/fs_mgr/+/157112fcbaa00b6e84c63146cfde249c56cd652c/libfstab/fstab.cpp) 的 `InRecovery()` 和 `GetFstabPath()` 检查两个恢复入口及所有优先于 `/first_stage_ramdisk/fstab.qcom` 的同名候选。[槽位处理](https://android.googlesource.com/platform/system/fs/fs_mgr/+/157112fcbaa00b6e84c63146cfde249c56cd652c/libfstab/slotselect.cpp) 会把非空后缀附到分区名上。本机仅接受 `_a` 或 `_b`，启动参数和 bootconfig 同时提供时必须一致。缺失、冲突、重复、数组或错误后缀均在存储准备前停止。测试不选择槽位，也不改写原厂挂载表。
