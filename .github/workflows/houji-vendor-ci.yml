@@ -1,7 +1,7 @@
-name: 小米 14 / 7.3.6 音频和触摸联合验证
+name: 小米 14 / 7.3.6 共用唤醒线路、SLIMbus 与音频触摸验证
 on:
   push:
-    branches: [port/houji-7.3-vendor-ci, port/houji-7.3-touch-cma]
+    branches: [port/houji-7.3-bt-wake]
     paths: ['houji-7.3/**', '.github/workflows/houji-vendor-ci.yml']
 permissions:
   contents: read
@@ -56,6 +56,13 @@ jobs:
           source "$GITHUB_WORKSPACE/houji-7.3/ci/vendor.env"
           echo "$VENDOR_CONFIG_SHA256  .config" > "$RUNNER_TEMP/config.sha256"
           sha256sum -c "$RUNNER_TEMP/config.sha256"
+          H="$GITHUB_WORKSPACE/houji-7.3/vendor-integration"
+          cp .config "$RUNNER_TEMP/baseline.config"
+          scripts/kconfig/merge_config.sh -m .config "$H/slimbus.config" >/dev/null
+          make -s olddefconfig
+          python3 -B "$H/check-slimbus.py" config "$RUNNER_TEMP/baseline.config" .config
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
+          sha256sum .config | tee "$RUNNER_TEMP/config.sha256"
       - name: 准备固定版本的厂商源码
         run: |
           set -euo pipefail
@@ -72,7 +79,7 @@ jobs:
             git -C "$dir" checkout -q --detach FETCH_HEAD
             test "$(git -C "$dir" rev-parse HEAD)" = "$ref"
           }
-          sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/audio-kernel techpacks-mm/src/mm-drivers/msm_ext_display xiaomi-modules/src/touch
+          sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/audio-kernel techpacks-conn/src/bt-kernel techpacks-conn/src/securemsm-kernel/include/linux techpacks-mm/src/mm-drivers/msm_ext_display xiaomi-modules/src/touch
           sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi
           H="$GITHUB_WORKSPACE/houji-7.3/audio-vendor"
           for change in asoc exports wake amp common events machine gpr spf lpi bus prm display; do
@@ -81,6 +88,15 @@ jobs:
           git -C "$T/vendor" diff --check
           git -C "$T/k" apply --whitespace=error "$H/houji-tlmm.patch"
           export HOSTCC='gcc -fsanitize=undefined -fno-sanitize-recover=all'
+          N="$GITHUB_WORKSPACE/houji-7.3/vendor-integration"
+          git -C "$T/k" apply --whitespace=error "$N/stream-stop.patch"
+          git -C "$T/k" apply --whitespace=error "$N/radio-wake.patch"
+          git -C "$T/vendor" apply --whitespace=error "$N/bt-power.patch"
+          python3 -B "$N/test-radio.py" "$T/k" "$T/vendor"
+          git -C "$T/vendor" apply --whitespace=error "$N/bt-stream.patch"
+          git -C "$T/k" diff --check -- drivers/slimbus include/linux/slimbus.h
+          git -C "$T/vendor" diff --check -- techpacks-conn/src/bt-kernel
+          python3 -B "$N/test-stream-stop.py" "$T/k" "$T/vendor"
           python3 -B "$H/test-socinfo.py" "$T/k" "$T/vendor"
           python3 -B "$H/test-wake.py" "$T/k"
           for test in amp events gpr spf prm register; do
@@ -101,6 +117,49 @@ jobs:
           set -euo pipefail
           T="$RUNNER_TEMP"
           make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
+          # Compile all touched translation units before the full kernel build.
+          make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" \
+            drivers/pinctrl/qcom/pinctrl-msm.o drivers/slimbus/stream.o drivers/slimbus/qcom-ngd-ctrl.o drivers/dma/qcom/bam_dma.o
+          llvm-nm --defined-only "$T/k/drivers/slimbus/stream.o" > "$T/stream-exports"
+          grep -w slim_stream_unprepare_disconnect_port "$T/stream-exports"
+          # Compile the real codec objects, but defer linking and loading until
+          # the hardware power provider has been ported. No placeholder exports.
+          src="$T/vendor/techpacks-conn/src/bt-kernel"
+          mkdir "$T/bt"
+          cp "$src"/slimbus/{btfm_slim,btfm_slim_slave,btfm_slim_codec}.c "$T/bt/"
+          cp "$src"/slimbus/{btfm_slim,btfm_slim_slave}.h "$src/include/btpower.h" "$T/bt/"
+          {
+            echo 'obj-m += bt_fm_slim.o'
+            echo 'bt_fm_slim-y := btfm_slim.o btfm_slim_slave.o btfm_slim_codec.o'
+            echo 'ccflags-y += -DCONFIG_BTFM_SLIM=1 -DCONFIG_BTFM_CODEC=1 -DCONFIG_MSM_BT_POWER=1'
+          } > "$T/bt/Kbuild"
+          make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" M="$T/bt" btfm_slim.o btfm_slim_slave.o btfm_slim_codec.o
+          llvm-nm -u "$T/bt/btfm_slim.o" > "$T/bt-imports"
+          for symbol in slim_stream_free slim_stream_unprepare_disconnect_port btpower_register_slimdev btpower_get_chipset_version; do
+            grep -w "$symbol" "$T/bt-imports"
+          done
+          # Headers only. Preserve the real platform dependencies and require
+          # the peripheral state check to survive compilation.
+          p="$T/power"
+          mkdir -p "$p/include/linux/pinctrl" "$p/include/soc/qcom"
+          cp "$src/pwr/btpower.c" "$src/include/btpower.h" "$p/"
+          cp "$T/vendor/techpacks-conn/src/securemsm-kernel/include/linux/"{IClientEnv,smcinvoke,smcinvoke_object}.h "$p/include/linux/"
+          cp "$T/soc/include/linux/qtee_shmbridge.h" "$p/include/linux/"
+          cp "$T/soc/include/soc/qcom/secure_buffer.h" "$p/include/soc/qcom/"
+          {
+            echo 'obj-m += btpower.o'
+            echo 'ccflags-y += -I$(src)/include -DCONFIG_MSM_BT_POWER=1 -DCONFIG_BT_HW_SECURE_DISABLE=1'
+            echo 'ccflags-y += -DCONFIG_BTFM_SLIM=1 -DCONFIG_BTFM_CODEC=1'
+          } > "$p/Kbuild"
+          make -s -C "$T/k" ARCH=arm64 LLVM=1 M="$p" btpower.o
+          llvm-nm -u "$p/btpower.o" > "$T/power-imports"
+          llvm-nm --defined-only "$p/btpower.o" > "$T/power-defs"
+          for symbol in houji_radio_set_wake get_client_env_object; do
+            grep -w "$symbol" "$T/power-imports"
+          done
+          for symbol in btpower_register_slimdev btpower_get_chipset_version; do
+            grep -w "$symbol" "$T/power-defs"
+          done
           python3 -B houji-7.3/audio-vendor/probe.py "$T/k" "$T/vendor" "$T/soc" "$T/preflight"
           H="$GITHUB_WORKSPACE/houji-7.3/touch-vendor"
           python3 -B "$H/probe.py" prepare "$T/k" "$T/vendor" "$T/touch"
@@ -122,9 +181,9 @@ jobs:
             grep -nE 'error:|error\[|undefined|\*\*\*' build.log | head -80; exit 1; }
           grep -E 'warning:' build.log | sort -u | head -40 || true
           grep -w houji_swr_set_wake Module.symvers
-          grep -vw houji_swr_set_wake Module.symvers > other.symvers
-          source "$GITHUB_WORKSPACE/houji-7.3/ci/vendor.env"
-          echo "$VENDOR_SYMVERS_SHA256  other.symvers" | sha256sum -c -
+          grep -w houji_radio_set_wake Module.symvers
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/vendor-integration/check-slimbus.py" symbols Module.symvers
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/vendor-integration/check-power.py" "$RUNNER_TEMP" Module.symvers
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-cert-list.py" .
       - uses: actions/cache/save@v5
         if: steps.kernel.outcome == 'success'

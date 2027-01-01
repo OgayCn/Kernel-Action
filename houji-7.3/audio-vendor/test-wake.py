@@ -11,6 +11,7 @@ import tempfile
 source = (Path(sys.argv[1]) / "drivers/pinctrl/qcom/pinctrl-msm.c").read_text()
 assert source.count("houji_swr_vote(") == 4
 test = """
+#undef NDEBUG
 #include <assert.h>
 #include <stdbool.h>
 #include <errno.h>

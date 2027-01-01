@@ -1,0 +1,260 @@
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -163,6 +163,7 @@
+ 	struct completion qmi_up;
+ 	spinlock_t tx_buf_lock;
+ 	struct mutex tx_lock;
++	struct mutex stream_lock;
+ 	struct mutex ssr_lock;
+ 	struct notifier_block nb;
+ 	void *notifier;
+@@ -993,7 +994,7 @@
+ 	return coef;
+ }
+ 
+-static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
++static int qcom_slim_ngd_activate(struct slim_stream_runtime *rt)
+ {
+ 	struct slim_device *sdev = rt->dev;
+ 	struct slim_controller *ctrl = sdev->ctrl;
+@@ -1084,6 +1085,88 @@
+ 	}
+ 
+ 	return ret;
++}
++
++/* NGD discards core reconfiguration messages. Use the satellite protocol
++ * for removal as well as activation. Channel control and the commit each
++ * need their own transaction ID and acknowledgement.
++ */
++static int qcom_slim_ngd_remove_channels(struct slim_stream_runtime *rt)
++{
++	struct slim_controller *ctrl = rt->dev->ctrl;
++	u8 payload[SLIM_MSGQ_BUF_LEN] = {};
++	u8 reply[SLIM_MSGQ_BUF_LEN] = {};
++	struct slim_val_inf msg = { .wbuf = payload, .rbuf = reply };
++	struct slim_msg_txn txn = {
++		.mt = SLIM_MSG_MT_DEST_REFERRED_USER,
++		.dt = SLIM_MSG_DEST_LOGICALADDR,
++		.la = SLIM_LA_MGR,
++		.msg = &msg,
++	};
++	int i, phase, ret;
++
++	for (phase = 0; phase < 2; phase++) {
++		ret = slim_alloc_txn_tid(ctrl, &txn);
++		if (ret)
++			return ret;
++
++		if (!phase) {
++			txn.mc = SLIM_USR_MC_CHAN_CTRL;
++			/* REMOVE (2) in bits 7:6, five-bit satellite address. */
++			payload[0] = (2 << 6) | (rt->dev->laddr & 0x1f);
++			payload[1] = txn.tid;
++			for (i = 0; i < rt->num_ports; i++)
++				payload[i + 2] = rt->ports[i].ch.id;
++			msg.num_bytes = rt->num_ports + 2;
++		} else {
++			txn.mc = SLIM_USR_MC_RECONFIG_NOW;
++			payload[0] = txn.tid;
++			payload[1] = rt->dev->laddr;
++			msg.num_bytes = 2;
++		}
++		txn.rl = msg.num_bytes + 4;
++		ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
++		if (ret) {
++			slim_free_txn_tid(ctrl, &txn);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++/* Serialize both messages with other stream changes, never with the
++ * low-level TX lock that the transfer callback takes for each message.
++ */
++static int qcom_slim_ngd_change(struct slim_stream_runtime *rt, bool enable)
++{
++	struct qcom_slim_ngd_ctrl *ngd;
++	int ret;
++
++	if (!rt || !rt->dev || !rt->dev->ctrl || !rt->ports || rt->num_ports < 1)
++		return -EINVAL;
++	/* The transport subtracts one before packing the five-bit length.
++	 * Activation uses five header bytes, plus three bytes on the wire.
++	 */
++	if (rt->num_ports > SLIM_MSG_RL_MASK - 8)
++		return -EMSGSIZE;
++
++	ngd = container_of(rt->dev->ctrl, struct qcom_slim_ngd_ctrl, ctrl);
++	mutex_lock(&ngd->stream_lock);
++	ret = enable ? qcom_slim_ngd_activate(rt) : qcom_slim_ngd_remove_channels(rt);
++	mutex_unlock(&ngd->stream_lock);
++
++	return ret;
++}
++
++static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
++{
++	return qcom_slim_ngd_change(rt, true);
++}
++
++static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
++{
++	return qcom_slim_ngd_change(rt, false);
+ }
+ 
+ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
+@@ -1625,11 +1708,13 @@
+ 	ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
+ 	ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
+ 	ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;
++	ctrl->ctrl.disable_stream = qcom_slim_ngd_disable_stream;
+ 	ctrl->ctrl.xfer_msg = qcom_slim_ngd_xfer_msg;
+ 	ctrl->ctrl.wakeup = NULL;
+ 	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+ 
+ 	mutex_init(&ctrl->tx_lock);
++	mutex_init(&ctrl->stream_lock);
+ 	mutex_init(&ctrl->ssr_lock);
+ 	spin_lock_init(&ctrl->tx_buf_lock);
+ 	init_completion(&ctrl->reconf);
+--- a/drivers/slimbus/stream.c
++++ b/drivers/slimbus/stream.c
+@@ -206,7 +206,7 @@
+ {
+ 	struct slim_controller *ctrl = rt->dev->ctrl;
+ 	struct slim_port *port;
+-	int num_ports, i, port_id, prrate;
++	int num_ports, i, port_id, prrate, ret;
+ 
+ 	if (rt->ports) {
+ 		dev_err(&rt->dev->dev, "Stream already Prepared\n");
+@@ -214,14 +214,11 @@
+ 	}
+ 
+ 	num_ports = hweight32(cfg->port_mask);
+-	rt->ports = kzalloc_objs(*port, num_ports);
+-	if (!rt->ports)
+-		return -ENOMEM;
+-
+-	rt->num_ports = num_ports;
+-	rt->rate = cfg->rate;
+-	rt->bps = cfg->bps;
+-	rt->direction = cfg->direction;
++	if (!num_ports || !cfg->chs || !cfg->rate ||
++	    (cfg->ch_count && cfg->ch_count < (unsigned int)num_ports))
++		return -EINVAL;
++	if (!ctrl->a_framer || !ctrl->a_framer->superfreq)
++		return -ENODEV;
+ 
+ 	prrate = slim_get_prate_code(cfg->rate);
+ 	if (prrate < 0) {
+@@ -229,6 +226,15 @@
+ 			cfg->rate);
+ 		return prrate;
+ 	}
++
++	rt->ports = kzalloc_objs(*port, num_ports);
++	if (!rt->ports)
++		return -ENOMEM;
++
++	rt->num_ports = num_ports;
++	rt->rate = cfg->rate;
++	rt->bps = cfg->bps;
++	rt->direction = cfg->direction;
+ 
+ 	if (cfg->rate % ctrl->a_framer->superfreq) {
+ 		/*
+@@ -261,7 +267,16 @@
+ 		else
+ 			port->direction = SLIM_PORT_SOURCE;
+ 
+-		slim_connect_port_channel(rt, port);
++		ret = slim_connect_port_channel(rt, port);
++		if (ret) {
++			/* Only unwind completed connects. Keep the original error. */
++			while (i)
++				slim_disconnect_port(rt, &rt->ports[--i]);
++			kfree(rt->ports);
++			rt->ports = NULL;
++			rt->num_ports = 0;
++			return ret;
++		}
+ 		i++;
+ 	}
+ 
+@@ -419,8 +434,11 @@
+ 	if (!stream->ports || !stream->num_ports)
+ 		return -EINVAL;
+ 
+-	if (ctrl->disable_stream)
+-		ctrl->disable_stream(stream);
++	if (ctrl->disable_stream) {
++		ret = ctrl->disable_stream(stream);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = slim_do_transfer(ctrl, &txn);
+ 	if (ret)
+@@ -436,6 +454,46 @@
+ EXPORT_SYMBOL_GPL(slim_stream_disable);
+ 
+ /**
++ * slim_stream_unprepare_disconnect_port() - Split port disconnect and release
++ * @stream: prepared stream, exclusively owned by the caller
++ * @disconnect_ports: send disconnect messages while retaining channel IDs
++ * @is_session_completed: release local ports once channel operations finish
++ *
++ * Some Bluetooth RX rates require disconnect before channel removal. Keep
++ * the original single-step API for existing clients. On a disconnect error
++ * try the remaining ports and return the first transfer error.
++ *
++ * Return: zero on success or a negative errno.
++ */
++int slim_stream_unprepare_disconnect_port(struct slim_stream_runtime *stream,
++					  bool disconnect_ports,
++					  bool is_session_completed)
++{
++	int i, ret, first = 0;
++
++	if (!stream || !stream->ports || stream->num_ports < 1 ||
++	    (!disconnect_ports && !is_session_completed))
++		return -EINVAL;
++
++	if (disconnect_ports) {
++		for (i = 0; i < stream->num_ports; i++) {
++			ret = slim_disconnect_port(stream, &stream->ports[i]);
++			if (ret && !first)
++				first = ret;
++		}
++	}
++
++	if (is_session_completed) {
++		kfree(stream->ports);
++		stream->ports = NULL;
++		stream->num_ports = 0;
++	}
++
++	return first;
++}
++EXPORT_SYMBOL_GPL(slim_stream_unprepare_disconnect_port);
++
++/**
+  * slim_stream_unprepare() - Un-prepare a SLIMbus Stream
+  *
+  * @stream: instance of slim stream runtime to unprepare
+--- a/include/linux/slimbus.h
++++ b/include/linux/slimbus.h
+@@ -207,6 +207,9 @@
+ int slim_stream_enable(struct slim_stream_runtime *stream);
+ int slim_stream_disable(struct slim_stream_runtime *stream);
+ int slim_stream_unprepare(struct slim_stream_runtime *stream);
++int slim_stream_unprepare_disconnect_port(struct slim_stream_runtime *stream,
++					  bool disconnect_ports,
++					  bool is_session_completed);
+ int slim_stream_free(struct slim_stream_runtime *stream);
+ 
+ #endif /* _LINUX_SLIMBUS_H */

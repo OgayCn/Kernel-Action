@@ -1,0 +1,164 @@
+--- a/drivers/pinctrl/qcom/pinctrl-msm.c
++++ b/drivers/pinctrl/qcom/pinctrl-msm.c
+@@ -59,6 +59,7 @@
+  * @ever_gpio:      This bit is set the first time we mux a pin to gpio_func.
+  * @houji_swr: this is the Houji SM8650 TLMM instance
+  * @swr_votes: SoundWire and IRQ gate users on the Houji TX and RX pins
++ * @radio_votes: N3 shared SW_CTRL wake gates for TLMM 18 and 19
+  * @soc:            Reference to soc_data of platform specific data.
+  * @regs:           Base addresses for the TLMM tiles.
+  * @phys_base:      Physical base address
+@@ -83,6 +84,7 @@
+ 
+ 	bool houji_swr;
+ 	u8 swr_votes[2];
++	u8 radio_votes[2];
+ 	const struct msm_pinctrl_soc_data *soc;
+ 	void __iomem *regs[MAX_NR_TILES];
+ 	u32 phys_base[MAX_NR_TILES];
+@@ -208,6 +210,109 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(houji_swr_set_wake);
++
++/* N3 SW_CTRL lines. Keep a gate that was already set at first use.
++ * Repeated requests by the same client are idempotent.
++ */
++#define HOUJI_BT_VOTE	BIT(2)
++#define HOUJI_WIFI_VOTE	BIT(3)
++#define HOUJI_KEEP_VOTE	BIT(4)
++#define HOUJI_SEEN_VOTE	BIT(5)
++static u32 houji_radio_vote(u8 *votes, u8 user, bool enable, u32 cfg, u32 mask)
++{
++	if (!(*votes & HOUJI_SEEN_VOTE)) {
++		*votes = HOUJI_SEEN_VOTE;
++		if (cfg & mask)
++			*votes |= HOUJI_KEEP_VOTE;
++	}
++	if (enable)
++		*votes |= user;
++	else
++		*votes &= ~user;
++
++	return (*votes & ~HOUJI_SEEN_VOTE) ? cfg | mask : cfg & ~mask;
++}
++
++static int houji_radio_line(bool bt, unsigned int gpio, unsigned int num,
++			    u32 first, u32 second)
++{
++	if (bt)
++		return gpio == 18 && num == 1 && first == 18 ? (int)HOUJI_BT_VOTE : -EINVAL;
++	return (gpio == 18 || gpio == 19) && num == 2 && first == 18 && second == 19 ?
++		(int)HOUJI_WIFI_VOTE : -EINVAL;
++}
++
++/* No GPIO numbers from userspace, no MPM register fallback. Check both
++ * downstream properties and the actual provider before touching TLMM.
++ */
++int houji_radio_set_wake(struct device *dev, unsigned int gpio, bool enable)
++{
++	struct msm_pinctrl *pctrl;
++	const struct msm_pingroup *g;
++	struct of_phandle_args spec;
++	struct device_node *np;
++	const char *key;
++	unsigned long flags;
++	u32 ids[2] = {}, cfg;
++	int count, vote, ret;
++	bool bt;
++
++	if (!dev || !dev->of_node || (enable && !of_device_is_available(dev->of_node)))
++		return -ENODEV;
++	np = dev->of_node;
++	bt = of_device_is_compatible(np, "qcom,kiwi");
++	if (!bt && !of_device_is_compatible(np, "qcom,cnss-kiwi"))
++		return -EINVAL;
++	count = of_property_count_u32_elems(np, "mpm_wake_set_gpios");
++	if (count != (bt ? 1 : 2) ||
++	    of_property_read_u32_array(np, "mpm_wake_set_gpios", ids, count))
++		return -EINVAL;
++	vote = houji_radio_line(bt, gpio, count, ids[0], ids[1]);
++	if (vote < 0)
++		return vote;
++
++	key = bt ? "qcom,bt-sw-ctrl-gpio" :
++		(gpio == 18 ? "qcom,sw-ctrl-gpio" : "qcom,wlan-sw-ctrl-gpio");
++	if (of_property_count_u32_elems(np, key) != 3 ||
++	    of_parse_phandle_with_args(np, key, "#gpio-cells", 0, &spec))
++		return -EINVAL;
++
++	mutex_lock(&houji_swr_lock);
++	pctrl = houji_swr_ctrl;
++	ret = -EPROBE_DEFER;
++	if (!pctrl)
++		goto out;
++	ret = -EINVAL;
++	if (spec.np != pctrl->dev->of_node || spec.args_count != 2 ||
++	    spec.args[0] != gpio || spec.args[1] ||
++	    gpio >= pctrl->soc->ngroups || gpio >= pctrl->soc->ngpios ||
++	    !gpiochip_line_is_valid(&pctrl->chip, gpio))
++		goto out;
++	g = &pctrl->soc->groups[gpio];
++	ret = -EOPNOTSUPP;
++	if (g->intr_wakeup_present_bit != 6 || g->intr_wakeup_enable_bit != 7)
++		goto out;
++	raw_spin_lock_irqsave(&pctrl->lock, flags);
++	cfg = msm_readl_intr_cfg(pctrl, g);
++	if (cfg & BIT(g->intr_wakeup_present_bit)) {
++		u8 votes = pctrl->radio_votes[gpio - 18];
++		u32 mask = BIT(g->intr_wakeup_enable_bit);
++
++		cfg = houji_radio_vote(&votes, vote, enable, cfg, mask);
++		msm_writel_intr_cfg(cfg, pctrl, g);
++		ret = -EIO;
++		if (!((cfg ^ msm_readl_intr_cfg(pctrl, g)) & mask)) {
++			pctrl->radio_votes[gpio - 18] = votes;
++			ret = 0;
++		}
++	}
++	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
++out:
++	mutex_unlock(&houji_swr_lock);
++	of_node_put(spec.np);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(houji_radio_set_wake);
+ 
+ static u32 msm_readl_intr_target(struct msm_pinctrl *pctrl,
+ 				 const struct msm_pingroup *g)
+@@ -1374,7 +1479,11 @@
+ 		if (intr_cfg & BIT(g->intr_wakeup_present_bit)) {
+ 			int idx = houji_swr_index(d->hwirq);
+ 
+-			if (idx >= 0 && pctrl->houji_swr)
++			if (pctrl->houji_swr && (d->hwirq == 18 || d->hwirq == 19))
++				intr_cfg = houji_radio_vote(&pctrl->radio_votes[d->hwirq - 18],
++							   HOUJI_IRQ_VOTE, true, intr_cfg,
++							   BIT(g->intr_wakeup_enable_bit));
++			else if (idx >= 0 && pctrl->houji_swr)
+ 				intr_cfg = houji_swr_vote(&pctrl->swr_votes[idx],
+ 							 HOUJI_IRQ_VOTE, true,
+ 							 intr_cfg, BIT(g->intr_wakeup_enable_bit));
+@@ -1409,7 +1518,11 @@
+ 		if (intr_cfg & BIT(g->intr_wakeup_present_bit)) {
+ 			int idx = houji_swr_index(d->hwirq);
+ 
+-			if (idx >= 0 && pctrl->houji_swr)
++			if (pctrl->houji_swr && (d->hwirq == 18 || d->hwirq == 19))
++				intr_cfg = houji_radio_vote(&pctrl->radio_votes[d->hwirq - 18],
++							   HOUJI_IRQ_VOTE, false, intr_cfg,
++							   BIT(g->intr_wakeup_enable_bit));
++			else if (idx >= 0 && pctrl->houji_swr)
+ 				intr_cfg = houji_swr_vote(&pctrl->swr_votes[idx],
+ 							 HOUJI_IRQ_VOTE, false,
+ 							 intr_cfg, BIT(g->intr_wakeup_enable_bit));
+--- a/include/linux/pinctrl/houji-swr.h
++++ b/include/linux/pinctrl/houji-swr.h
+@@ -7,4 +7,7 @@
+ /* Sleepable. GPIO numbers are local to SM8650 TLMM. */
+ int houji_swr_set_wake(unsigned int gpio, bool enable);
+ 
++struct device;
++int houji_radio_set_wake(struct device *dev, unsigned int gpio, bool enable);
++
+ #endif

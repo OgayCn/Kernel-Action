@@ -1,0 +1,117 @@
+--- a/techpacks-conn/src/bt-kernel/pwr/btpower.c
++++ b/techpacks-conn/src/bt-kernel/pwr/btpower.c
+@@ -31,7 +31,7 @@
+ #include <linux/idr.h>
+ #include <linux/cdev.h>
+ #include <linux/device.h>
+-#include <linux/pinctrl/qcom-pinctrl.h>
++#include <linux/pinctrl/houji-swr.h>
+ #include <linux/soc/qcom/qcom_aoss.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/pinctrl/devinfo.h>
+@@ -911,15 +911,6 @@
+ 		if (bt_sw_ctrl_gpio >= 0) {
+ 			power_src.platform_state[BT_SW_CTRL_GPIO] =
+ 			gpio_get_value(bt_sw_ctrl_gpio);
+-			if (pwr_data->sw_cntrl_gpio > 0) {
+-				rc = msm_gpio_mpm_wake_set(pwr_data->sw_cntrl_gpio, 1);
+-				if (rc < 0) {
+-					pr_err("Failed to set msm_gpio_mpm_wake_set for sw_cntrl gpio, ret: %d\n",
+-						rc);
+-					return rc;
+-				}
+-				pr_info("Set msm_gpio_mpm_wake_set for sw_cntrl gpio successful\n");
+-			}
+ 			pr_info("BTON:Turn Bt OFF bt-sw-ctrl-gpio(%d) value(%d)\n",
+ 				bt_sw_ctrl_gpio,
+ 				power_src.platform_state[BT_SW_CTRL_GPIO]);
+@@ -1076,12 +1067,40 @@
+ 	return rc;
+ }
+ 
++/* The reference requests SW_CTRL wake twice, without a matching off
++ * transition. Keep one idempotent device-lifetime vote, released on remove.
++ */
++static int houji_bt_wake(struct platform_pwr_data *data, int status)
++{
++	int ret;
++
++	if (status)
++		return status < 0 ? status : -EIO;
++	if (data->bt_sec_hw_disable || data->sec_peri_feature_disable)
++		return -EACCES;
++	if (data->is_multi_tech_soc_dt || data->sw_cntrl_gpio != 18 ||
++	    !gpio_is_valid(data->bt_gpio_sw_ctrl) ||
++	    !of_device_is_compatible(data->pdev->dev.of_node, "qcom,kiwi"))
++		return -EINVAL;
++
++	ret = houji_radio_set_wake(&data->pdev->dev, 18, true);
++	if (!ret)
++		WRITE_ONCE(data->houji_wake_owned, true);
++	return ret;
++}
++
++
+ static int bt_regulators_pwr(int pwr_state)
+ {
+ 	int i, log_indx, bt_num_vregs, rc = 0;
+ 	struct vreg_data *bt_vregs = NULL;
+ 
+ 	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
++	if (pwr_state == POWER_ENABLE && pwr_data->bt_num_vregs) {
++		rc = houji_bt_wake(pwr_data, rc);
++		if (rc)
++			return rc;
++	}
+ 
+ 	bt_num_vregs =  pwr_data->bt_num_vregs;
+ 
+@@ -1132,16 +1151,6 @@
+ 		if (gpio_is_valid(pwr_data->bt_gpio_sw_ctrl)) {
+ 			int val = gpio_get_value(pwr_data->bt_gpio_sw_ctrl);
+ 			power_src.platform_state[BT_SW_CTRL_GPIO] = val;
+-			u32 mpm_gpio = 0;
+-			if (!of_property_read_u32_index(pwr_data->pdev->dev.of_node,"qcom,bt-sw-ctrl-gpio", 1, &mpm_gpio)) {
+-				rc = msm_gpio_mpm_wake_set(mpm_gpio, 1);
+-				if (rc < 0) {
+-					pr_err("msm_gpio_mpm_wake_set(%d) failed: %d\n",
+-						pwr_data->bt_gpio_sw_ctrl, rc);
+-					return rc;
+-				}
+-				pr_info("msm_gpio_mpm_wake_set(%d) enabled\n", mpm_gpio);
+-			}
+ 		} else {
+ 			pr_err("bt sw-ctrl gpio invalid (%d) — skipping\n",
+ 					 pwr_data->bt_gpio_sw_ctrl);
+@@ -1287,6 +1296,11 @@
+ 	struct vreg_data *platform_vregs = NULL;
+ 
+ 	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
++	if (pwr_state == POWER_ENABLE && pwr_data->platform_num_vregs) {
++		rc = houji_bt_wake(pwr_data, rc);
++		if (rc)
++			return rc;
++	}
+ 
+ 	platform_num_vregs =  pwr_data->platform_num_vregs;
+ 
+@@ -2109,6 +2123,9 @@
+ 	if (pwr_data->is_multi_tech_soc_dt)
+ 		destroy_workqueue(pwr_data->workq);
+ 	destroy_workqueue(pwr_data->pwr_vote_wq);
++	if (READ_ONCE(pwr_data->houji_wake_owned) &&
++	    houji_radio_set_wake(&pdev->dev, 18, false))
++		dev_err(&pdev->dev, "failed to release SW_CTRL wake request\n");
+ 	kfree(pwr_data);
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
+ 	return 0;
+--- a/techpacks-conn/src/bt-kernel/include/btpower.h
++++ b/techpacks-conn/src/bt-kernel/include/btpower.h
+@@ -356,6 +356,7 @@
+ 	int irq;                               /* Bluetooth host_wake IRQ */
+ #endif
+ 	int sw_cntrl_gpio;
++	bool houji_wake_owned;
+ 	int xo_gpio_clk;                       /* XO clock gpio*/
+ 	struct device *slim_dev;
+ 	struct vreg_data *bt_vregs;
