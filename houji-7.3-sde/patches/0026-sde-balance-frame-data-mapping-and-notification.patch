@@ -1,0 +1,436 @@
+Subject: [PATCH] drm/sde: balance the frame statistics buffer lifetime
+
+Keep partial registrations private until every CPU mapping succeeds.
+Return the actual mapping failure and balance only acquired resources.
+Pair framebuffer lookups with puts. Reference each frame independently
+while collecting data and notifying readers so a clear can drop its
+registration without waiting for hardware or invalidating the active map.
+Carry the aligned offset with each registration and reset rotation on clear.
+
+diff --git a/msm/msm_gem.c b/msm/msm_gem.c
+index b05d5f4..da992a8 100644
+--- a/msm/msm_gem.c
++++ b/msm/msm_gem.c
+@@ -34,7 +34,6 @@
+ #include "sde_dbg.h"
+ 
+ #define GUARD_BYTES (BIT(8) - 1)
+-#define ALIGNED_OFFSET (U32_MAX & ~(GUARD_BYTES))
+ 
+ static void msm_gem_vunmap_locked(struct drm_gem_object *obj);
+ 
+@@ -1403,60 +1402,36 @@ void msm_gem_put_buffer(struct drm_gem_object *gem)
+ 	msm_gem_put_vaddr(gem);
+ }
+ 
+-int msm_gem_get_buffer(struct drm_gem_object *gem,
+-		struct drm_device *dev, struct drm_framebuffer *fb,
+-		uint32_t align_size)
++int msm_gem_get_buffer(struct drm_gem_object *gem, size_t payload,
++		void **address, u32 *offset)
+ {
+-	struct msm_gem_object *msm_gem;
+-	uint32_t size;
+-	uint64_t iova_aligned;
+-	int ret = -EINVAL;
+-
+-	if (!gem) {
+-		DRM_ERROR("invalid drm gem");
+-		return ret;
+-	}
+-
+-	msm_gem = to_msm_bo(gem);
+-
+-	size = PAGE_ALIGN(gem->size);
+-	if (size < (align_size + GUARD_BYTES)) {
+-		DRM_ERROR("invalid gem size");
+-		goto exit;
+-	}
++	struct msm_gem_object *bo;
++	uint64_t iova;
++	void *vaddr;
++	int ret;
+ 
+-	msm_gem_smmu_address_space_get(dev, MSM_SMMU_DOMAIN_UNSECURE);
++	if (!gem || !address || !offset || gem->size < GUARD_BYTES ||
++			payload > gem->size - GUARD_BYTES)
++		return -EINVAL;
+ 
+-	if (PTR_ERR(msm_gem->aspace) == -ENODEV) {
+-		DRM_DEBUG("IOMMU not present, relying on VRAM.");
+-	} else if (IS_ERR_OR_NULL(msm_gem->aspace)) {
+-		ret = PTR_ERR(msm_gem->aspace);
+-		DRM_ERROR("failed to get aspace");
+-		goto exit;
+-	}
++	bo = to_msm_bo(gem);
++	if (IS_ERR_OR_NULL(bo->aspace))
++		return bo->aspace ? PTR_ERR(bo->aspace) : -ENODEV;
+ 
+-	ret = msm_gem_get_iova(gem, msm_gem->aspace, &msm_gem->iova);
+-	if (ret) {
+-		DRM_ERROR("failed to get the iova ret %d", ret);
+-		goto exit;
+-	}
++	ret = msm_gem_get_iova(gem, bo->aspace, &iova);
++	if (ret)
++		return ret;
+ 
+-	msm_gem_get_vaddr(gem);
+-	if (IS_ERR_OR_NULL(msm_gem->vaddr)) {
+-		DRM_ERROR("failed to get vaddr");
+-		goto exit;
++	vaddr = msm_gem_get_vaddr(gem);
++	if (IS_ERR_OR_NULL(vaddr)) {
++		msm_gem_put_iova(gem, bo->aspace);
++		return vaddr ? PTR_ERR(vaddr) : -ENOMEM;
+ 	}
+ 
+-	iova_aligned = (msm_gem->iova + GUARD_BYTES) & ALIGNED_OFFSET;
+-	msm_gem->offset = iova_aligned - msm_gem->iova;
+-	msm_gem->iova = msm_gem->iova + msm_gem->offset;
+-
++	/* Keep the mapping with its owner, not in shared GEM scratch fields. */
++	*offset = -iova & GUARD_BYTES;
++	*address = (u8 *)vaddr + *offset;
+ 	return 0;
+-
+-exit:
+-	msm_gem_put_buffer(gem);
+-
+-	return ret;
+ }
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+diff --git a/msm/msm_gem.h b/msm/msm_gem.h
+index 148d193..d47f3c3 100644
+--- a/msm/msm_gem.h
++++ b/msm/msm_gem.h
+@@ -222,15 +222,8 @@ struct msm_gem_submit {
+  */
+ void msm_gem_put_buffer(struct drm_gem_object *gem);
+ 
+-/**
+- * msm_gem_gem_buffer - get a gem buffer
+- * @gem: drm gem object
+- * @drm_device: pointer to drm device
+- * @fb: frame buffer object
+- * @align_size: size to align the buffer to
+- */
+-int msm_gem_get_buffer(struct drm_gem_object *gem,
+-		struct drm_device *dev, struct drm_framebuffer *fb,
+-		uint32_t align_size);
++/* On success the caller owns one mapping until msm_gem_put_buffer(). */
++int msm_gem_get_buffer(struct drm_gem_object *gem, size_t payload,
++		void **address, u32 *offset);
+ 
+ #endif /* __MSM_GEM_H__ */
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index 4d1a33d..b5af0ac 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -632,6 +632,8 @@ static void _sde_crtc_unregister_power_event(struct sde_crtc *sde_crtc)
+ 	sde_power_handle_unregister_event(&priv->phandle, event);
+ }
+ 
++static void sde_crtc_clear_frame_data(struct sde_crtc *sde_crtc);
++
+ static void sde_crtc_destroy(struct drm_crtc *crtc)
+ {
+ 	struct sde_crtc *sde_crtc;
+@@ -658,6 +660,7 @@ static void sde_crtc_destroy(struct drm_crtc *crtc)
+ 
+ 	sde_fence_deinit(sde_crtc->output_fence);
+ 	_sde_crtc_deinit_events(sde_crtc);
++	sde_crtc_clear_frame_data(sde_crtc);
+ 
+ 	drm_crtc_cleanup(crtc);
+ 	mutex_destroy(&sde_crtc->crtc_lock);
+@@ -2704,108 +2707,127 @@ static void _sde_crtc_dest_scaler_setup(struct drm_crtc *crtc)
+ 	}
+ }
+ 
+-static void _sde_crtc_put_frame_data_buffer(struct sde_frame_data_buffer *buf)
++static void sde_frame_buffer_release(struct kref *ref)
+ {
+-	if (!buf)
+-		return;
++	struct sde_frame_data_buffer *buf =
++		container_of(ref, struct sde_frame_data_buffer, ref);
+ 
+ 	msm_gem_put_buffer(buf->gem);
++	drm_framebuffer_put(buf->fb);
+ 	kfree(buf);
+-	buf = NULL;
+ }
+ 
+-static int _sde_crtc_get_frame_data_buffer(struct drm_crtc *crtc, uint32_t fd)
++static void sde_frame_data_drop(struct sde_frame_data *set)
+ {
+-	struct sde_crtc *sde_crtc;
+-	struct sde_frame_data_buffer *buf;
+-	uint32_t cur_buf;
++	while (set->cnt)
++		kref_put(&set->buf[--set->cnt]->ref, sde_frame_buffer_release);
++}
+ 
+-	sde_crtc = to_sde_crtc(crtc);
+-	cur_buf = sde_crtc->frame_data.cnt;
++static void sde_crtc_clear_frame_data(struct sde_crtc *sde_crtc)
++{
++	struct sde_frame_data old;
+ 
+-	buf = kzalloc(sizeof(struct sde_frame_data_buffer), GFP_KERNEL);
++	spin_lock(&sde_crtc->frame_data_lock);
++	old = sde_crtc->frame_data;
++	sde_crtc->frame_data = (struct sde_frame_data){};
++	spin_unlock(&sde_crtc->frame_data_lock);
++	sde_frame_data_drop(&old);
++}
++
++static int sde_frame_data_add(struct drm_crtc *crtc,
++		struct sde_frame_data *pending, u32 id)
++{
++	struct sde_frame_data_buffer *buf;
++	int ret = -EINVAL;
++
++	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+ 	if (!buf)
+ 		return -ENOMEM;
+ 
+-	sde_crtc->frame_data.buf[cur_buf] = buf;
+-	buf->fd = fd;
+-	buf->fb = drm_framebuffer_lookup(crtc->dev, NULL, fd);
+-	if (!buf->fb) {
+-		SDE_ERROR("unable to get fb");
+-		return -EINVAL;
+-	}
+-
++	buf->fd = id;
++	buf->fb = drm_framebuffer_lookup(crtc->dev, NULL, id);
++	if (!buf->fb)
++		goto free_buf;
+ 	buf->gem = msm_framebuffer_bo(buf->fb, 0);
+-	if (!buf->gem) {
+-		SDE_ERROR("unable to get drm gem");
+-		return -EINVAL;
+-	}
++	if (!buf->gem)
++		goto put_fb;
++	ret = msm_gem_get_buffer(buf->gem, sizeof(struct sde_drm_frame_data_packet),
++			&buf->address, &buf->offset);
++	if (ret)
++		goto put_fb;
++
++	kref_init(&buf->ref);
++	pending->buf[pending->cnt++] = buf;
++	return 0;
+ 
+-	return msm_gem_get_buffer(buf->gem, crtc->dev, buf->fb,
+-			sizeof(struct sde_drm_frame_data_packet));
++put_fb:
++	drm_framebuffer_put(buf->fb);
++free_buf:
++	kfree(buf);
++	return ret;
+ }
+ 
+-static void _sde_crtc_set_frame_data_buffers(struct drm_crtc *crtc,
++static int _sde_crtc_set_frame_data_buffers(struct drm_crtc *crtc,
+ 			struct sde_crtc_state *cstate, void __user *usr)
+ {
+ 	struct sde_crtc *sde_crtc;
+ 	struct sde_drm_frame_data_buffers_ctrl ctrl;
+-	int i, ret;
+-
+-	if (!crtc || !cstate || !usr)
+-		return;
++	struct sde_frame_data pending = {};
++	struct sde_frame_data *live;
++	u32 i;
++	int ret;
+ 
++	if (!crtc || !cstate)
++		return -EINVAL;
++	if (!usr)
++		return 0;
++	if (copy_from_user(&ctrl, usr, sizeof(ctrl)))
++		return -EFAULT;
+ 	sde_crtc = to_sde_crtc(crtc);
+-
+-	ret = copy_from_user(&ctrl, usr, sizeof(ctrl));
+-	if (ret) {
+-		SDE_ERROR("failed to copy frame data ctrl, ret %d\n", ret);
+-		return;
+-	}
+-
+ 	if (!ctrl.num_buffers) {
+-		SDE_DEBUG("clearing frame data buffers");
+-		goto exit;
+-	} else if (ctrl.num_buffers > SDE_FRAME_DATA_BUFFER_MAX) {
+-		SDE_ERROR("invalid number of buffers %d", ctrl.num_buffers);
+-		return;
++		sde_crtc_clear_frame_data(sde_crtc);
++		return 0;
+ 	}
++	if (ctrl.num_buffers > SDE_FRAME_DATA_BUFFER_MAX)
++		return -EINVAL;
+ 
++	/* Build a complete batch before appending it. Never map or unmap
++	 * under the list lock, including on partial failure.
++	 */
+ 	for (i = 0; i < ctrl.num_buffers; i++) {
+-		if (_sde_crtc_get_frame_data_buffer(crtc, ctrl.fds[i])) {
+-			SDE_ERROR("unable to set buffer for fd %d", ctrl.fds[i]);
+-			goto exit;
++		ret = sde_frame_data_add(crtc, &pending, ctrl.fds[i]);
++		if (ret) {
++			sde_frame_data_drop(&pending);
++			return ret;
+ 		}
+-		sde_crtc->frame_data.cnt++;
+ 	}
+ 
+-	return;
+-exit:
+-	while (sde_crtc->frame_data.cnt--)
+-		_sde_crtc_put_frame_data_buffer(
+-				sde_crtc->frame_data.buf[sde_crtc->frame_data.cnt]);
+-	sde_crtc->frame_data.cnt = 0;
++	live = &sde_crtc->frame_data;
++	spin_lock(&sde_crtc->frame_data_lock);
++	if (pending.cnt > SDE_FRAME_DATA_BUFFER_MAX - live->cnt) {
++		spin_unlock(&sde_crtc->frame_data_lock);
++		sde_frame_data_drop(&pending);
++		return -ENOSPC;
++	}
++	for (i = 0; i < pending.cnt; i++)
++		live->buf[live->cnt++] = pending.buf[i];
++	spin_unlock(&sde_crtc->frame_data_lock);
++	return 0;
+ }
+ 
+-static void _sde_crtc_frame_data_notify(struct drm_crtc *crtc,
+-		struct sde_drm_frame_data_packet *frame_data_packet)
++static struct sde_frame_data_buffer *sde_frame_data_next(struct sde_crtc *sde_crtc)
+ {
+-	struct sde_crtc *sde_crtc;
+-	struct sde_drm_frame_data_buf buf;
+-	struct msm_gem_object *msm_gem;
+-	u32 cur_buf;
+-
+-	sde_crtc = to_sde_crtc(crtc);
+-	cur_buf = sde_crtc->frame_data.idx;
+-	msm_gem = to_msm_bo(sde_crtc->frame_data.buf[cur_buf]->gem);
++	struct sde_frame_data *live = &sde_crtc->frame_data;
++	struct sde_frame_data_buffer *buf = NULL;
+ 
+-	buf.fd = sde_crtc->frame_data.buf[cur_buf]->fd;
+-	buf.offset = msm_gem->offset;
+-
+-	sde_crtc_event_notify(crtc, DRM_EVENT_FRAME_DATA, &buf,
+-			sizeof(struct sde_drm_frame_data_buf));
+-
+-	sde_crtc->frame_data.idx = ++sde_crtc->frame_data.idx % sde_crtc->frame_data.cnt;
++	spin_lock(&sde_crtc->frame_data_lock);
++	if (live->cnt) {
++		buf = live->buf[live->idx];
++		kref_get(&buf->ref);
++		live->idx = (live->idx + 1) % live->cnt;
++	}
++	spin_unlock(&sde_crtc->frame_data_lock);
++	return buf;
+ }
+ 
+ void sde_crtc_get_frame_data(struct drm_crtc *crtc)
+@@ -2814,24 +2836,15 @@ void sde_crtc_get_frame_data(struct drm_crtc *crtc)
+ 	struct drm_plane *plane;
+ 	struct sde_drm_frame_data_packet frame_data_packet = {0, 0};
+ 	struct sde_drm_frame_data_packet *data;
+-	struct sde_frame_data *frame_data;
++	struct sde_frame_data_buffer *buf;
+ 	int i = 0;
+ 
+ 	if (!crtc || !crtc->state)
+ 		return;
+ 
+ 	sde_crtc = to_sde_crtc(crtc);
+-	frame_data = &sde_crtc->frame_data;
+-
+-	if (frame_data->cnt) {
+-		struct msm_gem_object *msm_gem;
+-
+-		msm_gem = to_msm_bo(frame_data->buf[frame_data->idx]->gem);
+-		data = (struct sde_drm_frame_data_packet *)
+-				(((u8 *)msm_gem->vaddr) + msm_gem->offset);
+-	} else {
+-		data = &frame_data_packet;
+-	}
++	buf = sde_frame_data_next(sde_crtc);
++	data = buf ? buf->address : &frame_data_packet;
+ 
+ 	data->commit_count = sde_crtc->play_count;
+ 	data->frame_count = sde_crtc->fps_info.frame_count;
+@@ -2842,8 +2855,14 @@ void sde_crtc_get_frame_data(struct drm_crtc *crtc)
+ 			sde_plane_get_frame_data(plane, &data->plane_frame_data[i++]);
+ 	}
+ 
+-	if (frame_data->cnt)
+-		_sde_crtc_frame_data_notify(crtc, data);
++	if (buf) {
++		struct sde_drm_frame_data_buf event = {
++			.fd = buf->fd, .offset = buf->offset,
++		};
++
++		sde_crtc_event_notify(crtc, DRM_EVENT_FRAME_DATA, &event, sizeof(event));
++		kref_put(&buf->ref, sde_frame_buffer_release);
++	}
+ }
+ 
+ static void sde_crtc_frame_event_cb(void *data, u32 event, ktime_t ts)
+@@ -7191,7 +7210,7 @@ static int sde_crtc_atomic_set_property(struct drm_crtc *crtc,
+ 					(void __user *)(uintptr_t)val);
+ 		break;
+ 	case CRTC_PROP_FRAME_DATA_BUF:
+-		_sde_crtc_set_frame_data_buffers(crtc, cstate, (void __user *)(uintptr_t)val);
++		ret = _sde_crtc_set_frame_data_buffers(crtc, cstate, (void __user *)(uintptr_t)val);
+ 		break;
+ 	default:
+ 		/* nothing to do */
+@@ -8448,6 +8467,7 @@ struct drm_crtc *sde_crtc_init(struct drm_device *dev, struct drm_plane *plane)
+ 	mutex_init(&sde_crtc->crtc_lock);
+ 	spin_lock_init(&sde_crtc->spin_lock);
+ 	spin_lock_init(&sde_crtc->event_spin_lock);
++	spin_lock_init(&sde_crtc->frame_data_lock);
+ 	atomic_set(&sde_crtc->frame_pending, 0);
+ 
+ 	sde_crtc->enabled = false;
+diff --git a/msm/sde/sde_crtc.h b/msm/sde/sde_crtc.h
+index 79779d9..fb89257 100644
+--- a/msm/sde/sde_crtc.h
++++ b/msm/sde/sde_crtc.h
+@@ -236,9 +236,15 @@ struct sde_crtc_misr_info {
+  * struct sde_frame_data_buffer - defines frame data buffer structure
+  * @fd: framebuffer id associated with this buffer
+  * @fb: drm framebuffer for the buffer
+- * @gem: drm gem handle for he buffer
++ * @gem: GEM object kept alive by the framebuffer
++ * @ref: registration and current reader references
++ * @address: aligned CPU pointer for the packet
++ * @offset: matching byte offset reported to userspace
+  */
+ struct sde_frame_data_buffer {
++	struct kref ref;
++	void *address;
++	u32 offset;
+ 	u32 fd;
+ 	struct drm_framebuffer *fb;
+ 	struct drm_gem_object *gem;
+@@ -488,6 +494,7 @@ struct sde_crtc {
+ 	u32 skip_blend_plane_h;
+ 	u32 line_time_in_ns;
+ 
++	spinlock_t frame_data_lock;
+ 	struct sde_frame_data frame_data;
+ 
+ 	struct sde_opr_value previous_opr_value;

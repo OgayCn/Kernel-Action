@@ -27,12 +27,12 @@ typedef int vm_fault_t;
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define ERR_CAST(p) ((void *)(p))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR_OR_ZERO(p) (IS_ERR(p) ? PTR_ERR(p) : 0)
 #define DRM_ERROR(...)
 #define DISP_DEV_ERR(...)
 #define VERB(...)
 #define WARN_ON(x) (x)
-#define get_pages_vram(...) (abort(), (struct page **)NULL)
-#define put_pages_vram(...) abort()
+#define mutex_lock(l) do { assert(!*(l)); *(l) = true; } while (0)
 #define msm_gem_get_aspace_device(a) (a)
 #define to_msm_bo(o) ((struct msm_gem_object *)(o))
 #define DMA_BIDIRECTIONAL 0
@@ -153,10 +153,60 @@ static int vmf_insert_mixed(struct vm_area_struct *v, unsigned long address, uns
     return VM_FAULT_NOPAGE;
 }
 
+static struct page **get_pages_vram(struct drm_gem_object *o, int n)
+{
+    struct msm_gem_object *b = to_msm_bo(o);
+    assert(b->vram_node && !b->pinned && b->lock && n == PAGES);
+    b->pinned = true;
+    b->backing[0] = memory;
+    return b->backing;
+}
+
+static void put_pages_vram(struct drm_gem_object *o)
+{
+    struct msm_gem_object *b = to_msm_bo(o);
+    assert(b->vram_node && b->pinned && b->pages == b->backing);
+    b->pinned = false;
+}
+
 #include "dumb.inc"
+
+static void test_prime_pin(void)
+{
+    struct msm_gem_object *b = &bo[0];
+    b->base = (struct drm_gem_object){ .dev = &drm, .size = SIZE };
+    b->flags = MSM_BO_WC;
+    b->base.import_attach = b;
+    assert(!msm_gem_prime_pin(&b->base) && !b->pinned);
+    b->base.import_attach = NULL;
+    for (failure = PIN_FAIL; failure <= SHORT_MAP; ++failure) {
+        b->aspace = failure == NO_DEV ? NULL : &cb;
+        assert(msm_gem_prime_pin(&b->base) == (failure <= SG_FAIL ? -ENOMEM : -EIO));
+        assert(!b->lock && !b->pinned && !b->pages && !b->sgt && !b->local_dma_dev);
+        assert(!tables && maps == unmaps);
+    }
+    assert(PTR_ERR(msm_gem_prime_get_sg_table(&b->base)) == -EINVAL);
+    failure = SG_FAIL;
+    b->vram_node = true;
+    assert(msm_gem_prime_pin(&b->base) == -ENOMEM);
+    assert(!b->pinned && !b->pages && !b->sgt && !tables);
+    failure = OK;
+    assert(!msm_gem_prime_pin(&b->base));
+    assert(b->pinned && b->pages && b->sgt && tables == 1);
+    struct sg_table *exported = msm_gem_prime_get_sg_table(&b->base);
+    assert(!IS_ERR(exported) && exported != b->sgt && tables == 2);
+    sg_free_table(exported);
+    kfree(exported);
+    put_pages(&b->base);
+    assert(!b->sgt && !b->pinned && !b->pages && !tables && maps == unmaps);
+    memset(b, 0, sizeof(*b));
+    maps = unmaps = 0;
+    puts("PASS PRIME imported pin, five native errors, VRAM cleanup, retry and SG export");
+}
 
 int main(void)
 {
+    test_prime_pin();
     for (unsigned i = 0; i < 2; ++i) {
         struct drm_mode_create_dumb a = { .width = 1200, .height = 2670, .bpp = 32 };
         struct msm_gem_object *b = &bo[i];

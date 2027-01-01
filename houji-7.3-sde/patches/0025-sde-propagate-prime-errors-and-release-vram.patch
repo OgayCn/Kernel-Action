@@ -1,0 +1,96 @@
+Subject: [PATCH] drm/sde: preserve PRIME pin and vmap errors and unwind unexported pages
+
+GEM passes the pin and vmap status back to the dma-buf client.
+Forward the original negative errno, avoid publishing invalid maps,
+and return an error pointer when the SG callback has no pages.
+Drop VRAM allocations as well as shmem pages when building the SG
+table fails. Clear released SG pointers before retry.
+
+diff --git a/msm/msm_gem.c b/msm/msm_gem.c
+index 1fbd2ab..b05d5f4 100644
+--- a/msm/msm_gem.c
++++ b/msm/msm_gem.c
+@@ -111,6 +111,8 @@ bad_map:
+ 	return false;
+ }
+ 
++static void put_pages_vram(struct drm_gem_object *obj);
++
+ static struct page **get_pages(struct drm_gem_object *obj)
+ {
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+@@ -143,10 +145,11 @@ static struct page **get_pages(struct drm_gem_object *obj)
+ 
+ 			DISP_DEV_ERR(dev->dev, "failed to allocate sgt\n");
+ 			msm_obj->sgt = NULL;
+-			if (use_pages(obj)) {
++			if (use_pages(obj))
+ 				drm_gem_put_pages(obj, p, false, false);
+-				msm_obj->pages = NULL;
+-			}
++			else
++				put_pages_vram(obj);
++			msm_obj->pages = NULL;
+ 			return ptr;
+ 		}
+ 
+@@ -204,6 +207,7 @@ static void put_pages(struct drm_gem_object *obj)
+ 			}
+ 			sg_free_table(msm_obj->sgt);
+ 			kfree(msm_obj->sgt);
++			msm_obj->sgt = NULL;
+ 		}
+ 
+ 		if (use_pages(obj))
+diff --git a/msm/msm_gem_prime.c b/msm/msm_gem_prime.c
+index 1ab01bf..c947f6a 100644
+--- a/msm/msm_gem_prime.c
++++ b/msm/msm_gem_prime.c
+@@ -42,8 +42,8 @@ struct sg_table *msm_gem_prime_get_sg_table(struct drm_gem_object *obj)
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+ 	int npages = obj->size >> PAGE_SHIFT;
+ 
+-	if (WARN_ON(!msm_obj->pages))  /* should have already pinned! */
+-		return NULL;
++	if (!msm_obj->pages)
++		return ERR_PTR(-EINVAL);
+ 
+ 	return drm_prime_pages_to_sg(obj->dev, msm_obj->pages, npages);
+ }
+@@ -66,12 +66,18 @@ static struct dma_buf *msm_gem_prime_shared_import(struct drm_gem_object *obj)
+ int msm_gem_prime_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+ {
+ 	struct dma_buf *buf = msm_gem_prime_shared_import(obj);
++	void *vaddr;
+ 
+ 	if (buf)
+ 		return dma_buf_vmap(buf, map);
+ 
+-	map->vaddr = msm_gem_get_vaddr(obj);
+-	return IS_ERR_OR_NULL(map->vaddr);
++	vaddr = msm_gem_get_vaddr(obj);
++	if (IS_ERR_OR_NULL(vaddr)) {
++		iosys_map_clear(map);
++		return vaddr ? PTR_ERR(vaddr) : -ENOMEM;
++	}
++	iosys_map_set_vaddr(map, vaddr);
++	return 0;
+ }
+ #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+ int msm_gem_prime_vmap(struct drm_gem_object *obj, struct dma_buf_map *map)
+@@ -124,9 +130,12 @@ struct drm_gem_object *msm_gem_prime_import_sg_table(struct drm_device *dev,
+ 
+ int msm_gem_prime_pin(struct drm_gem_object *obj)
+ {
+-	if (!obj->import_attach)
+-		msm_gem_get_pages(obj);
+-	return 0;
++	struct page **pages;
++
++	if (obj->import_attach)
++		return 0;
++	pages = msm_gem_get_pages(obj);
++	return pages ? PTR_ERR_OR_ZERO(pages) : -ENOMEM;
+ }
+ 
+ void msm_gem_prime_unpin(struct drm_gem_object *obj)

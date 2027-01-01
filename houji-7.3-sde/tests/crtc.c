@@ -155,6 +155,7 @@ typedef int ktime_t;
 #define sde_cp_crtc_destroy_properties(c) detached()
 #define sde_fence_deinit(f) detached()
 #define _sde_crtc_deinit_events(c) detached()
+#define sde_crtc_clear_frame_data(c) detached()
 #define drm_crtc_cleanup(c) detached()
 #define mutex_destroy(l) assert(!*(l))
 #define sde_crtc_post_ipc(...) ((void)0)

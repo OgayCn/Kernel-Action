@@ -10,12 +10,14 @@
 #define BUG_ON(x) assert(!(x))
 #define WARN_ON(x) ({ bool bad = !!(x); assert(!bad); bad; })
 #define IS_ERR_OR_NULL(p) (!(p) || (uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
 #define dma_resv_assert_held(r) assert((r)->locked)
 #define dma_resv_lock(r, ctx) do { assert(!(r)->locked); (r)->locked = true; } while (0)
 #define dma_resv_unlock(r) do { assert((r)->locked); (r)->locked = false; } while (0)
 struct dma_resv { bool locked; };
 struct iosys_map { void *vaddr; bool is_iomem; };
 #define iosys_map_clear(p) (*(p) = (struct iosys_map){0})
+#define iosys_map_set_vaddr(p, v) (*(p) = (struct iosys_map){.vaddr = (v)})
 #define iosys_map_is_null(p) (!(p)->vaddr)
 #define iosys_map_is_set(p) (!!(p)->vaddr)
 #define iosys_map_is_equal(p, q) ((p)->vaddr == (q)->vaddr && (p)->is_iomem == (q)->is_iomem)
@@ -44,9 +46,12 @@ struct drm_gem_object {
 
 static int local, exported, maps, unmaps;
 static bool fail;
+static int native_error;
 static void *msm_gem_get_vaddr(struct drm_gem_object *obj)
 {
     assert(!obj->import_attach && obj->resv->locked && !local);
+    if (native_error)
+        return native_error > 0 ? NULL : (void *)(intptr_t)native_error;
     ++local;
     return &local;
 }
@@ -95,7 +100,15 @@ int main(void)
         assert(!a.vaddr && !shared.locked && exported == 1 && buf.vmapping_counter == 1);
         drm_gem_vunmap(&imported, &b);
         assert(!b.vaddr && !shared.locked && !exported && !buf.vmapping_counter && maps == unmaps);
-        assert(!drm_gem_vmap(&native, &a) && a.vaddr == &local);
+        const int errors[] = {-ENOMEM, -EBUSY, -EIO, -EOVERFLOW, 1};
+        for (int k = 0; k < 5; ++k) {
+            native_error = errors[k];
+            int expected = native_error > 0 ? -ENOMEM : native_error;
+            assert(drm_gem_vmap(&native, &a) == expected);
+            assert(!own.locked && !local && !a.vaddr && !a.is_iomem);
+        }
+        native_error = 0;
+        assert(!drm_gem_vmap(&native, &a) && a.vaddr == &local && !a.is_iomem);
         drm_gem_vunmap(&native, &a);
         assert(!own.locked && !a.vaddr && !local);
     }

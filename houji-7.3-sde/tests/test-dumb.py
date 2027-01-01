@@ -25,9 +25,11 @@ def extract(text, name):
 
 parts = [extract((msm / "msm_drv.h").read_text(encoding="utf-8"), "align_pitch")]
 parts.extend(extract(gem, fn) for fn in (
-    "use_pages", "msm_local_dma_map", "get_pages", "put_pages",
+    "use_pages", "msm_local_dma_map", "get_pages", "put_pages", "msm_gem_get_pages",
     "msm_gem_dumb_create", "msm_gem_mmap_obj", "msm_gem_fault",
 ))
+prime = (msm / "msm_gem_prime.c").read_text(encoding="utf-8")
+parts.extend(extract(prime, fn) for fn in ("msm_gem_prime_pin", "msm_gem_prime_get_sg_table"))
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
     (out / "dumb.inc").write_text("\n".join(parts), encoding="utf-8")
