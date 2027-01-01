@@ -1,0 +1,41 @@
+{
+  "modules": {
+    "xiaomi_touch": [
+      "xiaomi/xiaomi_touch_core.c",
+      "xiaomi/xiaomi_touch_device.c",
+      "xiaomi/xiaomi_touch_evdev.c",
+      "xiaomi/xiaomi_touch_knock_data.c",
+      "xiaomi/xiaomi_touch_mode.c",
+      "xiaomi/xiaomi_touch_operations.c",
+      "xiaomi/xiaomi_touch_proc.c",
+      "xiaomi/xiaomi_touch_sys.c"
+    ],
+    "synaptics_tcm2": [
+      "synaptics_tcm2/syna_tcm2.c",
+      "synaptics_tcm2/syna_tcm2_cdev.c",
+      "synaptics_tcm2/syna_tcm2_platform_spi.c",
+      "synaptics_tcm2/syna_tcm2_sysfs.c",
+      "synaptics_tcm2/syna_xiaomi_driver.c",
+      "synaptics_tcm2/tcm/synaptics_touchcom_core_v1.c",
+      "synaptics_tcm2/tcm/synaptics_touchcom_core_v2.c",
+      "synaptics_tcm2/tcm/synaptics_touchcom_func_base.c",
+      "synaptics_tcm2/tcm/synaptics_touchcom_func_reflash.c",
+      "synaptics_tcm2/tcm/synaptics_touchcom_func_romboot.c",
+      "synaptics_tcm2/tcm/synaptics_touchcom_func_touch.c"
+    ]
+  },
+  "options": {
+    "xiaomi_touch": [
+      "-DTOUCH_KNOCK_SUPPORT",
+      "-DTOUCH_FOD_SUPPORT",
+      "-DTOUCH_THP_SUPPORT"
+    ],
+    "synaptics_tcm2": [
+      "-DCONFIG_TOUCHSCREEN_SYNA_TCM2_REFLASH",
+      "-DCONFIG_TOUCHSCREEN_SYNA_TCM2_SYSFS",
+      "-DTOUCH_FOD_SUPPORT",
+      "-DTOUCH_THP_SUPPORT",
+      "-DTOUCH_KNOCK_SUPPORT"
+    ]
+  }
+}

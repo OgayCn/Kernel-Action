@@ -1,0 +1,356 @@
+file synaptics_tcm2/syna_tcm2.c
+base ebd1bdd54b39d5886ee429f057f106bb30a26844d6d092dd7758a2212c16946a
+result ac2d9cd64402806358d7df9a0a444bba3c209b4f462eb45f9a834d542d6f0829
+edit 41 0 1
++#include <linux/spi/spi.h>
+edit 42 0 1
++#include "houji-core.h"
+edit 1662 0 1
++	syna_xiaomi_touch_remove(tcm);
+edit 1723 1 1
++		goto err_detect_dev;
+edit 1797 1 5
++	retval = syna_xiaomi_touch_probe(tcm);
++	if (retval) {
++		syna_dev_release_irq(tcm);
++		goto err_request_irq;
++	}
+edit 1801 0 6
++	if (!tcm->reflash_workqueue) {
++		syna_dev_release_irq(tcm);
++		syna_xiaomi_touch_remove(tcm);
++		retval = -ENOMEM;
++		goto err_request_irq;
++	}
+edit 1865 0 5
++static void houji_touch_panel_update(bool awake)
++{
++	schedule_resume_suspend_work(TOUCH_ID, awake);
++}
++
+edit 1950 0 11
++	if (!hw_if->pdev) {
++		retval = -ENODEV;
++		goto err_panel;
++	}
++	retval = houji_touch_core_link(&pdev->dev, ((struct spi_device *)hw_if->pdev)->dev.of_node);
++	if (retval)
++		goto err_panel;
++	retval = houji_panel_attach(&tcm->panel_link,
++			&((struct spi_device *)hw_if->pdev)->dev, houji_touch_panel_update);
++	if (retval)
++		goto err_panel;
+edit 1965 1 0
+edit 1976 1 0
+edit 2023 0 2
++	if (tcm->pwr_state != BARE_MODE)
++		houji_panel_start(&tcm->panel_link);
+edit 2027 1 0
+edit 2033 0 5
++	device_init_wakeup(&pdev->dev, false);
++	platform_set_drvdata(pdev, NULL);
++	houji_panel_detach(&tcm->panel_link);
++err_panel:
++	syna_tcm_remove_device(tcm->tcm_dev);
+edit 2071 1 1
++	houji_panel_detach(&tcm->panel_link);
+edit 2112 0 2
++	device_init_wakeup(&pdev->dev, false);
++	platform_set_drvdata(pdev, NULL);
+end
+file synaptics_tcm2/syna_tcm2.h
+base f7afc6983f14aee73f5b8052663a425cb7e26fabea3c85fdb610a480173bdbb6
+result 4b393cc4e18c62306fc4841b314992a87e71cf3f685c596e11ab94676b0df3ce
+edit 47 0 1
++#include "houji-panel.h"
+edit 489 0 2
++	struct houji_panel_link panel_link;
++	u64 houji_frame_count;
+edit 527 1 1
++int syna_xiaomi_touch_probe(struct syna_tcm *syna_tcm);
+end
+file synaptics_tcm2/syna_tcm2_platform_spi.c
+base fae4a43215e6593ee855513bfb8a2ad57c18cfc9ee8a58a487e748111d2cbcbf
+result 506985c339d43f3ca5dd7082aba5ee28aa72e5efb6cbbb29bb96d908c960dafa
+edit 52 1 1
++#define SPI_MODULE_NAME "houji-n3-tcm"
+edit 1381 1 1
++		.compatible = "xiaomi,houji-n3-tcm",
+end
+file synaptics_tcm2/syna_tcm2_runtime.h
+base b933f6052558b51e81ea60d4c3c78645c004b8bcc4873357e6fea2ae260eba34
+result 62243dbcad5e410661ca31a28246523d5f8545b396f997cde20d3c6b3a75d50b
+edit 621 3 0
+edit 643 31 0
+end
+file synaptics_tcm2/syna_xiaomi_driver.c
+base 7bd6af87a974052cbf323128816ef54d4de86288bd4e88d26fadf82c55aa3a40
+result 6116f838a3248be8f6fe9c9a986ba4c47b02250bd63d08d6b863c3b16cb280b7
+edit 2 1 0
+edit 7 0 1
++#include "houji-frame.h"
+edit 1180 3 3
++	struct tp_frame *thp_frame;
++	struct tcm_buffer *pevent_data = &tcm_hcd->event_data;
++	unsigned int frame_length = pevent_data->data_length;
+edit 1184 7 1
++	int ret;
+edit 1192 9 4
++	static_assert(offsetof(struct tp_frame, thp_frame_buf) == HOUJI_N3_PREFIX);
++	ret = houji_n3_check(pevent_data->buf, frame_length, pevent_data->buf_size, PAGE_SIZE);
++	if (ret)
++		return ret;
+edit 1208 1 0
+edit 1212 1 1
++	thp_frame->frm_cnt = tcm_hcd->houji_frame_count++;
+edit 1217 14 0
+edit 1741 1 1
++int syna_xiaomi_touch_probe(struct syna_tcm *syna_tcm)
+edit 1743 0 1
++	int ret;
+edit 1751 1 1
++		return -EINVAL;
+edit 1823 3 3
++	ret = register_touch_panel(&spi->dev, TOUCH_ID, &hardware_param, &hardware_operation);
++	if (ret)
++		return ret;
+edit 1844 0 1
++	return 0;
+edit 1848 4 1
++	cancel_delayed_work_sync(&syna_tcm->signal_work);
+end
+file synaptics_tcm2/syna_xiaomi_driver.h
+base d56a39bc27efe5926f24e0f656e122a21b655febd88f5d1e90a08a8d35c30a36
+result 7de30fd293049acbf3bbe27ac11395c1d10f777ec743d0ad2fb7e820ce60db15
+edit 61 1 1
++	char thp_frame_buf[];
+end
+file xiaomi/xiaomi_touch.h
+base 7b2655b6c138ff2f3373860ae0590b0ca02c928bd2755e65fdc6ecdcec4a6deb
+result e067c04950541c10cee769d1675a3e3a71772f2228601a55464c92406f2bf7d3
+edit 190 5 0
+edit 297 3 0
+end
+file xiaomi/xiaomi_touch_core.c
+base b8a763206046bd212dacf90562f84b3acd7cb0596d9ac3339d5413f4fd9a73c4
+result f946c0d6a168c5cbd2cb0938466a55aa350453880db9f687266f2c690e695c0e
+edit 11 3 0
+edit 21 0 3
++static DEFINE_MUTEX(houji_charge_lock);
++static void xiaomi_touch_suspend_work(struct work_struct *work);
++static void xiaomi_touch_resume_work(struct work_struct *work);
+edit 239 5 4
++	/* Single producer in the threaded IRQ. Publish a valid index in one step. */
++	atomic_set_release(&xiaomi_touch_data->frame_data_buf_index,
++		(atomic_read(&xiaomi_touch_data->frame_data_buf_index) + 1) %
++		xiaomi_touch_data->frame_data_buf_size);
+edit 280 1 1
++ * temperature change of the mobile phone in the range of 25ÃƒÂ¢Ã¢â‚¬Å¾Ã†â€™ ~ 53ÃƒÂ¢Ã¢â‚¬Å¾Ã†â€™. It can be obtained through
+edit 284 1 1
++ * And VIRTUAL-SENSOR cannot guarantee the detection accuracy below 25ÃƒÂ¢Ã¢â‚¬Å¾Ã†â€™.
+edit 290 1 1
++	int last_temp = 1000;
+edit 302 1 3
++				atomic_read(&xiaomi_touch_data->temp_detect_ready) || kthread_should_stop());
++		if (kthread_should_stop())
++			break;
+edit 325 1 3
++			wait_event_interruptible_timeout(xiaomi_touch_data->temp_detect_wait_queue,
++				kthread_should_stop() || !atomic_read(&xiaomi_touch_data->temp_detect_ready),
++				msecs_to_jiffies(temp_n * 1000));
+edit 360 0 7
++	int ret = -ENOMEM;
++
++	if (touch_id != 0 || !hardware_param || !hardware_operation ||
++	    hardware_param->frame_data_page_size != 1 || hardware_param->frame_data_buf_size != 10 ||
++	    hardware_param->raw_data_page_size != 5 || hardware_param->raw_data_buf_size != 5 ||
++	    hardware_param->rx_num != 17 || hardware_param->tx_num != 38)
++		return -EINVAL;
+edit 384 3 0
+edit 401 0 4
++	init_waitqueue_head(&xiaomi_touch_data->temp_detect_wait_queue);
++	INIT_WORK(&xiaomi_touch_data->suspend_work, xiaomi_touch_suspend_work);
++	INIT_WORK(&xiaomi_touch_data->resume_work, xiaomi_touch_resume_work);
++
+edit 411 1 1
++			goto err_out;
+edit 427 1 1
++			goto err_out;
+edit 437 1 1
++		goto err_out;
+edit 444 1 1
++		goto err_out;
+edit 471 6 3
++	ret = xiaomi_touch_init_touch_mode(touch_id, dev);
++	if (ret)
++		goto err_out;
+edit 482 1 2
++			ret = PTR_ERR(xiaomi_touch_temp_thread);
++			xiaomi_touch_temp_thread = NULL;
+edit 485 2 0
+edit 488 1 14
++	ret = xiaomi_touch_create_proc(xiaomi_touch_driver_param);
++	if (ret) {
++		xiaomi_touch_remove_proc(touch_id);
++		if (xiaomi_touch_temp_thread) {
++			kthread_stop(xiaomi_touch_temp_thread);
++			xiaomi_touch_temp_thread = NULL;
++		}
++		goto err_out;
++	}
++	mutex_lock(&houji_charge_lock);
++	xiaomi_touch.panel_register_mask |= BIT(touch_id);
++	mutex_unlock(&houji_charge_lock);
++	if (xiaomi_touch_temp_thread)
++		wake_up_process(xiaomi_touch_temp_thread);
+edit 492 5 9
++	if (xiaomi_touch_data->event_wq)
++		destroy_workqueue(xiaomi_touch_data->event_wq);
++	kzalloc_free(xiaomi_touch_data->poll_data);
++	kzalloc_free(xiaomi_touch_data->raw_data_mmap_base);
++	kzalloc_free(xiaomi_touch_data->frame_data_mmap_base);
++	mutex_destroy(&xiaomi_touch_data->common_data_buf_lock);
++	memset(xiaomi_touch_data, 0, sizeof(*xiaomi_touch_data));
++	memset(xiaomi_touch_driver_param, 0, sizeof(*xiaomi_touch_driver_param));
++	return ret;
+edit 502 13 2
++	xiaomi_touch_data_t *d = get_xiaomi_touch_data(touch_id);
++	xiaomi_touch_driver_param_t *param = get_xiaomi_touch_driver_param(touch_id);
+edit 516 6 5
++	if (!d || !param)
++		return;
++	mutex_lock(&houji_charge_lock);
++	xiaomi_touch.panel_register_mask &= ~BIT(touch_id);
++	mutex_unlock(&houji_charge_lock);
+edit 523 22 13
++	if (xiaomi_touch_temp_thread) {
++		kthread_stop(xiaomi_touch_temp_thread);
++		xiaomi_touch_temp_thread = NULL;
++	}
++	cancel_work_sync(&d->suspend_work);
++	cancel_work_sync(&d->resume_work);
++	destroy_workqueue(d->event_wq);
++	mutex_destroy(&d->common_data_buf_lock);
++	kzalloc_free(d->poll_data);
++	kzalloc_free(d->raw_data_mmap_base);
++	kzalloc_free(d->frame_data_mmap_base);
++	memset(param, 0, sizeof(*param));
++	memset(d, 0, sizeof(*d));
+edit 627 92 0
+edit 746 39 0
+edit 820 0 1
++	mutex_lock(&houji_charge_lock);
+edit 834 0 1
++	mutex_unlock(&houji_charge_lock);
+edit 842 1 1
++static int xiaomi_register_power_supply_event(xiaomi_touch_t *xiaomi_touch)
+edit 846 2 1
++	INIT_WORK(&xiaomi_touch->power_supply_work, xiaomi_power_supply_work);
+edit 851 5 1
++	return retval;
+edit 860 1 0
+edit 862 0 1
++	cancel_work_sync(&xiaomi_touch.power_supply_work);
+edit 864 0 5
++#include "houji-platform.h"
++
++static DEFINE_MUTEX(houji_core_mutex);
++static bool houji_core_present;
++
+edit 866 11 1
++	int ret;
+edit 878 1 10
++	mutex_lock(&houji_core_mutex);
++	if (houji_core_present) {
++		mutex_unlock(&houji_core_mutex);
++		return -EBUSY;
++	}
++	memset(&xiaomi_touch, 0, sizeof(xiaomi_touch));
++	ret = houji_touch_start();
++	houji_core_present = !ret;
++	mutex_unlock(&houji_core_mutex);
++	return ret;
+edit 883 11 4
++	mutex_lock(&houji_core_mutex);
++	houji_touch_stop();
++	houji_core_present = false;
++	mutex_unlock(&houji_core_mutex);
+edit 897 1 1
++	{ .compatible = "xiaomi,houji-touch-core", },
+edit 900 0 2
++MODULE_DEVICE_TABLE(of, xiaomi_touch_of_match);
++
+edit 904 1 1
++		.name	= "houji-touch-core",
+end
+file xiaomi/xiaomi_touch_evdev.c
+base 35ff84b63c3665a8a93739cba5b5c440efddc96ca2a952affd7511bd3e9c4218
+result b4a9e22d4ac18db5b5186352735c767c8856c9640c4877173fa6630fd71d80ab
+edit 82 6 2
++		strscpy_pad(last_touch_events.touch_event_buf[last_touch_events.head].name,
++			    handle->dev->name ?: DEFAULT_INPUT_DEVICE_NAME);
+edit 380 0 1
++	memset(&last_touch_events, 0, sizeof(last_touch_events));
+edit 381 0 2
++	if (ret)
++		return ret;
+edit 386 1 2
++			input_unregister_handler(&xiaomitouch_input_handler);
++			return -ENOMEM;
+edit 388 1 0
+edit 396 1 0
+edit 398 0 1
++	release_input_event_timeline();
+end
+file xiaomi/xiaomi_touch_knock_data.c
+base 79b3ea77dbc8c3fe1de81b5b632580fed297b522bcdc3301a3825168f2cc3041
+result f7e320846ef9cf4dc728ce36af63fbd8a44421437d865e9b52190544e7f5df72
+edit 253 0 1
++	misc_deregister(&(knock_data.misc_dev));
+edit 257 1 0
+end
+file xiaomi/xiaomi_touch_operations.c
+base 473eea133057951ca3b3ab35186d10eabe28018095fea5af1fe8fe4c7b1012f1
+result 713f5d9c0dcff78a44f9e59351c0bd58c4f199ca1b81d9325a5b8843b39846f0
+edit 159 1 1
++	if (atomic_read(&client_private_data->frame_data_index) != atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index)) {
+edit 254 1 1
++		if (temp_index == atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index))
+edit 281 1 1
++			atomic_set(&client_private_data->frame_data_index, atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index));
+edit 340 1 0
+edit 342 0 1
++	ret = misc_register(&misc_dev);
+end
+file xiaomi/xiaomi_touch_proc.c
+base d693f1549199a009bf9bbf80fb52cef24ecf408868de9292b488607858b00516
+result 214b561fdc17caac89c50fb023735ba7bf7dde5d6b8695c490d47b38aae4b916
+edit 302 0 3
++	if (!tp_pde[touch_id][0] || !tp_pde[touch_id][1] ||
++	    !tp_pde[touch_id][2] || !tp_pde[touch_id][3])
++		return -ENOMEM;
+end
+file xiaomi/xiaomi_touch_sys.c
+base 570c3a0630a4bc54840bb4b1ddb12cddd2a514b3eb8b7d3743f2e62bc6e0bfef
+result 44b2272f922e44b1254fbffa90f3a3c4cca7e1657edd6f7ffc80f548c7fb762f
+edit 647 3 4
++	if (IS_ERR(xiaomi_touch_class)) {
++		ret = PTR_ERR(xiaomi_touch_class);
++		xiaomi_touch_class = NULL;
++		return ret;
+edit 651 1 0
+edit 653 3 4
++	if (IS_ERR(xiaomi_touch_dev)) {
++		ret = PTR_ERR(xiaomi_touch_dev);
++		xiaomi_touch_dev = NULL;
++		goto fail;
+edit 657 1 0
+edit 660 3 7
++	if (!ret)
++		return 0;
++	device_destroy(xiaomi_touch_class, 'T');
++	xiaomi_touch_dev = NULL;
++fail:
++	class_destroy(xiaomi_touch_class);
++	xiaomi_touch_class = NULL;
+end
