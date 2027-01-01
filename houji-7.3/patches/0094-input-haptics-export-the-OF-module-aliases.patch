@@ -1,0 +1,20 @@
+Subject: [PATCH] Input: qcom-hv-haptics: export OF device IDs for modular discovery
+
+The controller already binds using haptics_match_table. The device tree
+on houji describes qcom,hv-haptics but a modular build exposes no OF
+aliases. Export the same table for modpost and depmod. This does not
+change probing, output amplitudes or the device tree.
+
+Origin: houji android18-7.3-lts
+---
+diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
+--- a/drivers/input/misc/qcom-hv-haptics.c
++++ b/drivers/input/misc/qcom-hv-haptics.c
+@@ -6859,6 +6859,7 @@
+ 	},
+ 	{},
+ };
++MODULE_DEVICE_TABLE(of, haptics_match_table);
+ 
+ static struct platform_driver haptics_driver = {
+ 	.driver		= {

@@ -29,6 +29,7 @@ python3 -B "$here/test-closure.py" "${files[@]}" --test-volume "$tmp/test-volume
 python3 -B "$here/test-report.py" "${base[@]}"
 python3 -B "$here/test-start.py" "${base[@]}" "${apps[@]}" --test-volume "$tmp/test-volume"
 if [ "$mode" = full ]; then
+  python3 -B "$here/test-haptics.py" "$inputs" "$tmp/modules"
   python3 -B "$here/fragment.py" "${files[@]}" --output "$tmp/native.cpio"
   (cd "$tmp" && cpio -it --quiet <native.cpio >entries && test "$(wc -l <entries)" -eq 25)
   echo 'PASS native fragment built and verified in a temporary directory'
