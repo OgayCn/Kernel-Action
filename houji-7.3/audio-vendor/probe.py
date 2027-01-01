@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Compile only the vendor audio objects. Do not install them or alter KMI."""
+"""Build and verify the vendor modules in isolation. No install or device load."""
 from collections import defaultdict
+from graphlib import TopologicalSorter
 from pathlib import Path
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess as sp
 import sys
@@ -80,25 +82,51 @@ def report(groups, out, symvers):
             assert sym[6:] in stock and sym[6:] not in uses, sym
     missing = sorted(uses.keys() - providers.keys() - stock.keys())
     overlap = sorted(providers.keys() & stock.keys())
-    print("Object-level comparisons only. No .ko, modpost or load test.")
     for sym in missing:
         print("NO PROVIDER", sym, sorted(uses[sym]))
     for sym in overlap:
         print("DUPLICATE PROVIDERS", sym, providers[sym], stock[sym])
     print(f"{len(groups)} groups, {len(providers)} exports, {len(missing)} unsatisfied, "
           f"{len(overlap)} duplicate exports")
-    if overlap or len(providers) != 176 or missing != ["msm_gpio_mpm_wake_set"]:
+    if overlap or len(providers) != 176 or missing:
         raise ValueError("Vendor audio provider set changed. Review the complete module graph.")
-    assert uses[missing[0]] == {"wcd_core_dlkm"}
-    print("::warning::Missing TLMM wake provider. Object build only, no loadable set.")
+    assert stock["houji_swr_set_wake"] == "vmlinux"
+    assert uses["houji_swr_set_wake"] == {"wcd_core_dlkm"}
+    return providers
+
+
+def verify_link(groups, out, symvers, vendor):
+    verify = runpy.run_path(str(HERE.parent / "ci/check-modules.py"))["verify"]
+    release = (symvers.parent / "include/config/kernel.release").read_bytes().strip()
+    assert release.startswith(b"7.3.6-android18-houji")
+    crcs, owners = {}, {}
+    for src in (symvers, out / "Module.symvers"):
+        for row in src.read_bytes().splitlines():
+            crc, symbol, provider, *_ = row.split()
+            assert symbol not in crcs, symbol
+            if src != symvers:
+                assert vendor[symbol.decode()] == Path(provider.decode()).name
+            crcs[symbol] = int(crc, 16)
+            owners[symbol] = Path(provider.decode()).name
+    assert set(vendor) <= {k.decode() for k in crcs}
+    assert {p.stem for p in out.glob("*.ko")} == set(groups)
+    graph = {}
+    count = 0
+    for name in sorted(groups):
+        imports = verify(out / (name + ".ko"), release, crcs, providers=owners)
+        graph[name] = {owners[k] for k in imports if owners[k] in groups}
+        count += len(imports)
+    assert set(TopologicalSorter(graph).static_order()) == set(groups)
+    print(f"PASS {len(graph)} modules, {count} versioned imports, "
+          f"{sum(map(len, graph.values()))} direct vendor dependencies, no cycles")
+    print("No load or hardware test. Driver binding, user ABI and suspend are unverified.")
 
 
 def main(k, src, soc, out, symvers):
     groups = stage(src, soc, out)
-    # Ask Kbuild for the individual composite targets; do not turn unresolved
-    # symbols into warnings, and never substitute a different module index.
-    sp.run(["make", "-s", "-k", "-j" + str(os.cpu_count() or 2), "-C", k, "ARCH=arm64",
-            "LLVM=1", "M=" + str(out), *[name + ".o" for name in groups]], check=True)
+    make = ["make", "-s", "-k", "-j" + str(os.cpu_count() or 2), "-C", k,
+            "ARCH=arm64", "LLVM=1", "M=" + str(out)]
+    sp.run(make + [name + ".o" for name in groups], check=True)
     for files in groups.values():
         for file in files:
             obj = (out / file).with_suffix(".o")
@@ -106,7 +134,9 @@ def main(k, src, soc, out, symvers):
                 header = f.read(20)
             assert header[:6] == b"\x7fELF\x02\x01" and header[16:] == b"\x01\x00\xb7\x00", obj
     print("PASS 61 Houji audio objects plus external display, AArch64 ELF")
-    report(groups, out, symvers)
+    vendor = report(groups, out, symvers)
+    sp.run(make + ["modules"], check=True)
+    verify_link(groups, out, symvers, vendor)
 
 
 if __name__ == "__main__":
