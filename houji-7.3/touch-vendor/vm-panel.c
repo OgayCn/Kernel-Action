@@ -10,6 +10,37 @@
 
 static struct platform_device *core;
 static struct platform_device *peer;
+static bool ready;
+static int produced;
+
+/* Only this throwaway peer publishes numbered markers. No controller,
+ * protocol data, input events or changes to production driver entry points.
+ */
+static int burst(const char *val, const struct kernel_param *kp)
+{
+	unsigned int count;
+
+	static_assert(sizeof(common_data_t) == 520);
+	static_assert(offsetof(common_data_t, data_buf) == 8);
+	if (!ready || kstrtouint(val, 10, &count) || !count || count > 24 || produced > 100)
+		return -EINVAL;
+	while (count--) {
+		int values[] = { produced + 1, 73 };
+		int *p = get_raw_data_base(0);
+
+		if (!p)
+			return -ENODEV;
+		*p = ++produced;
+		notify_raw_data_update(0);
+		add_common_data_to_buf(0, SET_CUR_VALUE, DATA_MODE_27,
+				       produced <= 10 ? 2 : 1, values);
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops burst_ops = { .set = burst };
+module_param_cb(burst, &burst_ops, NULL, 0200);
+
 static int test_metadata(u8 value[8])
 {
 	memcpy(value, "VM-QUEUE", 8);
@@ -81,8 +112,12 @@ static int __init guest_start(void)
 		goto drop_input;
 	}
 	ret = register_touch_panel(&peer->dev, 0, &shape, &ops);
-	if (!ret)
+	if (!ret) {
+		kernel_param_lock(THIS_MODULE);
+		ready = true;
+		kernel_param_unlock(THIS_MODULE);
 		return 0;
+	}
 drop_input:
 	unregister_xiaomi_input_dev(0);
 unregister:
@@ -94,6 +129,9 @@ put:
 
 static void __exit guest_stop(void)
 {
+	kernel_param_lock(THIS_MODULE);
+	ready = false;
+	kernel_param_unlock(THIS_MODULE);
 	unregister_touch_panel(0);
 	unregister_xiaomi_input_dev(0);
 	platform_device_unregister(core);

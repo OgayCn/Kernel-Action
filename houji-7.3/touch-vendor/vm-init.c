@@ -75,6 +75,7 @@ static void module(const char *name, int load)
 #ifndef GUEST_LOADER_TEST
 #define ATTR_ROOT "/sys/class/touch/touch_dev"
 static unsigned int bound_checks, removal_checks, group_checks;
+static unsigned int queue_checks;
 
 /* Keep successful runs under the default /dev/kmsg burst limit. */
 static void report_checks(int round)
@@ -86,10 +87,10 @@ static void report_checks(int round)
 #endif
 
 	CHECK(bound_checks == expected && removal_checks == expected);
-	CHECK(group_checks == expected);
-	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals %u groups of 21\n",
-		      round, bound_checks, removal_checks, group_checks) > 0);
-	bound_checks = removal_checks = group_checks = 0;
+	CHECK(group_checks == expected && queue_checks == expected);
+	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals %u groups of 21 %u ring tests\n",
+		      round, bound_checks, removal_checks, group_checks, queue_checks) > 0);
+	bound_checks = removal_checks = group_checks = queue_checks = 0;
 }
 
 static int bit_set(const unsigned char *bits, unsigned int bit)
@@ -257,6 +258,98 @@ struct view {
 	unsigned char *page[5];
 };
 
+#define FRAME_INDEX _IO('T', 4)
+#define NEXT_RAW _IOR('T', 5, int)
+#define PUBLISH_RAW _IOW('T', 5, int)
+#define ALL_QUEUES (POLLPRI | POLLRDNORM | POLLRDBAND)
+
+struct command {
+	unsigned char id, cmd;
+	unsigned short mode, len;
+	int values[128];
+};
+
+static void queue_mask(int fd, int mask)
+{
+	struct pollfd p = {.fd = fd, .events = ALL_QUEUES};
+
+	CHECK(poll(&p, 1, 0) == !!mask && p.revents == mask);
+}
+
+static void drain(struct view *v, int fd, int end, int pending)
+{
+	struct command msg;
+	int count = pending > 10 ? 10 : pending;
+
+	queue_mask(fd, ALL_QUEUES);
+	for (int i = end - count; i < end; i++) {
+		int slot = ioctl(fd, FRAME_INDEX, 0UL);
+		int value;
+
+		CHECK(slot == i % 10);
+		memcpy(&value, v->page[0] + slot * 4096, sizeof(value));
+		CHECK(value == i + 1);
+	}
+	CHECK(ioctl(fd, FRAME_INDEX, 0UL) == -1 && errno == EPERM);
+	queue_mask(fd, POLLRDNORM | POLLRDBAND);
+	for (int i = end - count; i < end; i++) {
+		CHECK(read(fd, &msg, sizeof(msg)) == (ssize_t)sizeof(msg));
+		CHECK(!msg.id && !msg.cmd && msg.mode == 27 && msg.len == (i < 10 ? 2 : 1));
+		CHECK(msg.values[0] == i + 1 && msg.values[1] == (i < 10 ? 73 : 0));
+	}
+	CHECK(!read(fd, &msg, sizeof(msg)));
+	queue_mask(fd, POLLRDBAND);
+	count = pending > 5 ? 5 : pending;
+	for (int i = end - count; i < end; i++) {
+		int slot = ioctl(fd, NEXT_RAW, 0UL);
+		int value;
+
+		CHECK(slot == i % 5);
+		memcpy(&value, v->page[1] + slot * 5 * 4096, sizeof(value));
+		CHECK(value == i + 1);
+	}
+	CHECK(ioctl(fd, NEXT_RAW, 0UL) == -1 && errno == EPERM);
+	queue_mask(fd, 0);
+}
+
+static void queue_test(struct view *v)
+{
+	const int bursts[] = {10, 23, 1};
+	int readers[] = {v->touch, open(TOUCH, O_RDWR | O_CLOEXEC)};
+	int end = 0;
+
+	CHECK(readers[1] >= 0 && !ioctl(readers[1], SELECT, 0UL));
+	for (int i = 0; i < 2; i++) {
+		struct command msg;
+		int n = 0;
+
+		while (read(readers[i], &msg, sizeof(msg)) == (ssize_t)sizeof(msg))
+			CHECK(++n <= 10);
+		queue_mask(readers[i], 0);
+	}
+	for (int j = 0; j < 3; j++) {
+		char text[16];
+		int fd = open("/sys/module/" PEER "/parameters/burst", O_WRONLY | O_CLOEXEC);
+		int len = snprintf(text, sizeof(text), "%d", bursts[j]);
+
+		CHECK(fd >= 0 && write(fd, text, len) == len && !close(fd));
+		for (int i = 0; i < bursts[j]; i++) {
+			int value = end + 1;
+
+			memcpy(v->page[1] + (end % 5) * 5 * 4096, &value, sizeof(value));
+			CHECK(!ioctl(v->touch, PUBLISH_RAW, 0UL));
+			end++;
+		}
+		drain(v, readers[0], end, bursts[j]);
+		queue_mask(readers[1], ALL_QUEUES);
+		/* Hold the second reader over the first two bursts. */
+		if (j)
+			drain(v, readers[1], end, j == 1 ? end : bursts[j]);
+	}
+	CHECK(!close(readers[1]));
+	queue_checks++;
+}
+
 static void acquire(struct view *v, int mark)
 {
 	static const char enable[] = "enable_input_timeline1";
@@ -294,6 +387,7 @@ static void acquire(struct view *v, int mark)
 		CHECK(tail != MAP_FAILED && tail[4095] == mark + i);
 		CHECK(!munmap(tail, 4096));
 	}
+	queue_test(v);
 	v->watcher = epoll_create1(EPOLL_CLOEXEC);
 	CHECK(v->watcher >= 0);
 	struct epoll_event interest = {.events = EPOLLPRI | EPOLLONESHOT, .data.u32 = 1};

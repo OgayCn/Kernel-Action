@@ -55,7 +55,7 @@ def verify(log, combined=False):
     assert re.findall(r"HOUJI-VM: (.+)", log) == ["round 1 complete", "round 2 complete", "PASS"]
     expected = 3 if combined else 2
     assert re.findall(r"HOUJI-CAPS: (.+)", log) == [
-        f"round {n} verified {expected} bindings {expected} removals {expected} groups of 21"
+        f"round {n} verified {expected} bindings {expected} removals {expected} groups of 21 {expected} ring tests"
         for n in (1, 2)]
     lookup = [f"{m} loaded zsmalloc and zram" for m in ("automatic", "explicit")] if combined else []
     assert re.findall(r"HOUJI-LOOKUP: (.+)", log) == lookup
@@ -103,7 +103,8 @@ def run_guests(kernel, init, probe, modules, extra):
                 raise
             print(cpu, "PASS two rounds,", len(modules), "distinct modules,", binds,
                   "synthetic peer bindings, N3 sysfs and evdev 263800000000003,",
-                  "21 attributes at 0664 per binding, stale sysfs fd, all five mappings")
+                  "21 attributes at 0664 per binding, stale sysfs fd, all five mappings,",
+                  "two readers over 10+23+1 frame, command and raw entries per binding")
     print("No phone, SPI traffic, touch events, Android services or vendor firmware.")
 
 

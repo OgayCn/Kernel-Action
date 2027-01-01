@@ -91,7 +91,7 @@ jobs:
           set -euo pipefail
           cd houji-7.3/touch-vendor
           python3 -B test-vm-log.py
-          for test in core frame panel power spi connect panel-id session wake; do
+          for test in core frame panel power spi connect panel-id session wake ring; do
             gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
               "test-$test.c" -o "$RUNNER_TEMP/test-$test"
             "$RUNNER_TEMP/test-$test"

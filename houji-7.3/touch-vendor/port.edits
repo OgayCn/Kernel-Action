@@ -477,14 +477,24 @@ edit 1138 0 4
 end
 file xiaomi/xiaomi_touch.h
 base 7b2655b6c138ff2f3373860ae0590b0ca02c928bd2755e65fdc6ecdcec4a6deb
-result 1b10b30876a7ca7396c51367c84d779a95843f765258427cd75456eefa074797
+result d183149235817065de649b0fbebc61dec79c7325af95bc6032efd5a721c1ddf3
 edit 149 0 2
 +	u64 houji_epoch;
 +	struct mutex houji_select;
-edit 169 1 1
+edit 157 3 3
++	atomic64_t common_data_index;
++	atomic64_t frame_data_index;
++	atomic64_t raw_data_index;
+edit 165 1 1
++	atomic64_t frame_data_buf_index;
+edit 169 1 0
+edit 171 1 2
 +
++	atomic64_t raw_data_buf_index;
 edit 175 1 1
 +
+edit 180 1 1
++	atomic64_t common_data_buf_index;
 edit 190 5 0
 edit 204 0 1
 +	void (*houji_quiesce)(void);
@@ -499,9 +509,10 @@ edit 354 1 1
 end
 file xiaomi/xiaomi_touch_core.c
 base b8a763206046bd212dacf90562f84b3acd7cb0596d9ac3339d5413f4fd9a73c4
-result 3648366ad2e5d20f9bb6da5ad6c21b3e1c48bb948f51b31680e2197b22cc35e8
+result aca1edf4d145e4dd1f4d9e65936e654156e9e45c590142977fba205adc0c2e42
 edit 11 3 0
-edit 19 0 3
+edit 19 0 4
++#include "houji-ring.h"
 +#include "houji-session.h"
 +DECLARE_RWSEM(houji_panel_rwsem);
 +struct houji_session houji_panel_session;
@@ -511,11 +522,24 @@ edit 21 0 3
 +static void xiaomi_touch_resume_work(struct work_struct *work);
 edit 170 1 1
 +	list_for_each_entry(client_private_data, &xiaomi_touch_data->private_data_list, node) {
-edit 239 5 4
-+	/* Single producer in the threaded IRQ. Publish a valid index in one step. */
-+	atomic_set_release(&xiaomi_touch_data->frame_data_buf_index,
-+		(atomic_read(&xiaomi_touch_data->frame_data_buf_index) + 1) %
-+		xiaomi_touch_data->frame_data_buf_size);
+edit 190 1 1
++	if (!xiaomi_touch_data || length < 0 || length > CMD_DATA_BUF_SIZE || (length && !data))
+edit 193 1 0
+edit 195 1 3
++	common_data = &xiaomi_touch_data->common_data_buf[
++		atomic64_read(&xiaomi_touch_data->common_data_buf_index) % COMMON_DATA_BUF_SIZE];
++	memset(common_data, 0, sizeof(*common_data));
+edit 200 5 3
++	if (length)
++		memcpy(common_data->data_buf, data, length * sizeof(s32));
++	houji_publish(&xiaomi_touch_data->common_data_buf_index, COMMON_DATA_BUF_SIZE);
+edit 227 1 2
++		(atomic64_read(&xiaomi_touch_data->frame_data_buf_index) %
++		 xiaomi_touch_data->frame_data_buf_size) * xiaomi_touch_data->frame_data_size;
+edit 239 5 1
++	houji_publish(&xiaomi_touch_data->frame_data_buf_index, xiaomi_touch_data->frame_data_buf_size);
+edit 263 0 1
++	power_supply_put(battery);
 edit 280 1 1
 + * temperature change of the mobile phone in the range of 25ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ ~ 53ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢. It can be obtained through
 edit 284 1 1
@@ -623,9 +647,9 @@ edit 492 5 9
 edit 502 6 2
 +	xiaomi_touch_data_t *d = get_xiaomi_touch_data(touch_id);
 +	xiaomi_touch_driver_param_t *param = get_xiaomi_touch_driver_param(touch_id);
-edit 509 11 1
+edit 509 6 1
 +	private_data_t *client, *next;
-edit 521 1 17
+edit 516 6 17
 +	if (!d || !param)
 +		return;
 +	down_write(&houji_panel_rwsem);
@@ -664,6 +688,10 @@ edit 523 22 18
 +	memset(d, 0, sizeof(*d));
 edit 627 92 0
 edit 746 39 0
+edit 795 0 1
++		power_supply_put(dc_psy);
+edit 804 0 1
++		power_supply_put(usb_psy);
 edit 820 0 1
 +	mutex_lock(&houji_charge_lock);
 edit 834 0 1
@@ -964,9 +992,11 @@ edit 253 5 1
 end
 file xiaomi/xiaomi_touch_operations.c
 base 473eea133057951ca3b3ab35186d10eabe28018095fea5af1fe8fe4c7b1012f1
-result f24afa8825acd89be1d0bf705d617cb3cd108def687094e3068e6c51bf08c586
+result b12635429f35f3426bcfc68b0895277aa903e5d6fda8d79b23c96cc941f8f80f
 edit 8 0 1
 +#include "houji-session.h"
+edit 12 0 1
++#include "houji-ring.h"
 edit 20 0 3
 +	guard(rwsem_read)(&houji_panel_rwsem);
 +	if (!houji_panel_session.online)
@@ -993,6 +1023,16 @@ edit 60 0 3
 +		return -ENODEV;
 edit 61 1 1
 +	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(smp_load_acquire(&client_private_data->touch_id));
+edit 73 3 5
++	u64 head = atomic64_read(&xiaomi_touch_data->common_data_buf_index);
++	u64 ticket = houji_oldest(atomic64_read(&client_private_data->common_data_index),
++				  head, COMMON_DATA_BUF_SIZE);
++
++	if (ticket == head) {
+edit 83 1 1
++		&xiaomi_touch_data->common_data_buf[ticket % COMMON_DATA_BUF_SIZE], count);
+edit 90 4 1
++	atomic64_set(&client_private_data->common_data_index, houji_next(ticket, COMMON_DATA_BUF_SIZE));
 edit 103 0 3
 +	guard(rwsem_read)(&houji_panel_rwsem);
 +	if (!houji_session_valid(&houji_panel_session, ((private_data_t *)file->private_data)->houji_epoch))
@@ -1007,8 +1047,15 @@ edit 137 1 1
 +	u32 wait_event = poll_requested_events(wait) & poll_event;
 edit 140 1 1
 +	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(smp_load_acquire(&client_private_data->touch_id));
-edit 159 1 1
-+	if (atomic_read(&client_private_data->frame_data_index) != atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index)) {
+edit 156 1 2
++	if (houji_pending_data(&client_private_data->common_data_index,
++			       &xiaomi_touch_data->common_data_buf_index)) {
+edit 159 1 2
++	if (houji_pending_data(&client_private_data->frame_data_index,
++			       &xiaomi_touch_data->frame_data_buf_index)) {
+edit 162 1 2
++	if (houji_pending_data(&client_private_data->raw_data_index,
++			       &xiaomi_touch_data->raw_data_buf_index)) {
 edit 172 36 26
 +	xiaomi_touch_data_t *d;
 +	u8 area;
@@ -1043,12 +1090,22 @@ edit 215 0 3
 +	guard(rwsem_read)(&houji_panel_rwsem);
 +	if (!houji_session_valid(&houji_panel_session, ((private_data_t *)file->private_data)->houji_epoch))
 +		return -ENODEV;
+edit 220 1 0
 edit 227 1 1
 +		xiaomi_touch_data = get_xiaomi_touch_data(smp_load_acquire(&client_private_data->touch_id));
+edit 231 4 2
++			houji_publish(&xiaomi_touch_data->raw_data_buf_index,
++				      xiaomi_touch_data->raw_data_buf_size);
+edit 238 9 3
++			return houji_take(&client_private_data->raw_data_index,
++					  &xiaomi_touch_data->raw_data_buf_index,
++					  xiaomi_touch_data->raw_data_buf_size);
 edit 250 1 1
 +		xiaomi_touch_data = get_xiaomi_touch_data(smp_load_acquire(&client_private_data->touch_id));
-edit 254 1 1
-+		if (temp_index == atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index))
+edit 253 9 3
++		return houji_take(&client_private_data->frame_data_index,
++				  &xiaomi_touch_data->frame_data_buf_index,
++				  xiaomi_touch_data->frame_data_buf_size);
 edit 265 1 3
 +		if (!arg || arg > 4)
 +			return -EINVAL;
@@ -1059,8 +1116,11 @@ edit 268 3 5
 +		return report_touch_event(smp_load_acquire(&client_private_data->touch_id), arg);
 +	case SELECT_TOUCH_ID: {
 +		guard(mutex)(&client_private_data->houji_select);
-edit 280 2 1
-+			atomic_set(&client_private_data->frame_data_index, atomic_read_acquire(&xiaomi_touch_data->frame_data_buf_index));
+edit 280 5 4
++			atomic64_set(&client_private_data->frame_data_index,
++				     atomic64_read_acquire(&xiaomi_touch_data->frame_data_buf_index));
++			atomic64_set(&client_private_data->raw_data_index,
++				     atomic64_read_acquire(&xiaomi_touch_data->raw_data_buf_index));
 edit 286 1 2
 +			list_add_tail(&client_private_data->node, &xiaomi_touch_data->private_data_list);
 +			smp_store_release(&client_private_data->touch_id, (s8)arg);

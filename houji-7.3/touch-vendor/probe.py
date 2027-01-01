@@ -75,7 +75,7 @@ def stage(repo, out):
     for header in ("houji-panel.h", "houji-core.h", "houji-platform.h", "houji-frame.h",
                    "houji-power.h", "houji-spi.h", "houji-io.h", "houji-connect.h",
                    "houji-report.h", "houji-panel-id.h", "houji-session.h", "houji-wake.h",
-                   "houji-app-info.h"):
+                   "houji-app-info.h", "houji-ring.h"):
         shutil.copyfile(HERE / header, out / header)
     lines = ["ccflags-y += -I$(src) -I$(src)/xiaomi -I$(src)/synaptics_tcm2 -I$(src)/synaptics_tcm2/tcm"]
     common = set(meta["options"][CORE])
@@ -121,7 +121,8 @@ def verify(k, out):
         if name == TCM:
             assert required | {b"cdev_alloc", b"cdev_del"} <= set(symbols)
         else:
-            assert {b"vmalloc_user_noprof", b"vfree", b"remap_vmalloc_range"} <= set(symbols)
+            assert {b"vmalloc_user_noprof", b"vfree", b"remap_vmalloc_range",
+                    b"power_supply_get_by_name", b"power_supply_put"} <= set(symbols)
             assert b"remap_pfn_range" not in symbols
         assert {owners[s] for s in symbols if owners[s] in IDS} == ({CORE} if name == TCM else set())
         aliases = sp.check_output(["modinfo", "-F", "alias", path], text=True).splitlines()
