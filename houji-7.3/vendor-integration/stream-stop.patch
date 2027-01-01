@@ -27,7 +27,7 @@
 + * for removal as well as activation. Channel control and the commit each
 + * need their own transaction ID and acknowledgement.
 + */
-+static int qcom_slim_ngd_remove(struct slim_stream_runtime *rt)
++static int qcom_slim_ngd_remove_channels(struct slim_stream_runtime *rt)
 +{
 +	struct slim_controller *ctrl = rt->dev->ctrl;
 +	u8 payload[SLIM_MSGQ_BUF_LEN] = {};
@@ -89,7 +89,7 @@
 +
 +	ngd = container_of(rt->dev->ctrl, struct qcom_slim_ngd_ctrl, ctrl);
 +	mutex_lock(&ngd->stream_lock);
-+	ret = enable ? qcom_slim_ngd_activate(rt) : qcom_slim_ngd_remove(rt);
++	ret = enable ? qcom_slim_ngd_activate(rt) : qcom_slim_ngd_remove_channels(rt);
 +	mutex_unlock(&ngd->stream_lock);
 +
 +	return ret;

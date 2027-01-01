@@ -113,6 +113,11 @@ jobs:
           set -euo pipefail
           T="$RUNNER_TEMP"
           make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
+          # Compile all touched translation units before the full kernel build.
+          make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" \
+            drivers/slimbus/stream.o drivers/slimbus/qcom-ngd-ctrl.o drivers/dma/qcom/bam_dma.o
+          llvm-nm --defined-only "$T/k/drivers/slimbus/stream.o" > "$T/stream-exports"
+          grep -w slim_stream_unprepare_disconnect_port "$T/stream-exports"
           # Compile the real codec objects, but defer linking and loading until
           # the hardware power provider has been ported. No placeholder exports.
           src="$T/vendor/techpacks-conn/src/bt-kernel"

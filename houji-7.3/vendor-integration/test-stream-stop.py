@@ -11,8 +11,18 @@ import tempfile
 
 
 def body(data, signature):
+    name = signature.split("(")[0].split()[-1]
+    unique(data, name)
     i = data.index("\n"+signature)+1
     return data[i:data.index("\n}", i)+2]+"\n"
+
+
+def unique(data, name):
+    # Include different return types. A complete object build also runs in CI.
+    definitions = re.findall(r"^(?:static\s+)?\w+[ \t]+" + re.escape(name) +
+                             r"\s*\([^;{}]*\)\s*\{", data, re.M)
+    if len(definitions) != 1:
+        raise ValueError(f"expected one definition of {name}, saw {len(definitions)}")
 
 
 def main(root):
@@ -20,8 +30,11 @@ def main(root):
     stream = (root/"drivers/slimbus/stream.c").read_text()
     assert "ctrl->ctrl.disable_stream = qcom_slim_ngd_disable_stream;" in ngd
     assert "mutex_init(&ctrl->stream_lock);" in ngd
+    unique(ngd, "qcom_slim_ngd_remove")
+    unique(ngd, "qcom_slim_ngd_activate")
+    assert ".remove = qcom_slim_ngd_remove," in ngd
     functions = "".join(body(ngd, "static int qcom_slim_ngd_"+name+"(")
-                        for name in ("remove", "change", "enable_stream", "disable_stream"))
+                        for name in ("remove_channels", "change", "enable_stream", "disable_stream"))
     functions += "".join(body(stream, "int slim_stream_"+name+"(")
                          for name in ("disable", "unprepare_disconnect_port", "unprepare"))
     compile_test("test-stream-stop.c", "/* DRIVER BODIES */", functions)
@@ -43,6 +56,8 @@ def compile_test(name, marker, code):
 if __name__ == "__main__":
     main(Path(sys.argv[1]))
     src = (Path(sys.argv[2])/"techpacks-conn/src/bt-kernel/slimbus/btfm_slim.c").read_text()
+    for name in ("btfm_close_ports", "btfm_slim_enable_ch", "btfm_slim_disable_ch"):
+        unique(src, name)
     code = src[src.index("static DEFINE_MUTEX(btfm_stream_lock);"):src.index("static int btfm_slim_alloc_port(")]
     ids = sorted(set(re.findall(r"\bQCA_\w+", code)))
     compile_test("test-bt-stream.c", "/* CHANNEL BODIES */", "enum {"+",".join(ids)+"};\n"+code)
