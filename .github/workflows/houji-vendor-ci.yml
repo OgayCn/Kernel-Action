@@ -158,3 +158,10 @@ jobs:
           aarch64-linux-gnu-gcc -DHOUJI_COMBINED -O2 -Wall -Werror -static -s "$H/vm-init.c" -o "$T/vm-init"
           python3 -B houji-7.3/vendor-integration/toolbox-loader.py houji-7.3-sde/native "$T/lookup"
           python3 -B houji-7.3/vendor-integration/check.py "$T/k" "$T/guest-only" "$T/vm-init" "$T/probe" "$T/touch" "$T/lookup"
+      - name: 两个只读 EROFS 分区联合装载系统、触摸和音频模块
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          sudo apt-get install -y -qq erofs-utils
+          python3 -B houji-7.3/vendor-integration/toolbox-loader.py houji-7.3-sde/native "$T/partition-init" --partitions
+          python3 -B houji-7.3/vendor-integration/partitions.py "$T/k" "$T/guest-only" "$T/partition-init" "$T/probe" "$T/touch"

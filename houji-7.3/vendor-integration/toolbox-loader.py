@@ -61,6 +61,8 @@ def main():
     for key in ("native", "output"):
         parser.add_argument(key, type=Path)
     parser.add_argument("--source", type=Path)
+    parser.add_argument("--partitions", action="store_true",
+                        help="build the isolated two-disk QEMU init instead of the lookup client")
     parser.add_argument("--cxx", default="aarch64-linux-gnu-g++")
     args = parser.parse_args()
     if args.source:
@@ -79,7 +81,8 @@ def main():
         (root / "android-base").mkdir()
         for extra in ("macros", "stringprintf"):
             (root / "android-base" / (extra+".h")).write_bytes(b"#pragma once\n")
-        (root / "listed.cpp").write_bytes(HEAD.encode() + data + TAIL.encode())
+        tail = Path(__file__).with_name("partition-init.cpp").read_bytes() if args.partitions else TAIL.encode()
+        (root / "listed.cpp").write_bytes(HEAD.encode() + data + tail)
         source = ["--source", args.source / "libmodprobe"] if args.source else []
         subprocess.run([sys.executable, "-B", root / "build.py", *source, "--cxx", args.cxx,
                         args.output], check=True)
