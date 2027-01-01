@@ -1,0 +1,230 @@
+Subject: [PATCH] misc: fastrpc: keep houji sensor NEXT2 work across suspend
+
+Port the listener handling from armada-houji patches 0020 and 0022
+(6f17c4be0ca56a908c929c87ef1c50c3ddd29995) to the Google 7.3.6 context
+and response path. Keep sequence validation in front of PM bookkeeping.
+Use the PD snapshot actually sent, and scope the freezable completion and
+wakeup handling to a userspace sensor listener on houji ADSP only.
+
+A successful send acknowledges at most the generation seen before it
+started. A reply during send must still be serviced. During suspend either
+prepare sees that work or a new callback signals a short wakeup. A failed
+wakeup setup leaves the normal transport available.
+
+Origin: https://github.com/yoni13/armada-houji/tree/6f17c4be0ca56a908c929c87ef1c50c3ddd29995/ports/houji/patches
+---
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index adc6f85..6588ea8 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -14,7 +14,9 @@
+ #include <linux/of_address.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/sort.h>
++#include <linux/suspend.h>
+ #include <linux/of_platform.h>
+ #include <linux/rpmsg.h>
+ #include <linux/scatterlist.h>
+@@ -41,6 +43,9 @@
+ #define FASTRPC_CTX_MAX (256)
+ #define FASTRPC_INIT_HANDLE	1
+ #define FASTRPC_DSP_UTILITIES_HANDLE	2
++#define FASTRPC_LISTENER_HANDLE		3
++#define FASTRPC_LISTENER_NEXT2		4
++#define FASTRPC_LISTENER_WAKE_MS	50
+ /*
+  * Maximum handle value for static handles.
+  * Static handles are pre-defined, fixed numeric values statically assigned
+@@ -271,6 +276,7 @@ struct fastrpc_invoke_ctx {
+ 	bool is_work_done;
+ 	/* process updates poll memory instead of glink response */
+ 	bool is_polled;
++	bool sensor_next;
+ 	struct kref refcount;
+ 	struct list_head node; /* list of ctxs */
+ 	struct completion work;
+@@ -326,6 +332,7 @@ struct fastrpc_channel_ctx {
+ 	bool poll_mode_supported;
+ 	/* Per-channel sequence counter; incremented on every context allocation */
+ 	atomic_t ctx_seq;
++	bool sensor_pm;
+ 	u64 dma_mask;
+ 	const struct fastrpc_soc_data *soc_data;
+ };
+@@ -351,6 +358,9 @@ struct fastrpc_user {
+ 	bool is_secure_dev;
+ 	/* Flags poll mode state */
+ 	bool poll_mode;
++	/* Protected by cctx->lock, including the suspend prepare check. */
++	bool listener_pending;
++	u64 listener_generation;
+ 	/* Lock for lists */
+ 	spinlock_t lock;
+ 	/* lock for allocations */
+@@ -1253,6 +1263,14 @@ cleanup_fdlist:
+ 	return ret;
+ }
+ 
++static bool fastrpc_sensor_next(struct fastrpc_channel_ctx *cctx, u32 kernel,
++				int pd, u32 handle, u32 sc)
++{
++	return cctx->sensor_pm && !kernel && pd == SENSORS_PD &&
++		handle == FASTRPC_LISTENER_HANDLE &&
++		FIELD_GET(GENMASK(28, 24), sc) == FASTRPC_LISTENER_NEXT2;
++}
++
+ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 			       struct fastrpc_invoke_ctx *ctx,
+ 			       u32 kernel, uint32_t handle)
+@@ -1260,6 +1278,9 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	struct fastrpc_channel_ctx *cctx;
+ 	struct fastrpc_user *fl = ctx->fl;
+ 	struct fastrpc_msg *msg = &ctx->msg;
++	unsigned long flags;
++	u64 generation = 0;
++	int pd = READ_ONCE(fl->pd);
+ 	int ret;
+ 
+ 	cctx = fl->cctx;
+@@ -1269,17 +1290,33 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	if (kernel)
+ 		msg->client_id = 0;
+ 
+-	msg->ctx = ctx->ctxid | fl->pd;
++	msg->ctx = ctx->ctxid | pd;
+ 	msg->handle = handle;
+ 	msg->sc = ctx->sc;
+ 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
+ 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
+ 	fastrpc_context_get(ctx);
+ 
++	ctx->sensor_next = fastrpc_sensor_next(cctx, kernel, pd, handle, msg->sc);
++	if (ctx->sensor_next) {
++		spin_lock_irqsave(&cctx->lock, flags);
++		generation = fl->listener_generation;
++		spin_unlock_irqrestore(&cctx->lock, flags);
++	}
++
+ 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
+ 
+-	if (ret)
++	if (ret) {
+ 		fastrpc_context_put(ctx);
++	} else if (ctx->sensor_next) {
++		/* NEXT2 answers the previous request. The DSP may already
++		 * have produced another before rpmsg_send() returns.
++		 */
++		spin_lock_irqsave(&cctx->lock, flags);
++		if (generation == fl->listener_generation)
++			fl->listener_pending = false;
++		spin_unlock_irqrestore(&cctx->lock, flags);
++	}
+ 
+ 	return ret;
+ 
+@@ -1327,6 +1364,12 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
+ 	if (kernel) {
+ 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
+ 			err = -ETIMEDOUT;
++	} else if (ctx->sensor_next) {
++		/* Freeze this wait in place. An ioctl restart would submit a
++		 * second NEXT2 while the DSP still has the initial context.
++		 */
++		err = wait_for_completion_state(&ctx->work,
++						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
+ 	} else {
+ 		err = wait_for_completion_interruptible(&ctx->work);
+ 	}
+@@ -2542,6 +2585,11 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
+ 				  cctx->vmperms, cctx->vmcount);
+ }
+ 
++static const struct of_device_id fastrpc_sensor_machines[] = {
++	{ .compatible = "xiaomi,houji" },
++	{}
++};
++
+ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ {
+ 	struct device *rdev = &rpdev->dev;
+@@ -2581,6 +2629,15 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	if (!data)
+ 		return -ENOMEM;
+ 
++	if (IS_ENABLED(CONFIG_PM_SLEEP) && domain_id == ADSP_DOMAIN_ID &&
++	    of_machine_get_match(fastrpc_sensor_machines)) {
++		err = devm_device_init_wakeup(rdev);
++		if (err || !device_may_wakeup(rdev))
++			dev_warn(rdev, "sensor listener wakeup unavailable\n");
++		else
++			data->sensor_pm = true;
++	}
++
+ 	if (vmcount) {
+ 		data->vmcount = vmcount;
+ 		for (i = 0; i < data->vmcount; i++) {
+@@ -2767,6 +2824,21 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 		return 0;
+ 	}
+ 
++	if (ctx->sensor_next && !rsp->retval) {
++		bool wake;
++
++		/* Only a reply accepted by the sequence check above counts.
++		 * Prepare either sees the pending work or we see suspend.
++		 */
++		spin_lock_irqsave(&cctx->lock, flags);
++		ctx->fl->listener_pending = true;
++		ctx->fl->listener_generation++;
++		wake = pm_suspend_in_progress();
++		spin_unlock_irqrestore(&cctx->lock, flags);
++		if (wake)
++			pm_wakeup_dev_event(&rpdev->dev, FASTRPC_LISTENER_WAKE_MS, true);
++	}
++
+ 	ctx->retval = rsp->retval;
+ 	ctx->is_work_done = true;
+ 	complete(&ctx->work);
+@@ -2781,6 +2853,32 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 	return 0;
+ }
+ 
++static int __maybe_unused fastrpc_pm_prepare(struct device *dev)
++{
++	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(dev);
++	struct fastrpc_user *fl;
++	unsigned long flags;
++	int ret = 0;
++
++	if (!cctx || !cctx->sensor_pm)
++		return 0;
++
++	/* A sleeping listener is idle. Only unanswered work needs userspace. */
++	spin_lock_irqsave(&cctx->lock, flags);
++	list_for_each_entry(fl, &cctx->users, user) {
++		if (fl->listener_pending) {
++			ret = -EBUSY;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&cctx->lock, flags);
++	return ret;
++}
++
++static const struct dev_pm_ops fastrpc_pm_ops = {
++	.prepare = fastrpc_pm_prepare,
++};
++
+ static const struct of_device_id fastrpc_rpmsg_of_match[] = {
+ 	{ .compatible = "qcom,kaanapali-fastrpc", .data = &kaanapali_soc_data },
+ 	{ .compatible = "qcom,fastrpc", .data = &default_soc_data },
+@@ -2795,6 +2893,7 @@ static struct rpmsg_driver fastrpc_driver = {
+ 	.drv = {
+ 		.name = "qcom,fastrpc",
+ 		.of_match_table = fastrpc_rpmsg_of_match,
++		.pm = pm_sleep_ptr(&fastrpc_pm_ops),
+ 	},
+ };
+ 

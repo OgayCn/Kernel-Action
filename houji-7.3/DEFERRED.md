@@ -5,9 +5,13 @@
 | `shared/0534-serial-qcom-geni-add-force-suspend-resume-to-system-sleep-callbacks.patch` | 上游已重写 geni 串口挂起流程，仅影响蓝牙串口休眠 |
 | `shared/0121-pmdomain-qcom-rpmhpd-presync-floor-gmu-rails.patch` | 只修改 SM8550/SM8750 的描述表，SM8650 不使用 |
 | `shared/0530-ASoC-qdsp6-release-AudioReach-graphs-across-system-suspend.patch` | 与上游 7.3 新增的 TDM 支持重叠，音频阶段重做 |
-| `houji/0020-fastrpc-service-suspend.patch` | 上游已改写 fastrpc 上下文管理，传感器阶段重做 |
-| `houji/0022-fastrpc-freezable-invoke-wait.patch` | 依赖 0020 |
 | `houji/0031-wifi-ath12k-panic-handler-without-mhi-wake.patch` | 上游已改动该处理函数，Wi-Fi 阶段复核 |
+
+## 已适配、待实机验证
+
+0095 按 7.3.6 的 FastRPC 上下文和序号检查重做了参考补丁 houji/0020、0022。只处理小米 14 的 ADSP 传感器监听器 NEXT2。发送成功后只确认此前的一次待答复状态。休眠准备遇到尚未答复的请求时返回忙，休眠期间的新请求发出 50 毫秒唤醒事件。空闲等待可以随系统冻结，普通用户调用和内核调用保持原来的等待方式。
+
+主机回放覆盖发送失败、旧序号、提前返回、信号、多个监听器和关闭。仍需确认 HyperOS 的传感器服务使用相同协议、FastRPC 实际绑定、屏幕熄灭后的功耗、DSP 连续运行和传感器唤醒。用户态未答复且一直保持设备打开时可能阻止休眠。仅凭模块装入不能判断以上条件。
 
 ## 尚未接入的板级功能
 
