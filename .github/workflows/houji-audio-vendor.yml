@@ -1,0 +1,82 @@
+name: 小米 14 / 7.3.6 厂商音频对象与符号检查
+on:
+  push:
+    branches: [port/houji-7.3-audio-vendor]
+    paths: ['houji-7.3/audio-vendor/**', '.github/workflows/houji-audio-vendor.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  objects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with:
+          name: houji-kernel
+          github-token: ${{ github.token }}
+          run-id: 53102307725
+          path: in
+      - name: 校验 7.3.6 的构建输入
+        run: |
+          set -euo pipefail
+          sha256sum --check <<'SHA'
+          2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  in/Module.symvers
+          04b5ad498e18c9b90918f8a76d27a7ceaf3a9ddb34c2d121e33adb143ac55f96  in/kernel.config
+          SHA
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bison flex libssl-dev libelf-dev libdw-dev cmake ccache cpio kmod zstd
+          df -h "$RUNNER_TEMP"
+      - name: 获取源码与谷歌工具链
+        run: |
+          set -euo pipefail; source houji-7.3/PINS.env; T="$RUNNER_TEMP"
+          fetch() { # 目录 仓库 提交 子目录...
+            local d=$1 r=$2 c=$3; shift 3; git init -q "$d"
+            git -C "$d" remote add o "https://android.googlesource.com/platform/prebuilts/$r"
+            git -C "$d" config remote.o.promisor true; git -C "$d" config remote.o.partialclonefilter blob:none
+            git -C "$d" sparse-checkout set "$@"
+            git -C "$d" fetch -q --depth=1 --filter=blob:none o "$c"; git -C "$d" checkout -q FETCH_HEAD; }
+          bash houji-7.3/ci/source.sh "$T/k" & a=$!
+          fetch "$T/clang" clang/host/linux-x86 "$CLANG_COMMIT" "clang-$CLANG_VERSION" & b=$!
+          # 谷歌的 rustc 是 musl 版，加载不了链接到 glibc 的宏插件；改用同一源码提交的官方 glibc 版
+          (rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src -c rustfmt --no-self-update && rustup default "$RUST_VERSION") & c=$!
+          fetch "$T/ct" clang-tools "$CLANG_TOOLS_COMMIT" linux-x86 & d=$!
+          (git clone -q --depth=1 -b v1.31 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves "$T/dw" && cmake -S "$T/dw" -B "$T/dw/b" -DCMAKE_BUILD_TYPE=Release -D__LIB=lib >/dev/null && make -s -C "$T/dw/b" -j2 && sudo make -s -C "$T/dw/b" install && sudo ldconfig) & e=$!
+          for p in $a $b $c $d $e; do wait $p; done
+          C="$T/clang/clang-$CLANG_VERSION"
+          { echo "$C/bin"; echo "$T/ct/linux-x86/bin"; } >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=$C/lib" >> "$GITHUB_ENV"
+      - name: 准备固定版本的厂商源码
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          sparse() {
+            local dir=$1 repo=$2 ref=$3
+            shift 3
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$repo"
+            git -C "$dir" config remote.origin.promisor true
+            git -C "$dir" config remote.origin.partialclonefilter blob:none
+            git -C "$dir" sparse-checkout set "$@"
+            git -C "$dir" fetch -q --depth=1 --no-tags --filter=blob:none origin "$ref"
+            git -C "$dir" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$ref"
+          }
+          sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/audio-kernel techpacks-mm/src/mm-drivers/msm_ext_display
+          sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi
+          git -C "$T/vendor" apply --whitespace=error "$GITHUB_WORKSPACE/houji-7.3/audio-vendor/houji-asoc.patch"
+      - name: 对照原内核配置编译厂商对象，核对导出和冲突
+        run: |
+          set -euo pipefail
+          export LLVM=1 ARCH=arm64
+          T="$RUNNER_TEMP"
+          K="$T/k"
+          cp in/kernel.config "$K/.config"
+          make -s -C "$K" olddefconfig
+          diff -u in/kernel.config "$K/.config"
+          make -s -C "$K" -j"$(nproc)" modules_prepare
+          python3 -B houji-7.3/audio-vendor/probe.py "$K" "$T/vendor" "$T/soc" "$T/probe" in/Module.symvers

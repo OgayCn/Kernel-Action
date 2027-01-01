@@ -1,0 +1,174 @@
+{
+  "config": [
+    "CONFIG_AUDIO_PKT",
+    "CONFIG_AUDIO_PKT_ION",
+    "CONFIG_AUDIO_PRM",
+    "CONFIG_DIGITAL_CDC_RSC_MGR",
+    "CONFIG_LPASS_CDC_RX_MACRO",
+    "CONFIG_LPASS_CDC_TX_MACRO",
+    "CONFIG_LPASS_CDC_VA_MACRO",
+    "CONFIG_LPASS_CDC_WSA2_MACRO",
+    "CONFIG_LPASS_CDC_WSA_MACRO",
+    "CONFIG_MSM_ADSP_LOADER",
+    "CONFIG_MSM_CDC_PINCTRL",
+    "CONFIG_MSM_EXT_DISPLAY",
+    "CONFIG_MSM_QDSP6_GPR_RPMSG",
+    "CONFIG_MSM_QDSP6_NOTIFIER",
+    "CONFIG_MSM_QDSP6_PDR",
+    "CONFIG_MSM_QDSP6_SSR",
+    "CONFIG_PINCTRL_LPI",
+    "CONFIG_SND_EVENT",
+    "CONFIG_SND_SOC_CS35L41",
+    "CONFIG_SND_SOC_LPASS_CDC",
+    "CONFIG_SND_SOC_MSM_HDMI_CODEC_RX",
+    "CONFIG_SND_SOC_MSM_QDSP6V2_INTF",
+    "CONFIG_SND_SOC_MSM_STUB",
+    "CONFIG_SND_SOC_PINEAPPLE",
+    "CONFIG_SND_SOC_SDCA_REGISTERS",
+    "CONFIG_SND_SOC_SWR_DMIC",
+    "CONFIG_SND_SOC_WCD939X",
+    "CONFIG_SND_SOC_WCD939X_SLAVE",
+    "CONFIG_SND_SOC_WCD9XXX_V2",
+    "CONFIG_SND_SOC_WCD_IRQ",
+    "CONFIG_SND_SOC_WCD_MBHC",
+    "CONFIG_SND_SOC_WCD_MBHC_ADC",
+    "CONFIG_SND_SOC_WSA883X",
+    "CONFIG_SND_SOC_WSA884X",
+    "CONFIG_SND_SWR_HAPTICS",
+    "CONFIG_SOUNDWIRE",
+    "CONFIG_SOUNDWIRE_MSTR_CTRL",
+    "CONFIG_SPF_CORE",
+    "CONFIG_SWRM_VER_2P0",
+    "CONFIG_TARGET_PRODUCT_HOUJI",
+    "CONFIG_WCD9XXX_CODEC_CORE_V2"
+  ],
+  "modules": {
+    "q6_dlkm": [
+      "dsp/msm-audio-event-notify.c",
+      "dsp/q6_init.c"
+    ],
+    "spf_core_dlkm": [
+      "dsp/spf-core.c",
+      "dsp/digital-cdc-rsc-mgr.c"
+    ],
+    "audpkt_ion_dlkm": [
+      "dsp/msm_audio_ion.c"
+    ],
+    "q6_notifier_dlkm": [
+      "dsp/audio_notifier.c",
+      "dsp/audio_ssr.c"
+    ],
+    "adsp_loader_dlkm": [
+      "dsp/adsp-loader.c"
+    ],
+    "audio_prm_dlkm": [
+      "dsp/audio_prm.c"
+    ],
+    "q6_pdr_dlkm": [
+      "dsp/audio_pdr.c"
+    ],
+    "gpr_dlkm": [
+      "ipc/gpr-lite.c"
+    ],
+    "audio_pkt_dlkm": [
+      "ipc/audio-pkt.c"
+    ],
+    "pinctrl_lpi_dlkm": [
+      "soc/pinctrl-lpi.c"
+    ],
+    "swr_dlkm": [
+      "soc/regmap-swr.c",
+      "soc/soundwire.c"
+    ],
+    "swr_ctrl_dlkm": [
+      "soc/swr-mstr-ctrl.c"
+    ],
+    "snd_event_dlkm": [
+      "soc/snd_event.c"
+    ],
+    "machine_dlkm": [
+      "asoc/msm_common.c",
+      "asoc/pineapple.c"
+    ],
+    "wcd_core_dlkm": [
+      "asoc/codecs/wcd9xxx-core-init.c",
+      "asoc/codecs/msm-cdc-pinctrl.c",
+      "asoc/codecs/msm-cdc-supply.c",
+      "asoc/codecs/wcd-irq.c"
+    ],
+    "mbhc_dlkm": [
+      "asoc/codecs/wcd-mbhc-v2.c",
+      "asoc/codecs/wcd-mbhc-adc.c"
+    ],
+    "swr_dmic_dlkm": [
+      "asoc/codecs/swr-dmic.c"
+    ],
+    "wcd9xxx_dlkm": [
+      "asoc/codecs/wcdcal-hwdep.c",
+      "asoc/codecs/wcd9xxx-soc-init.c",
+      "asoc/codecs/audio-ext-clk-up.c",
+      "asoc/codecs/wcd-clsh.c"
+    ],
+    "swr_haptics_dlkm": [
+      "asoc/codecs/swr-haptics.c"
+    ],
+    "stub_dlkm": [
+      "asoc/codecs/msm_stub.c"
+    ],
+    "hdmi_dlkm": [
+      "asoc/codecs/msm_hdmi_codec_rx.c"
+    ],
+    "lpass_cdc_dlkm": [
+      "asoc/codecs/lpass-cdc/lpass-cdc.c",
+      "asoc/codecs/lpass-cdc/lpass-cdc-comp.c",
+      "asoc/codecs/lpass-cdc/lpass-cdc-utils.c",
+      "asoc/codecs/lpass-cdc/lpass-cdc-regmap.c",
+      "asoc/codecs/lpass-cdc/lpass-cdc-tables.c",
+      "asoc/codecs/lpass-cdc/lpass-cdc-clk-rsc.c"
+    ],
+    "lpass_cdc_wsa_macro_dlkm": [
+      "asoc/codecs/lpass-cdc/lpass-cdc-wsa-macro.c"
+    ],
+    "lpass_cdc_wsa2_macro_dlkm": [
+      "asoc/codecs/lpass-cdc/lpass-cdc-wsa2-macro.c"
+    ],
+    "lpass_cdc_va_macro_dlkm": [
+      "asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c"
+    ],
+    "lpass_cdc_rx_macro_dlkm": [
+      "asoc/codecs/lpass-cdc/lpass-cdc-rx-macro.c"
+    ],
+    "lpass_cdc_tx_macro_dlkm": [
+      "asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c"
+    ],
+    "wsa883x_dlkm": [
+      "asoc/codecs/wsa883x/wsa883x.c",
+      "asoc/codecs/wsa883x/wsa883x-regmap.c",
+      "asoc/codecs/wsa883x/wsa883x-tables.c"
+    ],
+    "wsa884x_dlkm": [
+      "asoc/codecs/wsa884x/wsa884x.c",
+      "asoc/codecs/wsa884x/wsa884x-regmap.c",
+      "asoc/codecs/wsa884x/wsa884x-tables.c"
+    ],
+    "sdca_registers_dlkm": [
+      "asoc/codecs/sdca-registers-api.c"
+    ],
+    "wcd939x_dlkm": [
+      "asoc/codecs/wcd939x/wcd939x.c",
+      "asoc/codecs/wcd939x/wcd939x-regmap.c",
+      "asoc/codecs/wcd939x/wcd939x-tables.c",
+      "asoc/codecs/wcd939x/wcd939x-mbhc.c",
+      "asoc/codecs/wcd939x/wcd939x-regulator.c"
+    ],
+    "wcd939x_slave_dlkm": [
+      "asoc/codecs/wcd939x/wcd939x-slave.c"
+    ],
+    "cs35l41_dlkm": [
+      "asoc/codecs/cs35l41/cs35l41.c",
+      "asoc/codecs/cs35l41/cs35l41-i2c.c",
+      "asoc/codecs/cs35l41/cs35l41-tables.c",
+      "asoc/codecs/cs35l41/wm_adsp.c"
+    ]
+  }
+}
