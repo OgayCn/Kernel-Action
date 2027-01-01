@@ -46,13 +46,18 @@ def guest_tree(dtb, cmd, mode):
         sp.run(["fdtput", "-t", "i", dtb, node, prop, *(["0"] * shapes[label])], check=True)
 
 
-def verify(log):
+def verify(log, combined=False):
     fatal = (r"Kernel panic|Internal error:|BUG:|WARNING:|Oops:|Call trace:|"
              r"Unknown symbol |disagrees about version of symbol |version magic .* should be |"
              r"module verification failed|duplicate filename|already registered|"
              r"Problem parsing in-kernel|failed to load regulatory.db|HOUJI-VM: FAIL")
     assert not re.search(fatal, log), next(line for line in log.splitlines() if re.search(fatal, line))
     assert re.findall(r"HOUJI-VM: (.+)", log) == ["round 1 complete", "round 2 complete", "PASS"]
+    expected = 3 if combined else 2
+    assert re.findall(r"HOUJI-CAPS: (.+)", log) == [
+        f"round {n} verified {expected} bindings {expected} removals" for n in (1, 2)]
+    lookup = [f"{m} loaded zsmalloc and zram" for m in ("automatic", "explicit")] if combined else []
+    assert re.findall(r"HOUJI-LOOKUP: (.+)", log) == lookup
     assert "reboot: Power down" in log and "Linux version 7.3.6-android18-houji" in log
 
 
@@ -88,13 +93,11 @@ def run_guests(kernel, init, probe, modules, extra):
             binds = 6 if "audio.order" in extra else 4
             try:
                 assert result.returncode == 0
-                verify(log)
+                verify(log, combined="audio.order" in extra)
                 if "lookup" in extra:
-                    assert re.findall(r"HOUJI-LOOKUP: (\w+) loaded zsmalloc and zram", log) == [
-                        "automatic", "explicit"]
                     print(cpu, "PASS Android 17 toolbox auto and explicit 4K module directory")
-                assert log.count("HOUJI-CAPS: evdev and service nodes OK") == binds
             except AssertionError:
+                print([line for line in log.splitlines() if "HOUJI-" in line])
                 print(log[-7000:])
                 raise
             print(cpu, "PASS two rounds,", len(modules), "distinct modules,", binds,

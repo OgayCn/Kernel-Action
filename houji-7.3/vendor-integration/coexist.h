@@ -20,7 +20,7 @@ static void android_lookup(const char *mode)
 	presence("/sys/module/zsmalloc", 1);
 	presence("/sys/module/zram", 1);
 	presence("/sys/block/zram0", 1);
-	dprintf(logfd, "<5>HOUJI-LOOKUP: %s loaded zsmalloc and zram\n", mode);
+	CHECK(dprintf(logfd, "<5>HOUJI-LOOKUP: %s loaded zsmalloc and zram\n", mode) > 0);
 }
 
 static void base_ready(void)
@@ -115,6 +115,5 @@ static void coexist(int round)
 		audio_group(0);
 	}
 	base_ready();
-	dprintf(logfd, "<5>HOUJI-VM: round %d complete\n", round);
 }
 #endif

@@ -72,6 +72,23 @@ static void module(const char *name, int load)
 }
 
 #ifndef GUEST_LOADER_TEST
+static unsigned int bound_checks, removal_checks;
+
+/* Keep successful runs under the default /dev/kmsg burst limit. */
+static void report_checks(int round)
+{
+#ifdef HOUJI_COMBINED
+	const unsigned int expected = 3;
+#else
+	const unsigned int expected = 2;
+#endif
+
+	CHECK(bound_checks == expected && removal_checks == expected);
+	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals\n",
+		      round, bound_checks, removal_checks) > 0);
+	bound_checks = removal_checks = 0;
+}
+
 static int bit_set(const unsigned char *bits, unsigned int bit)
 {
 	return bits[bit / 8] & (1U << (bit % 8));
@@ -179,7 +196,7 @@ static void check_nodes(int present)
 	}
 	CHECK(!closedir(dir) && matches == present);
 	if (present)
-		dprintf(logfd, "<5>HOUJI-CAPS: evdev and service nodes OK\n");
+		bound_checks++;
 }
 
 static const size_t sizes[] = {10, 25, 45, 1, 1};
@@ -264,6 +281,7 @@ static void disconnected(struct view *v)
 	}
 	CHECK(seen == 3);
 	CHECK(!close(v->watcher));
+	removal_checks++;
 }
 
 static void stale(int fd)
@@ -349,9 +367,12 @@ int main(void)
 		module(CORE, 0);
 		presence("/sys/bus/spi/drivers/houji-n3-tcm", 0);
 		presence("/sys/bus/platform/drivers/houji-touch-core", 0);
-		dprintf(logfd, "<5>HOUJI-VM: round %d complete\n", round);
 #endif
 		CHECK((taint() & ~(1UL << 12)) == (start & ~(1UL << 12)));
+#ifndef GUEST_LOADER_TEST
+		report_checks(round);
+		CHECK(dprintf(logfd, "<5>HOUJI-VM: round %d complete\n", round) > 0);
+#endif
 	}
 #ifdef HOUJI_COMBINED
 	base_ready();
@@ -362,7 +383,7 @@ int main(void)
 	presence("/sys/bus/rpmsg/drivers/qcom,fastrpc", 0);
 	CHECK((taint() & ~(1UL << 12)) == (start & ~(1UL << 12)));
 #endif
-	dprintf(logfd, "<5>HOUJI-VM: PASS\n");
+	CHECK(dprintf(logfd, "<5>HOUJI-VM: PASS\n") > 0);
 	reboot(RB_POWER_OFF);
 	return 1;
 }
