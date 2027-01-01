@@ -44,7 +44,20 @@ def check(root):
             raise ValueError("unexpected resolution by IPC module")
         if not {"cdev_add", "device_create"} <= needs or "nci_register_device" in needs:
             raise ValueError("expected a dedicated character device")
-    print("PASS objects only; no device ownership, power or NFC transaction tested")
+        variant = "route-state" if name == "state-query" else "route-reference"
+        routed = set((root/variant/"imports").read_text().splitlines()) - {"__this_module"}
+        remaining = routed - exports - available
+        print(variant, len(routed), "imports; still unresolved:", sorted(remaining))
+        if remaining != gaps - {"msm_gpio_mpm_wake_set"}:
+            raise ValueError("unexpected routed NFC platform dependency")
+        required = logging | {"cdev_add", "device_create", "request_threaded_irq", "free_irq"}
+        if not required <= routed or "nci_register_device" in routed:
+            raise ValueError("lost char device, IRQ or logging dependency")
+    linked = verify(root/"route-reference/houji_nfc_check.ko", release,
+                    crcs | ipc, providers=providers | owners)
+    if linked.keys() & ipc.keys() != set(map(str.encode, logging)):
+        raise ValueError("wrong versioned IPC dependencies")
+    print("PASS isolated build only; no device ownership, power or NFC transaction tested")
 
 
 if __name__ == "__main__":

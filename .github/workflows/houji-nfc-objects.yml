@@ -102,7 +102,8 @@ jobs:
           # The public build uses IPC logging and the NXP I2C header.
           # Also compile its optional hardware state query in a separate directory.
           # Neither object is installed, uploaded or loaded.
-          for mode in reference-flags state-query; do
+          ci="$GITHUB_WORKSPACE/houji-7.3/ci"
+          for mode in reference-flags state-query route-reference route-state; do
             n="$T/$mode"
             cp -r vendor/xiaomi-modules/src/nfc/nxp-nci "$n"
             mkdir -p "$n/include/linux/pinctrl" "$n/include/soc/qcom"
@@ -115,11 +116,18 @@ jobs:
               echo 'houji_nfc_check-y := nfc/common.o nfc/common_nxp.o nfc/common_qcom.o nfc/ese_cold_reset.o nfc/i2c_drv.o'
               echo 'ccflags-y += -I$(src)/include -I$(src)/include/linux -I$(src)/include/uapi/linux/nfc'
               echo 'ccflags-y += -DCONFIG_IPC_LOGGING=1 -include $(src)/config/gki_nfc_conf.h'
-              if [ "$mode" = state-query ]; then
+              if [ "$mode" = state-query ] || [ "$mode" = route-state ]; then
                 echo 'ccflags-y += -DNFC_SECURE_PERIPHERAL_ENABLED=1'
               fi
             } > "$n/Kbuild"
+            if [[ "$mode" == route-* ]]; then
+              (cd "$n" && git apply --whitespace=error "$ci/nfc-clkreq.patch")
+              python3 -B "$ci/test-nfc-route.py" "$n"
+            fi
             make -s -C k -j"$(nproc)" -k M="$n" houji_nfc_check.o
             llvm-nm -u "$n/houji_nfc_check.o" | awk '{print $NF}' | LC_ALL=C sort -u > "$n/imports"
+            if [ "$mode" = route-reference ]; then
+              make -s -C k -j"$(nproc)" M="$n" KBUILD_EXTRA_SYMBOLS="$T/ipc/Module.symvers" modules
+            fi
           done
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/test-nfc-imports.py" "$T"

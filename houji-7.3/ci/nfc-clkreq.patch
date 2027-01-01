@@ -1,0 +1,294 @@
+Subject: [CI only] houji: acquire the SN220 CLKREQ route through the GPIO IRQ owner
+
+For the pinned public Xiaomi NXP source only. Keep the data IRQ separate.
+Like 0061, requesting the rising edge makes TLMM own the always-on route.
+This is a link and failure-path experiment, not an enabled device driver.
+
+--- a/nfc/common.h
++++ b/nfc/common.h
+@@ -261,4 +261,9 @@
+ /* Device specific structure */
+ struct nfc_dev {
++	bool probe_ready;
++	bool post_init_done;
++	bool zone_init_done;
++	int clkreq_irq;
++	unsigned int owned_dwl;
+ 	wait_queue_head_t read_wq;
+ 	struct mutex read_mutex;
+--- a/nfc/common.c
++++ b/nfc/common.c
+@@ -25,5 +25,5 @@
+ #include <linux/of_gpio.h>
+ #include <linux/delay.h>
+-#include <linux/pinctrl/qcom-pinctrl.h>
++#include <linux/interrupt.h>
+ #include "common.h"
+ bool secure_peripheral_not_found = true;
+@@ -65,4 +65,6 @@
+ 	/* some products like sn220 does not required fw dwl pin */
+ 	nfc_gpio->dwl_req = of_get_named_gpio(np, DTS_FWDN_GPIO_STR, 0);
++	if ((int)nfc_gpio->dwl_req == -EPROBE_DEFER)
++		return -EPROBE_DEFER;
+         /* not returning failure for dwl gpio as it is optional for sn220 */
+ 	if ((!gpio_is_valid(nfc_gpio->dwl_req))) {
+@@ -74,5 +76,5 @@
+ 	if (!gpio_is_valid(nfc_gpio->clkreq)) {
+ 		   dev_err(dev, "NxpDrv: clkreq gpio invalid %d\n", nfc_gpio->clkreq);
+-		   return -EINVAL;
++		   return (int)nfc_gpio->clkreq;
+         }
+ 
+@@ -188,5 +190,7 @@
+ 		if (flag & GPIO_IRQ) {
+ 			ret = gpio_to_irq(gpio);
+-			if (ret < 0) {
++			if (ret <= 0) {
++				if (!ret)
++					ret = -EINVAL;
+ 				pr_err("NxpDrv: %s: unable to set irq [%d]\n", __func__,
+ 				       gpio);
+@@ -205,19 +209,29 @@
+ }
+ 
++static irqreturn_t nfc_clkreq_irq(int irq, void *data)
++{
++	/* The pin controller routes CLKREQ to the always-on domain.
++	 * The NFC data interrupt has its own handler and wake policy.
++	 */
++	return IRQ_HANDLED;
++}
++
++static void nfc_release_post(struct nfc_dev *nfc_dev)
++{
++	struct platform_gpio *gpio = &nfc_dev->configs.gpio;
++
++	free_irq(nfc_dev->clkreq_irq, nfc_dev);
++	gpio_free(gpio->clkreq);
++	if (gpio_is_valid(nfc_dev->owned_dwl))
++		gpio_free(nfc_dev->owned_dwl);
++	gpio_free(gpio->ven);
++	nfc_dev->post_init_done = false;
++}
++
+ void gpio_free_all(struct nfc_dev *nfc_dev)
+ {
+-	struct platform_gpio *nfc_gpio = &nfc_dev->configs.gpio;
+-
+-	if (gpio_is_valid(nfc_gpio->clkreq))
+-		gpio_free(nfc_gpio->clkreq);
+-
+-	if (gpio_is_valid(nfc_gpio->dwl_req))
+-		gpio_free(nfc_gpio->dwl_req);
+-
+-	if (gpio_is_valid(nfc_gpio->irq))
+-		gpio_free(nfc_gpio->irq);
+-
+-	if (gpio_is_valid(nfc_gpio->ven))
+-		gpio_free(nfc_gpio->ven);
++	if (nfc_dev->post_init_done)
++		nfc_release_post(nfc_dev);
++	gpio_free(nfc_dev->configs.gpio.irq);
+ }
+ 
+@@ -464,22 +478,18 @@
+ int nfc_post_init(struct nfc_dev *nfc_dev)
+ {
+-	int ret=0;
+-#ifndef NFC_CLK_REQ_GPIO_WAKEUP
+-	unsigned int clkreq_gpio = 0;
+-#endif
++	int ret;
++	struct platform_gpio *nfc_gpio;
+ #ifdef CONFIG_NFC_BOB1
+-	struct i2c_dev *i2c_dev = &nfc_dev->i2c_dev;
+-#endif
+-	static int post_init_success;
+-	struct platform_configs nfc_configs;
+-	struct platform_gpio *nfc_gpio;
+-
+-	if(post_init_success)
+-		return 0;
++	struct i2c_dev *i2c_dev;
++#endif
++
+ 	if (!nfc_dev)
+ 		return -ENODEV;
+-
+-	memcpy(&nfc_configs, &nfc_dev->configs, sizeof(struct platform_configs));
+-	nfc_gpio = &nfc_configs.gpio;
++	if (nfc_dev->post_init_done)
++		return 0;
++	nfc_gpio = &nfc_dev->configs.gpio;
++#ifdef CONFIG_NFC_BOB1
++	i2c_dev = &nfc_dev->i2c_dev;
++#endif
+ 
+ 	ret = configure_gpio(nfc_gpio->ven, GPIO_OUTPUT);
+@@ -490,32 +500,26 @@
+ 	}
+ 
+-	ret = configure_gpio(nfc_gpio->dwl_req, GPIO_OUTPUT);
+-	if (ret) {
+-		pr_err("NxpDrv: %s: unable to request nfc firm downl gpio [%d]\n",
+-			__func__, nfc_gpio->dwl_req);
+-	}
+-
+-#ifndef NFC_CLK_REQ_GPIO_WAKEUP
+-        /* Read clkreq GPIO number from device tree*/
+-        ret = of_property_read_u32_index(nfc_dev->i2c_dev.client->dev.of_node, DTS_CLKREQ_GPIO_STR, 1, &clkreq_gpio);
+-        if (ret < 0) {
+-            pr_err("NxpDrv: %s Failed to read clkreq gipo number, ret: %d\n", __func__, ret);
+-            return ret;
+-        }
+-        /* configure clkreq GPIO as wakeup capable */
+-        ret = msm_gpio_mpm_wake_set(clkreq_gpio, true);
+-        if (ret < 0) {
+-            pr_err("NxpDrv: %s Failed to setup clkreq gpio %d as wakeup capable, ret: %d\n", __func__, clkreq_gpio , ret);
+-            return ret;
+-        } else {
+-                pr_info("NxpDrv: %s clkreq gpio %d successfully setup for wakeup capable\n", __func__, clkreq_gpio);
+-        }
+-#endif
++	/* SN220 has no download GPIO. Keep a separate record because
++	 * chip identification may invalidate the public GPIO field.
++	 */
++	nfc_dev->owned_dwl = nfc_gpio->dwl_req;
++	if (gpio_is_valid(nfc_dev->owned_dwl)) {
++		ret = configure_gpio(nfc_dev->owned_dwl, GPIO_OUTPUT);
++		if (ret)
++			goto free_ven;
++	}
++	ret = configure_gpio(nfc_gpio->clkreq, GPIO_IRQ);
++	if (ret < 0)
++		goto free_dwl;
++	nfc_dev->clkreq_irq = ret;
++	ret = request_irq(nfc_dev->clkreq_irq, nfc_clkreq_irq,
++			  IRQF_TRIGGER_RISING, "nq-nci-clkreq", nfc_dev);
++	if (ret)
++		goto free_clkreq;
++
+ 	ret = nfcc_hw_check(nfc_dev);
+ 	if (ret || nfc_dev->nfc_state == NFC_STATE_UNKNOWN) {
+-		pr_err("NxpDrv: nfc hw check failed ret %d\n", ret);
+-		gpio_free(nfc_gpio->dwl_req);
+-		gpio_free(nfc_gpio->ven);
+-		return ret;
++		nfc_release_post(nfc_dev);
++		return ret ? ret : -ENODEV;
+ 	}
+ 
+@@ -535,9 +539,15 @@
+ 	}
+ #endif
+-	post_init_success = 1;
+-	pr_info("NxpDrv: %s success\n", __func__);
++	nfc_dev->post_init_done = true;
+ 	return 0;
+ 
+-
++free_clkreq:
++	gpio_free(nfc_gpio->clkreq);
++free_dwl:
++	if (gpio_is_valid(nfc_dev->owned_dwl))
++		gpio_free(nfc_dev->owned_dwl);
++free_ven:
++	gpio_free(nfc_gpio->ven);
++	return ret;
+ }
+ 
+@@ -628,5 +638,4 @@
+ 	int ret = 0;
+ 
+-	static int init_flag=1;
+ 
+ 	struct platform_gpio *nfc_gpio = &nfc_dev->configs.gpio;
+@@ -656,9 +665,11 @@
+ 		nfc_dev->secure_zone = false;
+ 
+-		if(init_flag) {
++		if (!nfc_dev->zone_init_done) {
+ 			/*Initialize once,only during the  first non-secure entry*/
+ 			ret = nfc_post_init(nfc_dev);
+-			if(ret == 0)
+-				init_flag=0;
++			if (ret)
++				nfc_dev->secure_zone = true;
++			else
++				nfc_dev->zone_init_done = true;
+ 		}
+ 		else {
+@@ -760,5 +771,5 @@
+ 	nfc_dev = container_of(inode->i_cdev, struct nfc_dev, c_dev);
+ 
+-	if (!nfc_dev)
++	if (!nfc_dev || !smp_load_acquire(&nfc_dev->probe_ready))
+ 		return -ENODEV;
+ 
+--- a/nfc/i2c_drv.c
++++ b/nfc/i2c_drv.c
+@@ -401,5 +401,5 @@
+ 		pr_err("NxpDrv: %s: unable to request nfc irq gpio [%d]\n", __func__,
+ 		       nfc_gpio->irq);
+-		goto err_free_gpio;
++		goto err_free_write_kbuf;
+ 	}
+ 	client->irq = ret;
+@@ -437,5 +437,5 @@
+ 	    /*Check NFC Secure Zone status*/
+ 	    if(!nfc_hw_secure_check()) {
+-		   nfc_post_init(nfc_dev);
++		   ret = nfc_post_init(nfc_dev);
+ 		   nfc_dev->secure_zone = false;
+ 	    }
+@@ -445,19 +445,29 @@
+ 	    pr_info("NxpDrv: %s:nfc secure_zone = %s", __func__, nfc_dev->secure_zone ? "true" : "false");
+ 	}else {
+-		nfc_post_init(nfc_dev);
++		ret = nfc_post_init(nfc_dev);
+ 	}
+ #else
+ 	nfc_dev->secure_zone = false;
+-	nfc_post_init(nfc_dev);
+-#endif
+-	device_init_wakeup(&client->dev, true);
++	ret = nfc_post_init(nfc_dev);
++#endif
++	if (ret)
++		goto err_post_init;
++	ret = device_init_wakeup(&client->dev, true);
++	if (ret)
++		goto err_post_init;
+ 	i2c_set_clientdata(client, nfc_dev);
+ 	i2c_dev->irq_wake_up = false;
+ 	nfc_dev->is_ese_session_active = false;
+ 
++	smp_store_release(&nfc_dev->probe_ready, true);
+ 	pr_info("NxpDrv: %s: probing nfc i2c success\n", __func__);
+ 	return 0;
+ 
+ 
++err_post_init:
++	if (nfc_dev->reg) {
++		nfc_ldo_unvote(nfc_dev);
++		regulator_put(nfc_dev->reg);
++	}
+ err_ldo_config_failed:
+ 	free_irq(client->irq, nfc_dev);
+@@ -468,6 +478,6 @@
+ 	mutex_destroy(&nfc_dev->read_mutex);
+ 	mutex_destroy(&nfc_dev->write_mutex);
+-err_free_gpio:
+ 	gpio_free_all(nfc_dev);
++err_free_write_kbuf:
+ 	kfree(nfc_dev->write_kbuf);
+ err_free_read_kbuf:
+@@ -503,5 +513,7 @@
+ 	}
+ 
+-	gpio_set_value(nfc_dev->configs.gpio.ven, 0);
++	smp_store_release(&nfc_dev->probe_ready, false);
++	if (nfc_dev->post_init_done && !nfc_dev->secure_zone)
++		gpio_set_value(nfc_dev->configs.gpio.ven, 0);
+ 	// HW dependent delay before LDO goes into LPM mode
+ 	usleep_range(10000, 10100);
