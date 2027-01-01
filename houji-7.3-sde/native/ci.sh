@@ -22,6 +22,8 @@ if [ "$mode" = listed ]; then
   python3 -B "$here/aosp/build.py" "$tmp/listed"
   python3 -B "$here/test-listed.py" "${files[@]}" --test-volume "$tmp/test-volume" \
     --dtb "$inputs/ci-only/native-rgb.dtb" --client "$tmp/listed"
+  python3 -B "$here/test-drivers.py" "${base[@]}" --module-tree "$tmp/modules" \
+    --dtb "$inputs/ci-only/native-rgb.dtb" --client "$tmp/listed"
   exit 0
 fi
 python3 -B "$here/test-fragment.py" "${files[@]}"
