@@ -192,6 +192,10 @@ static void exercise(void)
 }
 #endif
 
+#ifdef HOUJI_COMBINED
+#include "../vendor-integration/coexist.h"
+#endif
+
 int main(void)
 {
 	if (getpid() != 1)
@@ -203,11 +207,19 @@ int main(void)
 	presence("/sys/firmware/devicetree/base/houji-queue-only", 1);
 	CHECK(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL));
 	unsigned long start = taint();
+#ifdef HOUJI_COMBINED
+	module("zsmalloc", 1);
+	module("zram", 1);
+	module("fastrpc", 1);
+	base_ready();
+#endif
 	for (int round = 1; round <= 2; round++) {
 #ifdef GUEST_LOADER_TEST
 		module("qcom_common", 1);
 		module("qcom_common", 0);
 		dprintf(logfd, "<5>HOUJI-VM: preflight %d\n", round);
+#elif defined(HOUJI_COMBINED)
+		coexist(round);
 #else
 		module(CORE, 1);
 		module(TCM, 1);
@@ -220,6 +232,15 @@ int main(void)
 #endif
 		CHECK((taint() & ~(1UL << 12)) == (start & ~(1UL << 12)));
 	}
+#ifdef HOUJI_COMBINED
+	base_ready();
+	module("fastrpc", 0);
+	module("zram", 0);
+	module("zsmalloc", 0);
+	presence("/sys/block/zram0", 0);
+	presence("/sys/bus/rpmsg/drivers/qcom,fastrpc", 0);
+	CHECK((taint() & ~(1UL << 12)) == (start & ~(1UL << 12)));
+#endif
 	dprintf(logfd, "<5>HOUJI-VM: PASS\n");
 	reboot(RB_POWER_OFF);
 	return 1;

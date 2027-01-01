@@ -57,14 +57,19 @@ def verify(log):
 
 
 def main(kernel, installed, init, probe):
+    run_guests(kernel, init, probe, collect(installed), {})
+
+
+def run_guests(kernel, init, probe, modules, extra):
     archive = runpy.run_path(str(HERE.parents[1] / "houji-7.3-sde/native/test-handoff.py"))["archive"]
-    modules = collect(installed)
     regdb = Path("/lib/firmware/regulatory.db").read_bytes()
     assert regdb
     tree = {"dev": None, "dev/console": (5, 1), "dev/kmsg": (1, 11), "sys": None, "proc": None,
             "lib": None, "lib/firmware": None, "lib/firmware/regulatory.db": regdb,
             "modules": None, "init": init.read_bytes()}
     tree.update({f"modules/{name}.ko": data for name, data in modules.items()})
+    assert not (tree.keys() & extra.keys())
+    tree.update(extra)
     with tempfile.TemporaryDirectory() as td:
         ramdisk = Path(td) / "guest.gz"
         ramdisk.write_bytes(archive(tree))
@@ -85,7 +90,9 @@ def main(kernel, installed, init, probe):
             except AssertionError:
                 print(log[-7000:])
                 raise
-            print(cpu, "PASS two loads of both drivers, four synthetic peer bindings, all five mappings")
+            binds = 6 if "audio.order" in extra else 4
+            print(cpu, "PASS two rounds,", len(modules), "distinct modules,", binds,
+                  "synthetic peer bindings, all five mappings")
     print("No phone, SPI traffic, touch events, Android services or vendor firmware.")
 
 
