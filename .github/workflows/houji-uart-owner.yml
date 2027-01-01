@@ -2,7 +2,7 @@ name: 小米 14 / 7.3.6 对比 OS4 串口和内核蓝牙设备树
 on:
   push:
     branches: [port/houji-7.3-uart-owner]
-    paths: ['houji-7.3/dts/**', 'houji-7.3/ci/test-uart-*.py', 'houji-7.3-sde/native/test-drivers.py', 'houji-7.3-sde/native/test-phases.py', '.github/workflows/houji-uart-owner.yml']
+    paths: ['houji-7.3/dts/**', 'houji-7.3/ci/test-uart-*.py', 'houji-7.3/ci/test-ufs-path.py', 'houji-7.3/ci/rename-nodes.py', 'houji-7.3-sde/native/test-drivers.py', 'houji-7.3-sde/native/test-phases.py', '.github/workflows/houji-uart-owner.yml']
 permissions:
   contents: read
 jobs:
@@ -53,6 +53,11 @@ jobs:
             done
             mkdir "$RUNNER_TEMP/$pass"
             cp "$q/$b"{,-kgsl,-sde,-kgsl-sde,-sde-rgb,-kgsl-sde-rgb}.dtb "$RUNNER_TEMP/$pass/"
+            for source in "$RUNNER_TEMP/$pass/"*.dtb; do
+              # Reproduce the native-only naming step without altering the controls.
+              python3 -B houji-7.3/ci/rename-nodes.py "$source" "$RUNNER_TEMP/native.dtb" soc@0=soc usb@a600000=dwc3@a600000
+              python3 -B houji-7.3/ci/test-ufs-path.py "$RUNNER_TEMP/native.dtb"
+            done
           done
           for old in "$RUNNER_TEMP/before/"*.dtb; do
             echo "$(basename "$old")"
