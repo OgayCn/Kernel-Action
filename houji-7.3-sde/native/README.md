@@ -112,6 +112,14 @@ python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
 
 `test-binder.py` 在新的 ARM64 virt 客体用 `stats=global` 挂载 binderfs，在独立 tmpfs 的 /dev 下建立三条 Android 标准链接和当前内核的 DMA heap 设备节点。每次先分叉，再由子进程分配 1200 × 2670 的线性缓冲区。父进程只通过 Binder 收到文件描述符，核对 inode、关闭执行标志、每行首尾像素，再改写并关闭。子进程接收回复后核对同一缓冲区的变化。分别验证 binder、hwbinder 和 vndbinder。这只检查内核 IPC 与共享内存，未启动显示 HAL，也不涉及 GPU 渲染或物理屏幕。
 
+### 首次打开前的固件供应
+
+内核任务在归档完成后，单独编译同一份 Google 源码中的 `lib/test_firmware.c`。这个模块和测试程序只进入临时 QEMU 客体，产品配置保持 `CONFIG_TEST_FIRMWARE` 关闭。测试不需要原厂文件。
+
+`test-firmware.py` 创建只读压缩 EROFS，内含 85,364、78,588 和 12,088 字节的不同合成数据，覆盖 SQE、GMU 和 ZAP 的文件大小。客体先检查系统启用回退前的查找失败，再启用正常的 sysfs 回退。每次请求都要求收到内核的 firmware add 事件。参照 [Android 17 LoadFirmware](https://android.googlesource.com/platform/system/core/+/545d2487e38192a2ce25040897ced877cf6b4f53/init/firmware_handler.cpp#68)，一次 sendfile 写入 data 后提交。测试要求返回完整长度，随后从内核测试设备读回逐字节比对。在两次成功请求之间插入缺失文件，确认取消后没有残留数据、下一次仍能成功。
+
+这里仅验证内核的供给路径。能否收到真实 KGSL 请求，还要看原厂启动顺序、ueventd、挂载点、访问权限和 GPU 的实际绑定结果。
+
 ### 原厂挂载表的选择
 
 按 [Android 17 libfstab](https://android.googlesource.com/platform/system/fs/fs_mgr/+/157112fcbaa00b6e84c63146cfde249c56cd652c/libfstab/fstab.cpp) 的 `InRecovery()` 和 `GetFstabPath()` 检查两个恢复入口及所有优先于 `/first_stage_ramdisk/fstab.qcom` 的同名候选。[槽位处理](https://android.googlesource.com/platform/system/fs/fs_mgr/+/157112fcbaa00b6e84c63146cfde249c56cd652c/libfstab/slotselect.cpp) 会把非空后缀附到分区名上。本机仅接受 `_a` 或 `_b`，启动参数和 bootconfig 同时提供时必须一致。缺失、冲突、重复、数组或错误后缀均在存储准备前停止。测试不选择槽位，也不改写原厂挂载表。

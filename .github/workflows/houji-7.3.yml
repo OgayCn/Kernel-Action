@@ -110,6 +110,21 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: failure()
         with: { name: build-log, path: '${{ runner.temp }}/k/build.log', retention-days: 7, if-no-files-found: ignore }
+      - name: 在临时 ARM64 虚拟机验证固件回退和 EROFS 传输
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq qemu-system-arm erofs-utils gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          # Keep lib/test_firmware.c out of the product config and all artifacts.
+          T=$(mktemp -d)
+          K="$RUNNER_TEMP/k"
+          H=houji-7.3-sde/native
+          test "$(git hash-object "$K/lib/test_firmware.c")" = 7459bba65444d1d153667ab3fc447c375418e938
+          cp "$K/lib/test_firmware.c" "$T/"
+          printf '%s\n' 'obj-m := test_firmware.o' > "$T/Makefile"
+          make -s -C "$K" ARCH=arm64 LLVM=1 M="$T" modules
+          aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s \
+            "$H/test-firmware.c" -o "$T/client"
+          python3 -B "$H/test-firmware.py" --kernel out/Image --module "$T/test_firmware.ko" --client "$T/client"
   qemu:
     name: QEMU 启动（${{ matrix.cpu }}）
     needs: [kernel, initramfs]
