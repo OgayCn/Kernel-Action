@@ -14,6 +14,12 @@ import time
 
 HERE = Path(__file__).resolve().parent
 common = runpy.run_path(str(HERE / "test-handoff.py"))
+alternates = {
+    "legacy_recovery": "sbin/recovery", "recovery_binary": "system/bin/recovery",
+    "root_fstab": "fstab.qcom", "odm_fstab": "odm/etc/fstab.qcom",
+    "vendor_fstab": "vendor/etc/fstab.qcom", "system_fstab": "system/etc/fstab.qcom",
+    "early_system_fstab": "first_stage_ramdisk/system/etc/fstab.qcom",
+}
 cases = {
     "normal": "init", "foreign": "stopped", "old_attempt": "prior-attempt", "crash": "prior-dmesg",
     "binary": "prior-attempt", "old_unrelated": "init",
@@ -25,7 +31,11 @@ cases = {
     "multi_suffix": "prerequisites", "multi_force": "prerequisites", "bootloader": "init",
     "wrong_fb": "prompt-unavailable", "dummy_vt": "prompt-unavailable", "no_fbcon": "prompt-unavailable",
     "no_key": "prompt-unavailable", "two_keys": "prompt-unavailable", "late_prompt": "init",
-    "cmd_force": "prerequisites", "recovery_binary": "prerequisites",
+    "cmd_force": "prerequisites", **dict.fromkeys(alternates, "prerequisites"),
+    "slot_b": "init", "slot_cmd": "init", "slot_both": "init", "slot_conflict": "prerequisites",
+    "slot_absent": "prerequisites", "slot_invalid": "prerequisites", "slot_array": "prerequisites",
+    "slot_cmd_invalid": "prerequisites", "slot_cmd_repeat": "prerequisites",
+    "bad_alias": "prerequisites", "cmd_bad_alias": "prerequisites",
     "no_release": "no-request", "repeat": "no-request", "wrong_key": "no-request", "truncated": "no-request",
     "dropped": "no-request", "held": "no-request", "held_repress": "init", "idle": "no-request",
     "not_evdev": "no-request",
@@ -54,6 +64,10 @@ def add_bootconfig(rd, mode):
     config = "androidboot.hardware=qcom\nandroidboot.load_modules_parallel=true\n"
     if mode != "missing_device":
         config += "androidboot.boot_devices=soc/1d84000.ufshc\n"
+    config += "androidboot.bootdevice=" + ("other" if mode == "bad_alias" else "1d84000.ufshc") + "\n"
+    if mode not in ("slot_absent", "slot_cmd"):
+        slot = {"slot_b": "_b", "slot_invalid": "_x", "slot_array": "_a,_b"}.get(mode, "_a")
+        config += "androidboot.slot_suffix="+slot+"\n"
     if mode != "bootloader":
         config += "androidboot.force_normal_boot=0\n"
     if mode == "wrong_hardware":
@@ -147,8 +161,8 @@ def guest(binary, starter, volume, fixture, release, mode):
         blobs["fixtures/old/pmsg-ramoops-0"] = b"\x03\xff\x00\x0cHOUJI-NATIVE: attempt\n"
     if mode == "old_unrelated":
         blobs["fixtures/old/console-ramoops-0"] = b"\x00\xff unrelated\n"
-    if mode == "recovery_binary":
-        blobs["system/bin/recovery"] = "fixture"
+    if mode in alternates:
+        blobs[alternates[mode]] = "fixture"
     if mode == "crash":
         blobs["fixtures/old/dmesg-ramoops-0"] = "fixture"
     if mode == "bad_interpreter":
@@ -170,6 +184,10 @@ def run(args, mode, expected, binary, starter, release):
         rd = guest(binary, starter, args.volume.read_bytes(), args.test_volume.read_bytes(), release, mode)
         (path / "ramdisk").write_bytes(add_bootconfig(rd, mode))
         extra = {"cmd_charger": "androidboot.mode=charger", "cmd_force": "androidboot.force_normal_boot=1",
+                 "slot_cmd": "androidboot.slot_suffix=_b", "slot_both": "androidboot.slot_suffix=_a",
+                 "slot_conflict": "androidboot.slot_suffix=_b", "slot_cmd_invalid": "androidboot.slot_suffix=b",
+                 "slot_cmd_repeat": "androidboot.slot_suffix=_a androidboot.slot_suffix=_a",
+                 "cmd_bad_alias": "androidboot.bootdevice=other",
                  "cmd_other_device": "androidboot.boot_devices=soc/1d84001.ufshc",
                  "cmd_other_board": "androidboot.hardware=other",
                  "cmd_valid": "androidboot.mode=normal androidboot.fstab_suffix=qcom"}.get(mode, "")

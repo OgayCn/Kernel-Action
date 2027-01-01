@@ -98,7 +98,13 @@ python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
 
 使用 4 KiB 页和按完整 release 匹配的目录，对应 [first_stage_init.cpp](https://android.googlesource.com/platform/system/core/+/545d2487e38192a2ce25040897ced877cf6b4f53/init/first_stage_init.cpp) 的普通启动严格装载路径。联合回放先通过虚拟 UFS 和图形交接，再由接收程序调用装载器。十个单独的客体核对顺序、重复、传递依赖、文件缺失、索引缺失、空清单、过滤与路径错误。逐案检查库返回值、插入计数和 sysfs 实物。空清单可以成功返回且一件也没加载。
 
-此处没有运行完整 Android init、并行回退路径、厂商 modprobe 脚本或服务。测试只加载当次开源编译的 zsmalloc 和 zram。
+首阶段只加载当次编译的 zsmalloc 和 zram。另有三个无盘客体测试主板驱动。宿主端从组合树中筛选节点及所有父节点均启用的设备，按 OF 和三项总线别名选择候选模块，核实 ELF 名称、符号版本及硬依赖。客体保留 QEMU virt 设备树，在临时目录用 Android 17 的库装入 49 件模块，再交叉核对插入计数、`/proc/modules` 与每件模块的 `initstate`。单独按触觉控制器的 OF 别名请求时，应加载驱动和依赖共两件。移除别名后应失败且不加载任何模块。
+
+这批测试没有运行完整 Android init、并行回退路径、厂商脚本或服务。注册成功不能验证实体总线绑定、固件或硬件功能。候选目录只在测试内存盘里使用，不改变系统原有的模块目录。
+
+### 原厂挂载表的选择
+
+按 [Android 17 libfstab](https://android.googlesource.com/platform/system/fs/fs_mgr/+/157112fcbaa00b6e84c63146cfde249c56cd652c/libfstab/fstab.cpp) 的 `InRecovery()` 和 `GetFstabPath()` 检查两个恢复入口及所有优先于 `/first_stage_ramdisk/fstab.qcom` 的同名候选。[槽位处理](https://android.googlesource.com/platform/system/fs/fs_mgr/+/157112fcbaa00b6e84c63146cfde249c56cd652c/libfstab/slotselect.cpp) 会把非空后缀附到分区名上。本机仅接受 `_a` 或 `_b`，启动参数和 bootconfig 同时提供时必须一致。缺失、冲突、重复、数组或错误后缀均在存储准备前停止。测试不选择槽位，也不改写原厂挂载表。
 
 ```sh
 bash houji-7.3-sde/native/ci.sh in replay

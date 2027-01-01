@@ -68,33 +68,52 @@ board() {
 }
 
 android() {
-    local rel
+    local rel path
     rel=$(uname -r) || return 1
     case "$rel" in 7.3.6-android18-houji-*) ;; *) return 1;; esac
     [ -x /init ] && [ -f /init ] && [ ! -L /init ] &&
-        [ -s /first_stage_ramdisk/fstab.qcom ] &&
+        [ -f /first_stage_ramdisk/fstab.qcom ] && [ -s /first_stage_ramdisk/fstab.qcom ] &&
+        [ ! -L /first_stage_ramdisk ] && [ ! -L /first_stage_ramdisk/fstab.qcom ] &&
         [ -s "/lib/modules/$rel/modules.load" ] &&
         [ -s "/lib/modules/$rel/modules.dep" ] &&
         [ -s /houji/msm_drm.ko ] && [ -s /houji/msm_kgsl.ko ] &&
-        [ ! -e /system/bin/recovery ] && [ ! -L /system/bin/recovery ] &&
         [ -r /proc/bootconfig ] && [ -r /proc/cmdline ] || return 1
-    awk '{
-        for (i=1; i<=NF; i++) {
-            if ($i ~ /^androidboot.hardware=/ && $i!="androidboot.hardware=qcom") exit 1
-            if ($i ~ /^androidboot.boot_devices=/ && $i!="androidboot.boot_devices=soc/1d84000.ufshc") exit 1
-            if ($i ~ /^androidboot.mode=/ && $i!="androidboot.mode=normal") exit 1
-            if ($i ~ /^androidboot.force_normal_boot=/ && $i!="androidboot.force_normal_boot=0") exit 1
-            if ($i ~ /^androidboot.fstab_suffix=/ && $i!="androidboot.fstab_suffix=qcom") exit 1
-        }
-    }' /proc/cmdline || return 1
+    # Android 17 libfstab: InRecovery() and every qcom candidate preceding
+    # /first_stage_ramdisk/fstab.qcom in GetFstabPath().
+    for path in /system/bin/recovery /sbin/recovery /odm/etc/fstab.qcom /vendor/etc/fstab.qcom \
+                /system/etc/fstab.qcom /first_stage_ramdisk/system/etc/fstab.qcom /fstab.qcom; do
+        [ ! -e "$path" ] && [ ! -L "$path" ] || return 1
+    done
+    # Fifteen first-stage rows use slotselect. libfstab needs a non-empty
+    # suffix but will append arbitrary text. Do not infer a slot from defaults.
     awk '
+    FILENAME=="/proc/cmdline" {
+        for (i=1; i<=NF; i++) {
+            if ($i ~ /^androidboot[.]hardware=/ && $i!="androidboot.hardware=qcom") bad=1
+            if ($i ~ /^androidboot[.]boot_devices=/ && $i!="androidboot.boot_devices=soc/1d84000.ufshc") bad=1
+            if ($i ~ /^androidboot[.]bootdevice=/ && $i!="androidboot.bootdevice=1d84000.ufshc") bad=1
+            if ($i ~ /^androidboot[.]mode=/ && $i!="androidboot.mode=normal") bad=1
+            if ($i ~ /^androidboot[.]force_normal_boot=/ && $i!="androidboot.force_normal_boot=0") bad=1
+            if ($i ~ /^androidboot[.]fstab_suffix=/ && $i!="androidboot.fstab_suffix=qcom") bad=1
+            if ($i ~ /^androidboot[.]slot_suffix=/) {
+                if (++cmdslot>1 || $i !~ /^androidboot[.]slot_suffix=_[ab]$/) bad=1
+                cmdval=substr($i,length($i)-1)
+            }
+        }
+        next
+    }
+        $1=="androidboot.slot_suffix" {
+            if (++slot>1 || $2!="=" || NF!=3 || $3 !~ /^"_[ab]"$/) bad=1
+            if (cmdslot && cmdval!=substr($3,2,2)) bad=1
+        }
+        $1=="androidboot.bootdevice" {if (++aliasdev>1 || $2!="=" || $3!="\"1d84000.ufshc\"" || NF!=3) bad=1}
         $1=="androidboot.hardware" {hw++; if ($2!="=" || $3!="\"qcom\"" || NF!=3) bad=1}
         $1=="androidboot.fstab_suffix" {suffix++; if ($2!="=" || $3!="\"qcom\"" || NF!=3) bad=1}
         $1=="androidboot.boot_devices" {dev++; if ($2!="=" || $3!="\"soc/1d84000.ufshc\"" || NF!=3) bad=1}
         $1=="androidboot.mode" {mode++; if ($2!="=" || $3!="\"normal\"" || NF!=3) bad=1}
         $1=="androidboot.force_normal_boot" {force++; if ($2!="=" || $3!="\"0\"" || NF!=3) bad=1}
-        END {exit (bad || dev!=1 || hw!=1 || suffix>1 || mode>1 || force>1)}
-    ' /proc/bootconfig
+        END {exit (bad || !(slot || cmdslot) || dev!=1 || hw!=1 || suffix>1 || mode>1 || force>1)}
+    ' /proc/cmdline /proc/bootconfig
 }
 
 console_ready() {
