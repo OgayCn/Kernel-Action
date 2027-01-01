@@ -1,0 +1,111 @@
+name: 小米 14 / 7.3.6 NFC 厂商对象编译
+on:
+  push:
+    branches: [port/houji-7.3-nfc-owner]
+    paths: ['houji-7.3/**', '.github/workflows/houji-nfc-objects.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  objects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - name: 准备临时构建环境
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bison flex libssl-dev libelf-dev libdw-dev cmake ccache cpio kmod zstd
+          df -h "$RUNNER_TEMP"
+      - name: 获取源码与谷歌工具链
+        run: |
+          set -euo pipefail; source houji-7.3/PINS.env; T="$RUNNER_TEMP"
+          fetch() { # 目录 仓库 提交 子目录...
+            local d=$1 r=$2 c=$3; shift 3; git init -q "$d"
+            git -C "$d" remote add o "https://android.googlesource.com/platform/prebuilts/$r"
+            git -C "$d" config remote.o.promisor true; git -C "$d" config remote.o.partialclonefilter blob:none
+            git -C "$d" sparse-checkout set "$@"
+            git -C "$d" fetch -q --depth=1 --filter=blob:none o "$c"; git -C "$d" checkout -q FETCH_HEAD; }
+          bash houji-7.3/ci/source.sh "$T/k" & a=$!
+          fetch "$T/clang" clang/host/linux-x86 "$CLANG_COMMIT" "clang-$CLANG_VERSION" & b=$!
+          # 谷歌的 rustc 是 musl 版，加载不了链接到 glibc 的宏插件；改用同一源码提交的官方 glibc 版
+          (rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src -c rustfmt --no-self-update && rustup default "$RUST_VERSION") & c=$!
+          fetch "$T/ct" clang-tools "$CLANG_TOOLS_COMMIT" linux-x86 & d=$!
+          (git clone -q --depth=1 -b v1.31 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves "$T/dw" && cmake -S "$T/dw" -B "$T/dw/b" -DCMAKE_BUILD_TYPE=Release -D__LIB=lib >/dev/null && make -s -C "$T/dw/b" -j2 && sudo make -s -C "$T/dw/b" install && sudo ldconfig) & e=$!
+          for p in $a $b $c $d $e; do wait $p; done
+          C="$T/clang/clang-$CLANG_VERSION"
+          { echo "$C/bin"; echo "$T/ct/linux-x86/bin"; } >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=$C/lib" >> "$GITHUB_ENV"
+      - name: 生成并核对配置
+        run: |
+          set -euo pipefail; cd "$RUNNER_TEMP/k"; export ARCH=arm64 LLVM=1
+          clang --version | head -1; rustc --version; rustc --version | grep -q "$(. "$GITHUB_WORKSPACE/houji-7.3/PINS.env"; echo "$RUST_REVISION")"; bindgen --version; pahole --version
+          make -s gki_defconfig
+          scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/houji-7.3/houji.config" >/dev/null
+          make -s olddefconfig
+          make rustavailable
+          python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
+          grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
+          sha256sum .config
+          echo '52167e8a234909fdeef19221086996e58f17531fff3576fa0a4a3bed57df752e  .config' > "$RUNNER_TEMP/config.sha256"
+          sha256sum -c "$RUNNER_TEMP/config.sha256"
+      - name: 准备固定版本的厂商源码
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          sparse() {
+            local dir=$1 repo=$2 ref=$3
+            shift 3
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$repo"
+            git -C "$dir" config remote.origin.promisor true
+            git -C "$dir" config remote.origin.partialclonefilter blob:none
+            git -C "$dir" sparse-checkout set "$@"
+            git -C "$dir" fetch -q --depth=1 --no-tags --filter=blob:none origin "$ref"
+            git -C "$dir" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$ref"
+          }
+          sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/securemsm-kernel/include/linux xiaomi-modules/src/nfc/nxp-nci
+          sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi
+      - name: 读入同基线的内核导出表
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 53167636187
+          name: houji-kernel
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/reference
+      - name: 独立编译并核对两套对象依赖
+        run: |
+          set -euo pipefail
+          export ARCH=arm64 LLVM=1
+          T="$RUNNER_TEMP"
+          cd "$T"
+          echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  reference/Module.symvers' | sha256sum -c -
+          cmp k/.config reference/kernel.config
+          make -s -C k -j"$(nproc)" modules_prepare
+          # The public build uses IPC logging and the NXP I2C header.
+          # Also compile its optional hardware state query in a separate directory.
+          # Neither object is installed, uploaded or loaded.
+          for mode in reference-flags state-query; do
+            n="$T/$mode"
+            cp -r vendor/xiaomi-modules/src/nfc/nxp-nci "$n"
+            mkdir -p "$n/include/linux/pinctrl" "$n/include/soc/qcom"
+            cp soc/include/linux/pinctrl/qcom-pinctrl.h "$n/include/linux/pinctrl/"
+            cp soc/include/linux/{ipc_logging,qtee_shmbridge}.h "$n/include/linux/"
+            cp soc/include/soc/qcom/secure_buffer.h "$n/include/soc/qcom/"
+            cp vendor/techpacks-conn/src/securemsm-kernel/include/linux/{IClientEnv,smcinvoke,smcinvoke_object}.h "$n/include/linux/"
+            {
+              echo 'obj-m += houji_nfc_check.o'
+              echo 'houji_nfc_check-y := nfc/common.o nfc/common_nxp.o nfc/common_qcom.o nfc/ese_cold_reset.o nfc/i2c_drv.o'
+              echo 'ccflags-y += -I$(src)/include -I$(src)/include/linux -I$(src)/include/uapi/linux/nfc'
+              echo 'ccflags-y += -DCONFIG_IPC_LOGGING=1 -include $(src)/config/gki_nfc_conf.h'
+              if [ "$mode" = state-query ]; then
+                echo 'ccflags-y += -DNFC_SECURE_PERIPHERAL_ENABLED=1'
+              fi
+            } > "$n/Kbuild"
+            make -s -C k -j"$(nproc)" -k M="$n" houji_nfc_check.o
+            llvm-nm -u "$n/houji_nfc_check.o" | awk '{print $NF}' | LC_ALL=C sort -u > "$n/imports"
+          done
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/test-nfc-imports.py" "$T"
