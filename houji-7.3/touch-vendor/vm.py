@@ -93,7 +93,7 @@ def run_guests(kernel, init, probe, modules, extra):
                 print(log[-7000:])
                 raise
             print(cpu, "PASS two rounds,", len(modules), "distinct modules,", binds,
-                  "synthetic peer bindings, evdev ranges, service nodes, all five mappings")
+                  "synthetic peer bindings, N3 sysfs and evdev 263800000000003, service nodes, all five mappings")
     print("No phone, SPI traffic, touch events, Android services or vendor firmware.")
 
 

@@ -1,6 +1,6 @@
 file synaptics_tcm2/syna_tcm2.c
 base ebd1bdd54b39d5886ee429f057f106bb30a26844d6d092dd7758a2212c16946a
-result 45909e81e27cd4f8387dbee10c3e584916f54c8ac43a2458b14e36a93450de95
+result 748dec276b2002169f6160864232d05264d45d7b011d533fce2dca0153e874f2
 edit 41 0 1
 +#include <linux/spi/spi.h>
 edit 42 0 1
@@ -25,8 +25,6 @@ edit 238 4 3
 +			return retval;
 edit 458 1 1
 +	if ((tcm->pwr_state == LOW_PWR) && READ_ONCE(tcm->irq_wake)) {
-edit 533 1 1
-+				if (pre_overlap == fod_overlap && fod_overlap < U8_MAX)
 edit 588 0 2
 +	if (!input_dev)
 +		return -ENODEV;
@@ -713,7 +711,7 @@ edit 904 1 1
 end
 file xiaomi/xiaomi_touch_device.c
 base 699c1561e5d1c03ec6db79f977af4ea00d37ca5fec6d0213e5b5b18d5be65bcf
-result ad41bce1e223c3cf542d56131e1309b00db6b03c1f6d0cf724b88e254f92e1ba
+result 0d37d4f5e0f7c8d234c4bff127e5424c964d80e44075e5fe5dd24b56682968de
 edit 65 1 2
 +#include "houji-session.h"
 +static unsigned long finger_report_point_bitmap;
@@ -727,17 +725,38 @@ edit 98 1 1
 +void *houji_report_buffer(void)
 edit 100 1 1
 +	return report_point_mmap_base;
-edit 145 1 5
+edit 107 0 1
++	bool primary = touch_id == 0 && code == SYNA_PRI;
+edit 129 5 13
++	if (primary) {
++		/* Use the N3 input identity, while keeping the Xiaomi report buffer. */
++		input_dev->name = "synaptics_tcm_touch";
++		input_dev->phys = "synaptics_tcm/touch_input";
++		input_dev->id.vendor = 0;
++		input_dev->id.product = 1;
++		input_dev->id.version = 1;
++	} else {
++		input_dev->name = name[touch_id];
++		input_dev->phys = phys[touch_id];
++		input_dev->id.vendor = XIAOMI_TOUCH_VENDOR_ID;
++		input_dev->id.product = code;
++	}
+edit 145 3 14
++	/* INPUT_MT_DIRECT derives ABS_X/Y only from already configured axes. */
++	if (primary) {
++		input_set_abs_params(input_dev, ABS_MT_POSITION_X, 0, max_x, 0, 0);
++		input_set_abs_params(input_dev, ABS_MT_POSITION_Y, 0, max_y, 0, 0);
++	}
 +	ret = input_mt_init_slots(input_dev, MAX_TOUCH_ID, INPUT_MT_DIRECT);
 +	if (ret) {
 +		input_free_device(input_dev);
 +		return NULL;
 +	}
-edit 150 0 9
-+	if (code == SYNA_PRI) {
-+		input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, 0, U8_MAX, 0, 0);
-+		input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR, 0, U8_MAX, 0, 0);
++	if (!primary) {
++		input_set_abs_params(input_dev, ABS_MT_POSITION_X, 0, max_x, 0, 0);
++		input_set_abs_params(input_dev, ABS_MT_POSITION_Y, 0, max_y, 0, 0);
 +	}
+edit 150 0 5
 +	report_point_mmap_addr_init();
 +	if (!report_point_mmap_base) {
 +		input_free_device(input_dev);

@@ -6,6 +6,8 @@
 
 ## 检查方式
 
+[机主在正常系统上读到](https://github.com/OgayCn/Kernel-Action/issues/9#issuecomment-8280861991) synaptics_tcm_touch、0000/0001、properties 2、绝对轴位图 263800000000003 和精度 100。对主屏保留小米注册与共享区，在初始化触点槽前声明多点坐标，让 INPUT_MT_DIRECT 同步建立 ABS_X、ABS_Y。只声明 TOUCH_MAJOR、TOUCH_MINOR 两条接触轴，WIDTH_MAJOR、WIDTH_MINOR 未出现在机主的位图。物理路径、版本、坐标范围及槽数依据参考驱动及板级参数，未由这次采集确认。终端对 knock 路径的可见性不明，保留其生命周期测试。
+
 - manifest.json 记录 8 个小米平台源文件、11 个 TouchComm 源文件和编译选项。只读取参考树中的 C 文件和头文件。独立生成 Kbuild。
 - port.edits 只保存修改指令与新增行。每组用修改前后的 SHA-256 锁定文件。edit 的三个数依次为原文件行号（从 1 起）、移除行数、插入行数。保留没有改动的原始行，所有插入行以加号标记。源文件变化会中止构建。
 - houji-core.h 在子设备探测时核对供应设备、面板和引用，绑定顺序由设备链接管理。houji-platform.h 在平台初始化失败时逐项回收资源。

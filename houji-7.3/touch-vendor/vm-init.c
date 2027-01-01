@@ -77,28 +77,53 @@ static int bit_set(const unsigned char *bits, unsigned int bit)
 	return bits[bit / 8] & (1U << (bit % 8));
 }
 
-/* Query the actual evdev registration. Never consume or inject events. */
-static void input_caps(int fd)
+/* Repeat the static sysfs query used on the working N3. No event data. */
+static void input_field(const char *event, const char *field, const char *expected)
+{
+	char path[384], buf[64];
+	int n = snprintf(path, sizeof(path), "/sys/class/input/%s/device/%s", event, field);
+	CHECK(n > 0 && (size_t)n < sizeof(path));
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	CHECK(fd >= 0);
+	ssize_t size = read(fd, buf, sizeof(buf));
+	CHECK(!close(fd));
+	if (size != (ssize_t)strlen(expected) || memcmp(buf, expected, strlen(expected)))
+		fail(field, __LINE__);
+}
+
+/* Independently check ioctl results, including the ranges not exposed in sysfs. */
+static void input_caps(int fd, const char *event)
 {
 	static const struct { int axis, max; } ranges[] = {
+		{ABS_X, 119999}, {ABS_Y, 266999},
 		{ABS_MT_SLOT, 9},
 		{ABS_MT_POSITION_X, 119999}, {ABS_MT_POSITION_Y, 266999},
 		{ABS_MT_TOUCH_MAJOR, 255}, {ABS_MT_TOUCH_MINOR, 255},
-		{ABS_MT_WIDTH_MAJOR, 255}, {ABS_MT_WIDTH_MINOR, 255},
 	};
 	unsigned char axes[(ABS_CNT + 7) / 8] = {0};
 	unsigned char keys[(KEY_CNT + 7) / 8] = {0};
 	unsigned char props[(INPUT_PROP_CNT + 7) / 8] = {0};
+	unsigned long long mask = 0;
 	struct input_id id;
 
+	input_field(event, "name", "synaptics_tcm_touch\n");
+	input_field(event, "id/vendor", "0000\n");
+	input_field(event, "id/product", "0001\n");
+	input_field(event, "properties", "2\n");
+	input_field(event, "capabilities/abs", "263800000000003\n");
 	CHECK(!ioctl(fd, EVIOCGID, &id));
-	CHECK(id.vendor == 0x06c2 && id.product == 0x0040);
+	CHECK(id.vendor == 0 && id.product == 1);
 	CHECK(ioctl(fd, EVIOCGPROP(sizeof(props)), props) > 0);
 	CHECK(bit_set(props, INPUT_PROP_DIRECT));
 	CHECK(ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) > 0);
 	CHECK(bit_set(keys, BTN_TOUCH) && bit_set(keys, BTN_TOOL_FINGER));
 	CHECK(bit_set(keys, KEY_WAKEUP) && bit_set(keys, KEY_GOTO));
 	CHECK(ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(axes)), axes) > 0);
+	_Static_assert(ABS_CNT == 64, "expected 64 axis codes");
+	for (int i = 0; i < ABS_CNT; i++)
+		if (bit_set(axes, i))
+			mask |= 1ULL << i;
+	CHECK(mask == 0x0263800000000003ULL);
 	CHECK(bit_set(axes, ABS_MT_TRACKING_ID));
 	for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
 		struct input_absinfo a;
@@ -145,9 +170,10 @@ static void check_nodes(int present)
 		fd = openat(dirfd(dir), item->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 		CHECK(fd >= 0);
 		CHECK(ioctl(fd, EVIOCGNAME(sizeof(name)), name) > 0);
-		if (!strcmp(name, "Xiaomi_Touch_Input_0")) {
+		CHECK(strcmp(name, "Xiaomi_Touch_Input_0"));
+		if (!strcmp(name, "synaptics_tcm_touch")) {
 			CHECK(present && ++matches == 1);
-			input_caps(fd);
+			input_caps(fd, item->d_name);
 		}
 		CHECK(!close(fd));
 	}
