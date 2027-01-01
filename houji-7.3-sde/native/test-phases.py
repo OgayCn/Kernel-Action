@@ -27,11 +27,11 @@ SHARED = {"btbcm", "btqca", "hci_uart", "bluetooth", "nfc"}
 EARLY = {"zram", "zsmalloc"}
 
 
-def prepare(build, modules, dtb):
+def prepare(build, modules, dtb, *, tty=False):
     rel = (build/"release.txt").read_text().strip()
     root = modules/"lib/modules"/rel
     files = stage["modules"](build, root)
-    board, devices, _ = drivers["tree"](build, modules, dtb)
+    board, devices, _ = drivers["tree"](build, modules, dtb, tty=tty)
     config = set((build/"kernel.config").read_text().splitlines())
     if not {"CONFIG_RFKILL=y", "CONFIG_CRYPTO_LIB_ARC4=y", "CONFIG_TIPC_DIAG=m"} <= config:
         raise ValueError("review system driver configuration")
@@ -40,7 +40,8 @@ def prepare(build, modules, dtb):
     names = set(map(canonical, sys))
     if names != SYSTEM | {"gnss", "crc_ccitt"} or len(names) != len(sys) or len(sys) != 59:
         raise ValueError("review system hard dependencies")
-    if names & set(devices) != SHARED:
+    shared_names = {"nfc"} if tty else SHARED
+    if names & set(devices) != shared_names or not SHARED <= names:
         raise ValueError("review system/board split")
     base = "system_dlkm/lib/modules/"+rel
     for name in ("system_dlkm", "system_dlkm/lib", "system_dlkm/lib/modules", base):
@@ -57,7 +58,7 @@ def prepare(build, modules, dtb):
         files[base+"/"+path] = body
         if canonical(path) in EARLY and files["lib/modules/"+rel+"/"+Path(path).name] != body:
             raise ValueError("early module mismatch")
-        if canonical(path) in SHARED:
+        if canonical(path) in shared_names:
             leaf = Path(path).name
             if board.pop(vendor+"/"+leaf) != body:
                 raise ValueError("shared module mismatch")

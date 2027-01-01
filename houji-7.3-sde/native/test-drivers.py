@@ -42,12 +42,13 @@ def compatible(t):
     return result - {""}
 
 
-def select(active, aliases):
+def select(active, aliases, *, tty=False):
     matched = {(key, name) for key, name in aliases
                if key.startswith("of:N*T*C") and key[len("of:N*T*C"):] in active}
     found = {name for _, name in matched}
-    if found != OF:
-        raise ValueError(f"review N3 OF driver change: {sorted(found ^ OF)}")
+    expected = OF - {"hci_uart"} if tty else OF
+    if found != expected:
+        raise ValueError(f"review N3 OF driver change: {sorted(found ^ expected)}")
     for device, pair in BUS.items():
         if device not in active or pair not in aliases:
             raise ValueError("missing N3 bus endpoint or alias: "+device)
@@ -59,7 +60,7 @@ def canonical(path):
     return Path(path).stem.replace("-", "_")
 
 
-def tree(build, modules, dtb):
+def tree(build, modules, dtb, *, tty=False):
     rel = (build/"release.txt").read_text().strip()
     root = modules/"lib/modules"/rel
     deps = check["index"](root, full=True)
@@ -67,13 +68,16 @@ def tree(build, modules, dtb):
         raise ValueError("review new soft dependencies")
     aliases = [tuple(line.split()[1:]) for line in (root/"modules.alias").read_text().splitlines()
                if line.startswith("alias ")]
-    matches = select(compatible(read_tree(dtb)[0]), aliases)
+    if tty:
+        uart = runpy.run_path(str(here.parents[1]/"houji-7.3/ci/test-uart-map.py"))
+        uart["compare"]((build/"ci-only/native-rgb.dtb").read_bytes(), dtb.read_bytes())
+    matches = select(compatible(read_tree(dtb)[0]), aliases, tty=tty)
     roots = {name for key, name in matches}
     chosen = check["selected"](deps, roots)
     by_name = {canonical(path): path for path in chosen}
     if len(chosen) != len(by_name):
         raise ValueError("ambiguous module name")
-    if len(chosen) != 49:
+    if len(chosen) != (45 if tty else 49):
         raise ValueError("review N3 dependency count change")
     exports = {}
     for line in (build/"Module.symvers").read_bytes().splitlines():
@@ -106,7 +110,7 @@ def tree(build, modules, dtb):
     files[BASE+"/modules.alias"] = "".join(f"alias {k} {v}\n" for k,v in aliases if v in by_name).encode()
     files[BASE+"/modules.softdep"] = files[BASE+"/modules.blocklist"] = b""
     haptic = check["selected"](deps, ["qcom_hv_haptics"])
-    print(f"PASS N3 {len(OF)} OF drivers + {len(BUS)} bus matches, {len(chosen)} modules with dependencies")
+    print(f"PASS N3 {len(roots)-len(BUS)} OF drivers + {len(BUS)} bus matches, {len(chosen)} modules with dependencies")
     return files, sorted(by_name), sorted(map(canonical, haptic))
 
 

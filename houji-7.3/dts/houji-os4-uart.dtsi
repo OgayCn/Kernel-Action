@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Opt-in UART ownership test. Keep serial0, its pins, the WCN7850 PMU and
+ * both enable GPIOs intact. Power and codec clients are separate work.
+ */
+&uart14 {
+	bluetooth {
+		status = "disabled";
+	};
+};
