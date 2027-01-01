@@ -47,11 +47,13 @@ def main():
              "fixture-binder": joint["fragment"]["arm64_static"](args.client.read_bytes()),
              "dev": None, "dev/null": (1, 3), "dev/console": (5, 1), "sys": None, "proc": None}
     raw = common["archive"](files, executables=("init","bin/busybox","fixture-binder"))
-    markers = ["BINDER PASS /dev/binder /dev/dma_heap/qcom,system",
-               "BINDER PASS /dev/hwbinder /dev/dma_heap/qcom,system-uncached",
-               "BINDER PASS /dev/vndbinder /dev/dma_heap/qcom,display", "END_BINDER"]
-    joint["run"](args, "binderfs protocol 8 FD transfer and reply on three devices", raw, markers,
-                 entry="/init", observed_prefix="BINDER PASS ")
+    markers = []
+    for dev, heap in (("binder", "system"), ("hwbinder", "system-uncached"), ("vndbinder", "display")):
+        markers.append(f"BINDER NICE /dev/{dev} sync=3 reply=9 oneway=9 floor=11 restored=9")
+        markers.append(f"BINDER PASS /dev/{dev} /dev/dma_heap/qcom,{heap}")
+    markers.append("END_BINDER")
+    joint["run"](args, "binderfs FD transfer, sync, oneway, node priority and restore on three devices",
+                 raw, markers, entry="/init", observed_prefix="BINDER ")
 
 
 if __name__ == "__main__":

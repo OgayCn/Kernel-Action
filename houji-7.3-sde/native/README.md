@@ -112,6 +112,8 @@ python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
 
 `test-binder.py` 在新的 ARM64 virt 客体用 `stats=global` 挂载 binderfs，在独立 tmpfs 的 /dev 下建立三条 Android 标准链接和当前内核的 DMA heap 设备节点。每次先分叉，再由子进程分配 1200 × 2670 的线性缓冲区。父进程只通过 Binder 收到文件描述符，核对 inode、关闭执行标志、每行首尾像素，再改写并关闭。子进程接收回复后核对同一缓冲区的变化。分别验证 binder、hwbinder 和 vndbinder。这只检查内核 IPC 与共享内存，未启动显示 HAL，也不涉及 GPU 渲染或物理屏幕。
 
+同一对进程还在普通调度策略下实测 nice。接收进程默认值为 9，节点设为 11。发送者以 3 同步调用时，接收线程切到 3，回复后恢复到 9。单向事务保持接收进程默认值 9。发送者改用 14 同步调用时，节点下限使接收线程采用 11，回复后再次恢复到 9。管道隔开三次事务，逐项检查接收时和回复后的实际值。未使用实时优先级，也未装入小米的调度扩展。这里验证的是普通 Binder 的行为，不能据此推断厂商异步加速策略。
+
 ### 首次打开前的固件供应
 
 内核任务在归档完成后，单独编译同一份 Google 源码中的 `lib/test_firmware.c`。这个模块和测试程序只进入临时 QEMU 客体，产品配置保持 `CONFIG_TEST_FIRMWARE` 关闭。测试不需要原厂文件。

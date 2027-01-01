@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -112,6 +113,19 @@ struct message {
 	uint64_t inode;
 };
 
+// Normal scheduling only. Distinct values separate the synchronous caller,
+// the receiving process default and a lower-priority node floor.
+enum { CLIENT_NICE = 3, SERVER_NICE = 9, NODE_NICE = 11, SLOW_NICE = 14 };
+
+static void priority_is(int expected)
+{
+	errno = 0;
+	int actual = getpriority(PRIO_PROCESS, 0);
+	if (actual != expected)
+		fprintf(stderr, "nice=%d expected=%d\n", actual, expected);
+	TEST(!errno && actual == expected);
+}
+
 static void producer(const char *path, const char *heap, int start)
 {
 	void *map;
@@ -123,6 +137,8 @@ static void producer(const char *path, const char *heap, int start)
 
 	alarm(12);
 	TEST(read(start, &ready, 1) == 1 && ready == 'Y');
+	TEST(setpriority(PRIO_PROCESS, 0, CLIENT_NICE) == 0);
+	priority_is(CLIENT_NICE);
 	int binder = endpoint(path, &map);
 	int allocator = open(heap, O_RDONLY | O_CLOEXEC);
 	TEST(allocator >= 0 && ioctl(allocator, DMA_HEAP_IOCTL_ALLOC, &a) == 0);
@@ -143,6 +159,27 @@ static void producer(const char *path, const char *heap, int start)
 	command(binder, BC_FREE_BUFFER, &reply.data.ptr.buffer, sizeof(reply.data.ptr.buffer));
 	pattern(a.fd, 0xabc000, 0);
 	TEST(close(a.fd) == 0);
+	priority_is(CLIENT_NICE);
+	// The receiver checks that BC_REPLY restored its nice before we proceed.
+	TEST(read(start, &ready, 1) == 1 && ready == 'A');
+	send = (struct binder_transaction_data) {
+		.target.handle = 0, .code = 43, .flags = TF_ONE_WAY,
+		.data_size = sizeof(result), .data.ptr.buffer = (uintptr_t)&result,
+	};
+	command(binder, BC_TRANSACTION, &send, sizeof(send));
+	TEST(read(start, &ready, 1) == 1 && ready == 'S');
+	TEST(setpriority(PRIO_PROCESS, 0, SLOW_NICE) == 0);
+	priority_is(SLOW_NICE);
+	send.code = 44;
+	send.flags = 0;
+	command(binder, BC_TRANSACTION, &send, sizeof(send));
+	reply = receive(binder, map, BR_REPLY);
+	TEST(reply.data_size == sizeof(result) && !reply.offsets_size);
+	memcpy(&result, (void *)reply.data.ptr.buffer, sizeof(result));
+	TEST(result == 45);
+	command(binder, BC_FREE_BUFFER, &reply.data.ptr.buffer, sizeof(reply.data.ptr.buffer));
+	priority_is(SLOW_NICE);
+	close(start);
 	TEST(munmap(map, MAP_LEN) == 0 && close(binder) == 0);
 	_exit(0);
 }
@@ -153,7 +190,7 @@ static void transfer(const char *path, const char *heap)
 	void *map;
 	struct stat st;
 	struct flat_binder_object manager = {
-		.hdr.type = BINDER_TYPE_BINDER, .flags = FLAT_BINDER_FLAG_ACCEPTS_FDS,
+		.hdr.type = BINDER_TYPE_BINDER, .flags = FLAT_BINDER_FLAG_ACCEPTS_FDS | NODE_NICE,
 	};
 
 	TEST(pipe2(pipefd, O_CLOEXEC) == 0);
@@ -165,16 +202,18 @@ static void transfer(const char *path, const char *heap)
 	}
 	alarm(15);
 	close(pipefd[0]);
+	TEST(setpriority(PRIO_PROCESS, 0, SERVER_NICE) == 0);
+	priority_is(SERVER_NICE);
 	int binder = endpoint(path, &map);
 	TEST(ioctl(binder, BINDER_SET_CONTEXT_MGR_EXT, &manager) == 0);
 	command(binder, BC_ENTER_LOOPER, NULL, 0);
 	TEST(write(pipefd[1], "Y", 1) == 1);
-	close(pipefd[1]);
 	struct binder_transaction_data req = receive(binder, map, BR_TRANSACTION);
 	struct message msg;
 	binder_size_t offset;
 
 	TEST(req.code == 41 && req.sender_pid == pid);
+	priority_is(CLIENT_NICE);
 	TEST(req.data_size == sizeof(msg) && req.offsets_size == sizeof(offset));
 	memcpy(&offset, (void *)req.data.ptr.offsets, sizeof(offset));
 	memcpy(&msg, (void *)req.data.ptr.buffer, sizeof(msg));
@@ -191,9 +230,27 @@ static void transfer(const char *path, const char *heap)
 		.data_size = sizeof(ack), .data.ptr.buffer = (uintptr_t)&ack,
 	};
 	command(binder, BC_REPLY, &reply, sizeof(reply));
+	priority_is(SERVER_NICE);
+	for (uint32_t code = 43; code <= 44; code++) {
+		int async = code == 43;
+		TEST(write(pipefd[1], async ? "A" : "S", 1) == 1);
+		req = receive(binder, map, BR_TRANSACTION);
+		TEST(req.code == code && !!(req.flags & TF_ONE_WAY) == async);
+		TEST(req.data_size == sizeof(ack) && !req.offsets_size);
+		TEST(!memcmp(&ack, (void *)req.data.ptr.buffer, sizeof(ack)));
+		priority_is(async ? SERVER_NICE : NODE_NICE);
+		command(binder, BC_FREE_BUFFER, &req.data.ptr.buffer, sizeof(req.data.ptr.buffer));
+		if (!async) {
+			ack = 45;
+			command(binder, BC_REPLY, &reply, sizeof(reply));
+			priority_is(SERVER_NICE);
+		}
+	}
+	close(pipefd[1]);
 	TEST(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	TEST(munmap(map, MAP_LEN) == 0 && close(binder) == 0);
 	alarm(0);
+	printf("BINDER NICE %s sync=3 reply=9 oneway=9 floor=11 restored=9\n", path);
 	printf("BINDER PASS %s %s\n", path, heap);
 	fflush(stdout);
 }

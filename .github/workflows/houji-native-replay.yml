@@ -22,7 +22,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 53084502949
+          run-id: 53088180519
           pattern: 'houji-{kernel,initramfs}'
           merge-multiple: true
           path: in
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 53084502949
+          run-id: 53088180519
           pattern: 'houji-{kernel,initramfs}'
           merge-multiple: true
           path: in
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 53084502949
+          run-id: 53088180519
           pattern: 'houji-{kernel,initramfs}'
           merge-multiple: true
           path: in
