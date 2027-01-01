@@ -162,6 +162,13 @@
 arch_timer: &{/timer} {
 };
 
+/* Dynamic, reusable display CMA pool. The bootloader display dump below
+ * is a different, fixed reservation.
+ */
+&reserved_memory {
+	#include "houji-display-pool.dtsi"
+};
+
 /* Static reserved regions from the pinned Houji stock firmware. */
 &reserved_memory {
 	hwfence_shbuf: hwfence-shbuf@ff100000 {

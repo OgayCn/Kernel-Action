@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: BSD-3-Clause
+houji-display {
+	compatible = "shared-dma-pool";
+	reusable;
+	size = <0 0x0a400000>;
+	alignment = <0 0x00400000>;
+	alloc-ranges = <0 0 0 0xffffffff>;
+};

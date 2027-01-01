@@ -172,7 +172,7 @@ def joint(args, files, mode):
 
 
 def run(args, name, rd, expected, *, hold=False, entry="/houji/start", disk=None, observed_prefix=None,
-        missing=None):
+        missing=None, display_pool=False):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         (path / "rd").write_bytes(rd)
@@ -181,6 +181,15 @@ def run(args, name, rd, expected, *, hold=False, entry="/houji/start", disk=None
                "-nic", "none", "-serial", "stdio", "-no-reboot", "-accel", "tcg", "-machine", "virt,gic-version=3",
                "-cpu", "max", "-smp", "2", "-m", "2G", "-kernel", args.kernel.resolve(), "-initrd", "rd",
                "-append", "console=ttyAMA0 rdinit=" + entry + " panic=-1 bootconfig loglevel=3"]
+        if display_pool:
+            if disk:
+                raise ValueError("separate storage and display fixtures")
+            prepare = runpy.run_path(str(HERE.parents[1]/"houji-7.3/ci/display-pool.py"))["prepare"]
+            dump = cmd[:cmd.index("-kernel")]
+            dump[dump.index("-machine") + 1] += ",dumpdtb=virt.dtb"
+            subprocess.run(dump, cwd=tmp, check=True, timeout=20, stdin=subprocess.DEVNULL)
+            prepare(path/"virt.dtb", path/"pool.dtb")
+            cmd.extend(["-dtb", "pool.dtb"])
         if disk:
             image = path / "disk"
             storage["disk"](image, disk)

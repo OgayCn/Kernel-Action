@@ -4,6 +4,7 @@ set -uo pipefail
 img=$1; rd=$2; cpu=$3; log=$4
 # 只给通用 QEMU 的临时副本附加 DMA 测试程序，避免带入任何真机包。
 heap_test=0
+dt=()
 if [[ ${rd##*/} == initramfs.cpio.gz ]]; then
   here=$(cd "$(dirname "$0")" && pwd) || exit 1
   w=$(mktemp -d) || exit 1
@@ -21,10 +22,13 @@ if [[ ${rd##*/} == initramfs.cpio.gz ]]; then
   cp "$rd" "$w/guest.gz" || exit 1
   (cd "$w" && printf '%s\n' qemu-dma-heap vkms.ko qemu-kms qemu-atomic lib/firmware lib/firmware/regulatory.db | cpio -o -H newc -R 0:0 --quiet | gzip -9n) >> "$w/guest.gz" || exit 1
   rd="$w/guest.gz"; heap_test=1
+  qemu-system-aarch64 -M "virt,gic-version=3,dumpdtb=$w/virt.dtb" -cpu "$cpu" -smp 4 -m 3G -nographic -no-reboot -nic none || exit 1
+  python3 -B "$here/display-pool.py" "$w/virt.dtb" "$w/pool.dtb" || exit 1
+  dt=(-dtb "$w/pool.dtb")
 fi
 rc=0
 timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu "$cpu" -smp 4 -m 3G -nographic -no-reboot -nic none \
-  -kernel "$img" -initrd "$rd" -append 'console=ttyAMA0 rdinit=/init panic=-1' > "$log" 2>&1 </dev/null || rc=$?
+  "${dt[@]}" -kernel "$img" -initrd "$rd" -append 'console=ttyAMA0 rdinit=/init panic=-1' > "$log" 2>&1 </dev/null || rc=$?
 tail -60 "$log"
 if (( rc )) || ! grep -Fq 'reboot: Power down' "$log"; then
   echo "::error::$cpu QEMU 未正常关机（退出码 $rc）"; exit 1
@@ -42,6 +46,7 @@ if (( heap_test )); then
       { echo "::error::$cpu DMA heap qcom,$name"; exit 1; }
   done
   grep -q 'HOUJI-INIT: DMA buffers ok' "$log" || exit 1
+  grep -q 'DMA-TEST: 164 MiB display CMA allocation and release verified' "$log" || exit 1
   if grep -Eq 'KMS-TEST: .*(FAILED|TIMEOUT)' "$log"; then echo "::error::$cpu VKMS"; exit 1; fi
   python3 -B "$here/check-vkms.py" "$log" || exit 1
 fi

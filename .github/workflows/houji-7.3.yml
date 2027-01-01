@@ -157,7 +157,7 @@ jobs:
     strategy: { fail-fast: false, matrix: { cpu: [cortex-a76, max] } }
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm kmod cpio zstd wireless-regdb
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm kmod cpio zstd wireless-regdb device-tree-compiler
       - uses: actions/download-artifact@v4
         with: { pattern: 'houji-*', merge-multiple: true, path: in }
       - run: bash houji-7.3/ci/modules.sh in/modules.tar.zst in/initramfs.cpio.gz

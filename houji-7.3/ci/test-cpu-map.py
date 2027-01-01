@@ -57,7 +57,15 @@ if __name__ == "__main__":
         assert len(sys.argv) >= 3
         for arg in sys.argv[2:]:
             path = Path(arg)
-            partition(parse(path.read_bytes())[0], SIZES)
+            tree = parse(path.read_bytes())[0]
+            partition(tree, SIZES)
+            pool = tree[b"/reserved-memory/houji-display"]
+            assert pool[b"compatible"] == b"shared-dma-pool\0" and pool[b"reusable"] == b""
+            assert pool[b"size"] == (164 << 20).to_bytes(8, "big")
+            assert pool[b"alignment"] == (4 << 20).to_bytes(8, "big")
+            assert pool[b"alloc-ranges"] == (2**32 - 1).to_bytes(16, "big")
+            assert not {b"linux,cma-default", b"no-map", b"reg", b"status"} & pool.keys()
+            print(path.name, "PASS reusable display CMA 164 MiB below 4 GiB")
             print(path.name, "PASS 2+3+2+1 and 0/3/1/2 frequency domains")
     else:
         assert len(sys.argv) == 3

@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -82,6 +83,19 @@ static void rows(int fd, size_t len, uint32_t tag, int write_pixels)
 	}
 }
 
+static unsigned long pages(const char *name)
+{
+	char file[160];
+	unsigned long n;
+
+	snprintf(file, sizeof(file), "/sys/kernel/mm/cma/houji-display/%s", name);
+	FILE *f = fopen(file, "r");
+	check(f != NULL, file);
+	check(fscanf(f, "%lu", &n) == 1, name);
+	check(!fclose(f), "close counter");
+	return n;
+}
+
 int main(void)
 {
 	static const char *const paths[] = {
@@ -93,12 +107,24 @@ int main(void)
 	long page = sysconf(_SC_PAGESIZE);
 	check(page > 0, "page size");
 	size_t len = (SIZE + page - 1) / page * page;
+	const unsigned long total = (164UL << 20) / page;
+	check(page == 4096 && pages("total_pages") == total, "CMA size");
+	check(access("/dev/dma_heap/default_cma_region", F_OK) && errno == ENOENT,
+	      "unexpected default CMA export");
+	check(access("/dev/dma_heap/houji-display", F_OK) && errno == ENOENT,
+	      "unexpected second heap");
 
 	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		unsigned long used = !strcmp(paths[i], "/dev/dma_heap/qcom,display") ? 2 * len / page : 0;
+		unsigned long allocated = pages("alloc_pages_success");
+		unsigned long released = pages("release_pages_success");
+		check(pages("available_pages") == total, "CMA initial state");
 		int heap = open(paths[i], O_RDONLY | O_CLOEXEC);
 		check(heap >= 0, paths[i]);
 		int front = allocate(heap, len);
 		int back = allocate(heap, len);
+		check(pages("available_pages") == total - used, "CMA current usage");
+		check(pages("alloc_pages_success") == allocated + used, "CMA allocations");
 		check(close(heap) == 0, "close heap");
 		rows(front, len, 0x550000, 1);
 		rows(back, len, 0xaa0000, 1);
@@ -106,7 +132,12 @@ int main(void)
 		check(close(front) == 0, "close front");
 		rows(back, len, 0xaa0000, 0);
 		check(close(back) == 0, "close back");
+		for (int j = 0; j < 100 && pages("release_pages_success") != released + used; j++)
+			usleep(10000);
+		check(pages("release_pages_success") == released + used &&
+		      pages("available_pages") == total, "CMA release");
 		printf("DMA-TEST: %s two %zu-byte buffers ok\n", paths[i], len);
 	}
+	puts("DMA-TEST: 164 MiB display CMA allocation and release verified");
 	return 0;
 }

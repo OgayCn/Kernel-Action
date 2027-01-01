@@ -53,7 +53,7 @@ def main():
         markers.append(f"BINDER PASS /dev/{dev} /dev/dma_heap/qcom,{heap}")
     markers.append("END_BINDER")
     joint["run"](args, "binderfs FD transfer, sync, oneway, node priority and restore on three devices",
-                 raw, markers, entry="/init", observed_prefix="BINDER ")
+                 raw, markers, entry="/init", observed_prefix="BINDER ", display_pool=True)
 
 
 if __name__ == "__main__":
