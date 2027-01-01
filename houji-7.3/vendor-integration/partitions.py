@@ -19,6 +19,7 @@ TRANSPORT = {"virtio_pci", "virtio_blk"}
 # Upstream board drivers whose roles do not duplicate the vendor audio set.
 BOARD = set("""fastrpc hci_uart nxp_nci_i2c qcom_battmgr pci_pwrctrl_pwrseq coresight_funnel
                qcom_hv_haptics qcom_q6v5_pas ath12k_wifi7""".split())
+BUS = {"bam_dma", "slimbus", "slim_qcom_ngd_ctrl"}
 
 
 def resolve(roots, deps):
@@ -94,7 +95,7 @@ def main(kernel, installed, init, audio_dir, touch_dir):
     assert len(audio) == 35 and len(touch) == 2 and "qcom_common" in audio
     assert BOARD <= (PHASE["drivers"]["OF"] | {n for _, n in PHASE["drivers"]["BUS"].values()})
     assert not (audio & touch or (audio | touch) & BOARD)
-    roots = BOARD | audio | touch
+    roots = BOARD | audio | touch | BUS
     sys = resolve(SYSTEM, deps)
     disk = resolve(TRANSPORT, deps)
     vendor = resolve(roots, deps)

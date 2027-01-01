@@ -1,7 +1,7 @@
-name: 小米 14 / 7.3.6 音频和触摸联合验证
+name: 小米 14 / 7.3.6 SLIMbus 与音频触摸联合验证
 on:
   push:
-    branches: [port/houji-7.3-vendor-ci]
+    branches: [port/houji-7.3-slimbus]
     paths: ['houji-7.3/**', '.github/workflows/houji-vendor-ci.yml']
 permissions:
   contents: read
@@ -55,6 +55,13 @@ jobs:
           sha256sum .config
           echo '52167e8a234909fdeef19221086996e58f17531fff3576fa0a4a3bed57df752e  .config' > "$RUNNER_TEMP/config.sha256"
           sha256sum -c "$RUNNER_TEMP/config.sha256"
+          H="$GITHUB_WORKSPACE/houji-7.3/vendor-integration"
+          cp .config "$RUNNER_TEMP/baseline.config"
+          scripts/kconfig/merge_config.sh -m .config "$H/slimbus.config" >/dev/null
+          make -s olddefconfig
+          python3 -B "$H/check-slimbus.py" config "$RUNNER_TEMP/baseline.config" .config
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
+          sha256sum .config | tee "$RUNNER_TEMP/config.sha256"
       - name: 准备固定版本的厂商源码
         run: |
           set -euo pipefail
@@ -121,8 +128,7 @@ jobs:
             grep -nE 'error:|error\[|undefined|\*\*\*' build.log | head -80; exit 1; }
           grep -E 'warning:' build.log | sort -u | head -40 || true
           grep -w houji_swr_set_wake Module.symvers
-          grep -vw houji_swr_set_wake Module.symvers > other.symvers
-          echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  other.symvers' | sha256sum -c -
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/vendor-integration/check-slimbus.py" symbols Module.symvers
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-cert-list.py" .
       - uses: actions/cache/save@v5
         if: steps.kernel.outcome == 'success'

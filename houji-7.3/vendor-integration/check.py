@@ -67,7 +67,9 @@ def main(kernel, installed, init, audio_dir, touch_dir, client):
     meta = json.loads((BASE / "audio-vendor/sources.json").read_text())
     audio = AUDIO["collect"](meta, root)
     touch = TOUCH["collect"](root)
-    assert len(paths) == 269 + 34 + 2 + 1
+    assert len(paths) == 269 + 34 + 2 + 1 + 3
+    assert {"bam_dma", "slimbus", "slim_qcom_ngd_ctrl"} <= paths.keys()
+    assert "slimbus" in closure["slim_qcom_ngd_ctrl"]
     assert not (set(audio) & set(touch) or (set(audio) | set(touch)) & BOOT)
     base = {key: (root / paths[key]).read_bytes() for key in sorted(BOOT)}
     combined = base | audio | touch

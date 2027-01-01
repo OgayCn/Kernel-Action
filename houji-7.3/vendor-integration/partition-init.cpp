@@ -118,6 +118,11 @@ int main() {
     string path = read_file("/use-alias") == "yes" ? "/vendor/lib/modules" : "/vendor_dlkm/lib/modules";
     batch(path, true);
     verify("board");
+    ENSURE(!access("/sys/bus/slimbus", F_OK));
+    ENSURE(!access("/sys/bus/platform/drivers/bam-dma-engine", F_OK));
+    ENSURE(!access("/sys/bus/platform/drivers/qcom,slim-ngd", F_OK));
+    ENSURE(!access("/sys/bus/platform/drivers/qcom,slim-ngd-ctrl", F_OK));
+    ENSURE(access("/dev/btfmslim", F_OK) == -1 && errno == ENOENT);
     ENSURE(!access("/sys/bus/rpmsg/drivers/qcom,fastrpc", F_OK));
     ENSURE(!access("/sys/bus/rpmsg/drivers/houji-gpr", F_OK));
     ENSURE(!access("/sys/bus/i2c/drivers/houji-cs35l41", F_OK));
