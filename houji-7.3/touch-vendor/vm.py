@@ -55,7 +55,8 @@ def verify(log, combined=False):
     assert re.findall(r"HOUJI-VM: (.+)", log) == ["round 1 complete", "round 2 complete", "PASS"]
     expected = 3 if combined else 2
     assert re.findall(r"HOUJI-CAPS: (.+)", log) == [
-        f"round {n} verified {expected} bindings {expected} removals" for n in (1, 2)]
+        f"round {n} verified {expected} bindings {expected} removals {expected} groups of 21"
+        for n in (1, 2)]
     lookup = [f"{m} loaded zsmalloc and zram" for m in ("automatic", "explicit")] if combined else []
     assert re.findall(r"HOUJI-LOOKUP: (.+)", log) == lookup
     assert "reboot: Power down" in log and "Linux version 7.3.6-android18-houji" in log
@@ -101,7 +102,8 @@ def run_guests(kernel, init, probe, modules, extra):
                 print(log[-7000:])
                 raise
             print(cpu, "PASS two rounds,", len(modules), "distinct modules,", binds,
-                  "synthetic peer bindings, N3 sysfs and evdev 263800000000003, service nodes, all five mappings")
+                  "synthetic peer bindings, N3 sysfs and evdev 263800000000003,",
+                  "21 attributes at 0664 per binding, stale sysfs fd, all five mappings")
     print("No phone, SPI traffic, touch events, Android services or vendor firmware.")
 
 

@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -72,7 +73,8 @@ static void module(const char *name, int load)
 }
 
 #ifndef GUEST_LOADER_TEST
-static unsigned int bound_checks, removal_checks;
+#define ATTR_ROOT "/sys/class/touch/touch_dev"
+static unsigned int bound_checks, removal_checks, group_checks;
 
 /* Keep successful runs under the default /dev/kmsg burst limit. */
 static void report_checks(int round)
@@ -84,9 +86,10 @@ static void report_checks(int round)
 #endif
 
 	CHECK(bound_checks == expected && removal_checks == expected);
-	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals\n",
-		      round, bound_checks, removal_checks) > 0);
-	bound_checks = removal_checks = 0;
+	CHECK(group_checks == expected);
+	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals %u groups of 21\n",
+		      round, bound_checks, removal_checks, group_checks) > 0);
+	bound_checks = removal_checks = group_checks = 0;
 }
 
 static int bit_set(const unsigned char *bits, unsigned int bit)
@@ -151,19 +154,50 @@ static void input_caps(int fd, const char *event)
 	}
 }
 
+static void check_attributes(int present)
+{
+	/* First 16 match the stock N3 attribute group. The public source adds five.
+	 * Check metadata before Android init could change modes. Do not invoke callbacks.
+	 */
+	static const char *const names[] = {
+		"fod_press_status", "fod_test", "panel_vendor", "panel_color",
+		"panel_display", "touch_vendor", "touch_doze_analysis", "touch_ic_buffer",
+		"resolution_factor", "abnormal_event", "enable_touch_raw", "palm_sensor",
+		"touch_thp_ic_cmd_data", "touch_thp_ic_cmd", "touch_finger_status", "touch_log_level",
+		"fod_longpress_gesture_enabled", "gesture_single_tap_enabled", "gesture_single_tap_state",
+		"gesture_double_tap_enabled", "gesture_double_tap_state",
+	};
+	struct stat st;
+	int dir;
+
+	_Static_assert(sizeof(names) / sizeof(names[0]) == 21, "unexpected touch ABI");
+	if (!present) {
+		CHECK(lstat(ATTR_ROOT, &st) == -1 && errno == ENOENT);
+		CHECK(lstat("/sys/class/touch", &st) == -1 && errno == ENOENT);
+		return;
+	}
+	dir = open(ATTR_ROOT, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	CHECK(dir >= 0);
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		for (size_t j = 0; j < i; j++)
+			CHECK(strcmp(names[i], names[j]));
+		if (fstatat(dir, names[i], &st, AT_SYMLINK_NOFOLLOW) ||
+		    !S_ISREG(st.st_mode) || (st.st_mode & 07777) != 0664)
+			fail(names[i], __LINE__);
+	}
+	CHECK(!close(dir));
+	group_checks++;
+}
+
 static void check_nodes(int present)
 {
 	static const char *const paths[] = {
 		TOUCH, KNOCK, "/proc/tp_fw_version", "/proc/tp_lockdown_info",
-		"/sys/class/touch/touch_dev/resolution_factor",
-		"/sys/class/touch/touch_dev/abnormal_event",
-		"/sys/class/touch/touch_dev/touch_finger_status",
-		"/sys/class/touch/touch_dev/touch_thp_ic_cmd_data",
-		"/sys/class/touch/touch_dev/palm_sensor",
 	};
 	int matches = 0;
 	DIR *dir;
 
+	check_attributes(present);
 	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
 		presence(paths[i], present);
 	dir = opendir("/dev/input");
@@ -219,7 +253,7 @@ static void check_status(void)
 }
 
 struct view {
-	int touch, knock, watcher;
+	int touch, knock, watcher, resolution;
 	unsigned char *page[5];
 };
 
@@ -232,6 +266,9 @@ static void acquire(struct view *v, int mark)
 
 	check_nodes(1);
 	check_status();
+	/* Leave this descriptor unread so seq_file has no cached bytes. */
+	v->resolution = open(ATTR_ROOT "/resolution_factor", O_RDONLY | O_CLOEXEC);
+	CHECK(v->resolution >= 0);
 	v->touch = open(TOUCH, O_RDWR);
 	v->knock = open(KNOCK, O_RDWR);
 	CHECK(v->touch >= 0 && v->knock >= 0);
@@ -294,6 +331,11 @@ static void stale(int fd)
 
 static void release_view(struct view *v, int mark)
 {
+	char c;
+
+	/* For the first view the same pathname already belongs to the new peer. */
+	CHECK(read(v->resolution, &c, 1) == -1 && errno == ENODEV);
+	CHECK(!close(v->resolution));
 	stale(v->touch);
 	stale(v->knock);
 	CHECK(!close(v->touch) && !close(v->knock));

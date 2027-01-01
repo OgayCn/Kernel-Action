@@ -1,7 +1,7 @@
 name: 小米 14 / 7.3.6 音频和触摸联合验证
 on:
   push:
-    branches: [port/houji-7.3-vendor-ci]
+    branches: [port/houji-7.3-vendor-ci, port/houji-7.3-touch-cma]
     paths: ['houji-7.3/**', '.github/workflows/houji-vendor-ci.yml']
 permissions:
   contents: read
@@ -53,7 +53,8 @@ jobs:
           python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
           grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
           sha256sum .config
-          echo '52167e8a234909fdeef19221086996e58f17531fff3576fa0a4a3bed57df752e  .config' > "$RUNNER_TEMP/config.sha256"
+          source "$GITHUB_WORKSPACE/houji-7.3/ci/vendor.env"
+          echo "$VENDOR_CONFIG_SHA256  .config" > "$RUNNER_TEMP/config.sha256"
           sha256sum -c "$RUNNER_TEMP/config.sha256"
       - name: 准备固定版本的厂商源码
         run: |
@@ -122,7 +123,8 @@ jobs:
           grep -E 'warning:' build.log | sort -u | head -40 || true
           grep -w houji_swr_set_wake Module.symvers
           grep -vw houji_swr_set_wake Module.symvers > other.symvers
-          echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  other.symvers' | sha256sum -c -
+          source "$GITHUB_WORKSPACE/houji-7.3/ci/vendor.env"
+          echo "$VENDOR_SYMVERS_SHA256  other.symvers" | sha256sum -c -
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-cert-list.py" .
       - uses: actions/cache/save@v5
         if: steps.kernel.outcome == 'success'

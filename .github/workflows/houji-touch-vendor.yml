@@ -53,7 +53,8 @@ jobs:
           python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
           grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
           sha256sum .config
-          echo '52167e8a234909fdeef19221086996e58f17531fff3576fa0a4a3bed57df752e  .config' > "$RUNNER_TEMP/config.sha256"
+          source "$GITHUB_WORKSPACE/houji-7.3/ci/vendor.env"
+          echo "$VENDOR_CONFIG_SHA256  .config" > "$RUNNER_TEMP/config.sha256"
           sha256sum -c "$RUNNER_TEMP/config.sha256"
       - name: 核对 N3 帧格式、面板及平台驱动的失败路径
         run: |
@@ -100,7 +101,8 @@ jobs:
           make -j"$(nproc)" -k CC="ccache clang" Image modules > build.log 2>&1 || {
             grep -nE 'error:|error\[|undefined|\*\*\*' build.log | head -80; exit 1; }
           grep -E 'warning:' build.log | sort -u | head -40 || true
-          echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  Module.symvers' | sha256sum -c -
+          source "$GITHUB_WORKSPACE/houji-7.3/ci/vendor.env"
+          echo "$VENDOR_SYMVERS_SHA256  Module.symvers" | sha256sum -c -
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-cert-list.py" .
       - uses: actions/cache/save@v5
         if: steps.kernel.outcome == 'success'
