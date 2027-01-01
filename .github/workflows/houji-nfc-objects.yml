@@ -49,7 +49,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
           grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
           sha256sum .config
-          echo '52167e8a234909fdeef19221086996e58f17531fff3576fa0a4a3bed57df752e  .config' > "$RUNNER_TEMP/config.sha256"
+          echo 'eae840b54c8677bf5fa982818822f25338183d2f0450ba9a6a17fd66819750bb  .config' > "$RUNNER_TEMP/config.sha256"
           sha256sum -c "$RUNNER_TEMP/config.sha256"
       - name: 准备固定版本的厂商源码
         run: |
@@ -72,7 +72,7 @@ jobs:
       - name: 读入同基线的内核导出表
         uses: actions/download-artifact@v4
         with:
-          run-id: 53167636187
+          run-id: 53174347730
           name: houji-kernel
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/reference
@@ -82,7 +82,7 @@ jobs:
           export ARCH=arm64 LLVM=1
           T="$RUNNER_TEMP"
           cd "$T"
-          echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  reference/Module.symvers' | sha256sum -c -
+          echo '959448c8011542a0dabec4652315f03a35977a243731226259e79d14b2adb22a  reference/Module.symvers' | sha256sum -c -
           cmp k/.config reference/kernel.config
           make -s -C k -j"$(nproc)" modules_prepare
           cmp k/include/config/kernel.release reference/release.txt
