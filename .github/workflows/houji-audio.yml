@@ -1,0 +1,37 @@
+name: 小米 14 / AudioReach 离线核验
+on:
+  push:
+    branches: [port/houji-7.3-audio-check]
+    paths: ['houji-7.3/audio/**', 'houji-7.3/PINS.env', '.github/workflows/houji-audio.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - name: 从固定版本的图和宏生成两份拓扑并逐字节比较
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq m4 libatopology-dev zstd
+          bash houji-7.3/audio/build.sh fixture
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53102307725
+          name: houji-kernel
+          path: in
+      - name: 核对 7.3.6 模块、板级设备树和 ALSA 图
+        run: |
+          mkdir modules
+          tar --zstd -xf in/modules.tar.zst -C modules
+          python3 -B houji-7.3/audio/check.py in modules fixture
+      - uses: actions/upload-artifact@v6
+        with:
+          name: houji-audio-ci
+          path: fixture
+          retention-days: 14
+          if-no-files-found: error
