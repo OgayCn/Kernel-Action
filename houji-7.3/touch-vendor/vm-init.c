@@ -159,8 +159,12 @@ static const size_t sizes[] = {10, 25, 45, 1, 1};
 static void check_status(void)
 {
 	char text[4] = {0};
-	int fd = open("/sys/class/touch/touch_dev/enable_touch_raw", O_RDWR);
+	int fd = open("/sys/class/touch/touch_dev/resolution_factor", O_RDONLY);
 
+	CHECK(fd >= 0);
+	CHECK(read(fd, text, sizeof(text)) == 3 && !memcmp(text, "100", 3));
+	CHECK(!close(fd));
+	fd = open("/sys/class/touch/touch_dev/enable_touch_raw", O_RDWR);
 	CHECK(fd >= 0);
 	CHECK(read(fd, text, sizeof(text)) == 2 && !memcmp(text, "0\n", 2));
 	CHECK(!lseek(fd, 0, SEEK_SET) && write(fd, "1", 1) == -1 && errno == EIO);
@@ -179,6 +183,7 @@ static void acquire(struct view *v, int mark)
 {
 	static const char enable[] = "enable_input_timeline1";
 	unsigned char param[214];
+	unsigned short geometry[4];
 	int flags = PROT_READ | PROT_WRITE;
 
 	check_nodes(1);
@@ -188,6 +193,9 @@ static void acquire(struct view *v, int mark)
 	CHECK(v->touch >= 0 && v->knock >= 0);
 	CHECK(!ioctl(v->touch, SELECT, 0UL));
 	CHECK(!ioctl(v->touch, _IOR('T', 1, unsigned char[214]), param));
+	memcpy(geometry, param, sizeof(geometry));
+	CHECK(geometry[0] == 1200 && geometry[1] == 2670);
+	CHECK(geometry[2] == 17 && geometry[3] == 38 && param[8] == 100);
 	CHECK(param[9] == 1 && param[10] == 10 && param[11] == 5 && param[12] == 5);
 	CHECK(!memcmp(param + 13, "VM-QUEUE", 8));
 	CHECK(write(v->touch, enable, sizeof(enable)-1) == (ssize_t)sizeof(enable)-1);

@@ -311,7 +311,7 @@ edit 643 31 0
 end
 file synaptics_tcm2/syna_xiaomi_driver.c
 base 7bd6af87a974052cbf323128816ef54d4de86288bd4e88d26fadf82c55aa3a40
-result 99718792fd2996b5e2fdcb85f6f341449da648e1e529175ba7b6f27ddbc6fd88
+result 1f6d1ae8a2addf3f360c45fa0fd5960d268b982c1bdfe1c59f4e07b3374b2f3f
 edit 2 1 0
 edit 7 0 1
 +#include "houji-frame.h"
@@ -361,6 +361,11 @@ edit 535 1 8
 +	ret = tcm ? houji_report_select(tcm, en) : -ENODEV;
 +	mutex_unlock(&houji_route_lock);
 +	return ret;
+edit 675 0 4
++	/* Check full-width DT values before any scaling or ABI narrowing. */
++	if (houji_n3_geometry(&xiaomi_bdata))
++		return -EINVAL;
++
 edit 702 1 5
 +	retval = of_property_read_u32(np, "synaptics,config-array-size", &value);
 +	if (!retval && (value != 1 || of_get_child_count(np) != value))
@@ -461,6 +466,17 @@ result 7de30fd293049acbf3bbe27ac11395c1d10f777ec743d0ad2fb7e820ce60db15
 edit 61 1 1
 +	char thp_frame_buf[];
 end
+file synaptics_tcm2/tcm/synaptics_touchcom_func_base.c
+base 2698fd8910d2a06e757416b0ae6094c2fe3adce38941c5fa7db15c727ab1d904
+result 2f695b9a6cef72bd80e41240b43a3549d277a4eb42cac0d54b7411a8dc531063
+edit 43 0 1
++#include "houji-app-info.h"
+edit 1138 0 4
++	retval = houji_check_app_info(tcm_dev->resp_buf.buf, resp_data_len,
++				      tcm_dev->resp_buf.buf_size);
++	if (retval < 0)
++		goto exit;
+end
 file xiaomi/xiaomi_touch.h
 base 7b2655b6c138ff2f3373860ae0590b0ca02c928bd2755e65fdc6ecdcec4a6deb
 result 1b10b30876a7ca7396c51367c84d779a95843f765258427cd75456eefa074797
@@ -485,7 +501,7 @@ edit 354 1 1
 end
 file xiaomi/xiaomi_touch_core.c
 base b8a763206046bd212dacf90562f84b3acd7cb0596d9ac3339d5413f4fd9a73c4
-result 27579c99c43d0d4bd2dc1907ec64314795f6347fce8ce3add99a959565a0b5e2
+result 3648366ad2e5d20f9bb6da5ad6c21b3e1c48bb948f51b31680e2197b22cc35e8
 edit 11 3 0
 edit 19 0 3
 +#include "houji-session.h"
@@ -503,9 +519,9 @@ edit 239 5 4
 +		(atomic_read(&xiaomi_touch_data->frame_data_buf_index) + 1) %
 +		xiaomi_touch_data->frame_data_buf_size);
 edit 280 1 1
-+ * temperature change of the mobile phone in the range of 25ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ ~ 53ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢. It can be obtained through
++ * temperature change of the mobile phone in the range of 25ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ ~ 53ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢. It can be obtained through
 edit 284 1 1
-+ * And VIRTUAL-SENSOR cannot guarantee the detection accuracy below 25ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢.
++ * And VIRTUAL-SENSOR cannot guarantee the detection accuracy below 25ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢.
 edit 290 1 1
 +	int last_temp = 1000;
 edit 302 1 3
@@ -516,10 +532,12 @@ edit 325 1 3
 +			wait_event_interruptible_timeout(xiaomi_touch_data->temp_detect_wait_queue,
 +				kthread_should_stop() || !atomic_read(&xiaomi_touch_data->temp_detect_ready),
 +				msecs_to_jiffies(temp_n * 1000));
-edit 360 0 7
+edit 360 0 9
 +	int ret = -ENOMEM;
 +
 +	if (touch_id != 0 || !hardware_param || !hardware_operation ||
++	    hardware_param->x_resolution != 1200 || hardware_param->y_resolution != 2670 ||
++	    hardware_param->super_resolution_factor != 100 ||
 +	    hardware_param->frame_data_page_size != 1 || hardware_param->frame_data_buf_size != 10 ||
 +	    hardware_param->raw_data_page_size != 5 || hardware_param->raw_data_buf_size != 5 ||
 +	    hardware_param->rx_num != 17 || hardware_param->tx_num != 38)

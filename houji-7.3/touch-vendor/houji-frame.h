@@ -11,6 +11,17 @@
 #define HOUJI_N3_BYTES 1564U
 #define HOUJI_N3_PREFIX 24U
 
+static int houji_n3_geometry(const xiaomi_bdata_t *b)
+{
+	if (b->max_x != 1200 || b->max_y != 2670 || b->super_resolution_factor != 100 ||
+	    b->rx_num != 17 || b->tx_num != 38 ||
+	    b->special_rx_num != b->rx_num || b->special_tx_num != b->tx_num ||
+	    b->frame_data_page_size != 1 || b->frame_data_buf_size != 10 ||
+	    b->raw_data_page_size != 5 || b->raw_data_buf_size != 5)
+		return -EINVAL;
+	return 0;
+}
+
 static int houji_n3_check(const u8 *p, unsigned int length, unsigned int received,
 			  unsigned int slot)
 {

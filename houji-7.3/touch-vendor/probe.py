@@ -26,7 +26,9 @@ def patch(out):
     seen = set()
     for label in edits:
         key, name = label.split()
-        assert key == "file" and name not in seen and re.fullmatch(r"(xiaomi|synaptics_tcm2)/\w+\.[ch]", name)
+        assert key == "file" and name not in seen
+        assert (name == "synaptics_tcm2/tcm/synaptics_touchcom_func_base.c" or
+                re.fullmatch(r"(xiaomi|synaptics_tcm2)/\w+\.[ch]", name))
         seen.add(name)
         path = out / name
         base = path.read_bytes()
@@ -50,7 +52,7 @@ def patch(out):
         data = "".join(rows + original[pos:]).encode()
         assert result == "result " + sha(data), name
         path.write_bytes(data)
-    assert len(seen) == 15
+    assert len(seen) == 16
 
 
 def stage(repo, out):
@@ -72,7 +74,8 @@ def stage(repo, out):
     patch(out)
     for header in ("houji-panel.h", "houji-core.h", "houji-platform.h", "houji-frame.h",
                    "houji-power.h", "houji-spi.h", "houji-io.h", "houji-connect.h",
-                   "houji-report.h", "houji-panel-id.h", "houji-session.h", "houji-wake.h"):
+                   "houji-report.h", "houji-panel-id.h", "houji-session.h", "houji-wake.h",
+                   "houji-app-info.h"):
         shutil.copyfile(HERE / header, out / header)
     lines = ["ccflags-y += -I$(src) -I$(src)/xiaomi -I$(src)/synaptics_tcm2 -I$(src)/synaptics_tcm2/tcm"]
     common = set(meta["options"][CORE])
@@ -91,7 +94,7 @@ def stage(repo, out):
         for s in sources:
             assert re.fullmatch(r"[\w/]+\.c", s) and (out / s).is_file()
     (out / "Kbuild").write_text("\n".join(lines) + "\n")
-    print("PASS 15 source pairs, 19 inputs, 2 modules")
+    print("PASS 16 source pairs, 19 inputs, 2 modules")
 
 
 def verify(k, out):
