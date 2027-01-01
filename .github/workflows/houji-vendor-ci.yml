@@ -78,7 +78,7 @@ jobs:
             git -C "$dir" checkout -q --detach FETCH_HEAD
             test "$(git -C "$dir" rev-parse HEAD)" = "$ref"
           }
-          sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/audio-kernel techpacks-mm/src/mm-drivers/msm_ext_display xiaomi-modules/src/touch
+          sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/audio-kernel techpacks-conn/src/bt-kernel techpacks-mm/src/mm-drivers/msm_ext_display xiaomi-modules/src/touch
           sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi
           H="$GITHUB_WORKSPACE/houji-7.3/audio-vendor"
           for change in asoc exports wake amp common events machine gpr spf lpi bus prm display; do
@@ -87,6 +87,12 @@ jobs:
           git -C "$T/vendor" diff --check
           git -C "$T/k" apply --whitespace=error "$H/houji-tlmm.patch"
           export HOSTCC='gcc -fsanitize=undefined -fno-sanitize-recover=all'
+          N="$GITHUB_WORKSPACE/houji-7.3/vendor-integration"
+          git -C "$T/k" apply --whitespace=error "$N/stream-stop.patch"
+          git -C "$T/vendor" apply --whitespace=error "$N/bt-stream.patch"
+          git -C "$T/k" diff --check -- drivers/slimbus include/linux/slimbus.h
+          git -C "$T/vendor" diff --check -- techpacks-conn/src/bt-kernel
+          python3 -B "$N/test-stream-stop.py" "$T/k" "$T/vendor"
           python3 -B "$H/test-socinfo.py" "$T/k" "$T/vendor"
           python3 -B "$H/test-wake.py" "$T/k"
           for test in amp events gpr spf prm register; do
@@ -107,6 +113,22 @@ jobs:
           set -euo pipefail
           T="$RUNNER_TEMP"
           make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
+          # Compile the real codec objects, but defer linking and loading until
+          # the hardware power provider has been ported. No placeholder exports.
+          src="$T/vendor/techpacks-conn/src/bt-kernel"
+          mkdir "$T/bt"
+          cp "$src"/slimbus/{btfm_slim,btfm_slim_slave,btfm_slim_codec}.c "$T/bt/"
+          cp "$src"/slimbus/{btfm_slim,btfm_slim_slave}.h "$src/include/btpower.h" "$T/bt/"
+          {
+            echo 'obj-m += bt_fm_slim.o'
+            echo 'bt_fm_slim-y := btfm_slim.o btfm_slim_slave.o btfm_slim_codec.o'
+            echo 'ccflags-y += -DCONFIG_BTFM_SLIM=1 -DCONFIG_BTFM_CODEC=1 -DCONFIG_MSM_BT_POWER=1'
+          } > "$T/bt/Kbuild"
+          make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" M="$T/bt" btfm_slim.o btfm_slim_slave.o btfm_slim_codec.o
+          llvm-nm -u "$T/bt/btfm_slim.o" > "$T/bt-imports"
+          for symbol in slim_stream_free slim_stream_unprepare_disconnect_port btpower_register_slimdev btpower_get_chipset_version; do
+            grep -w "$symbol" "$T/bt-imports"
+          done
           python3 -B houji-7.3/audio-vendor/probe.py "$T/k" "$T/vendor" "$T/soc" "$T/preflight"
           H="$GITHUB_WORKSPACE/houji-7.3/touch-vendor"
           python3 -B "$H/probe.py" prepare "$T/k" "$T/vendor" "$T/touch"

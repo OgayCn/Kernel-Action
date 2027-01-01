@@ -38,7 +38,8 @@ def symbols(src):
     assert hashlib.sha256(b"".join(baseline)).hexdigest() == BASE
     required = set(b"__slim_driver_register slim_driver_unregister slim_get_logical_addr slim_readb "
                    b"slim_stream_allocate slim_stream_prepare slim_stream_enable slim_stream_disable "
-                   b"slim_stream_unprepare slim_stream_free slim_writeb".split())
+                   b"slim_stream_unprepare slim_stream_free slim_writeb "
+                   b"slim_stream_unprepare_disconnect_port".split())
     assert required <= added, required - added
     print("PASS prior export digest unchanged;", len(added), "additional transport exports")
 
