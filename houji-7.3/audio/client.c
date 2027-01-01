@@ -24,8 +24,11 @@ static void syswrite(const char *file)
 	close(fd);
 }
 
-static void check_pcm(void)
+static void check_pcm(int kmsg)
 {
+	static const char expected[] =
+		"00-00: MultiMedia1 Playback (*) :  : playback 1\n"
+		"00-02: MultiMedia3 Capture (*) :  : capture 1\n";
 	char data[4096];
 	int fd;
 	ssize_t n;
@@ -38,7 +41,13 @@ static void check_pcm(void)
 			CHECK(n >= 0);
 			data[n] = 0;
 			if (strstr(data, "MultiMedia1 Playback") && strstr(data, "MultiMedia3 Capture")) {
-				dprintf(1, "%sAUDIO_PCM registered\n", data);
+				CHECK(n == sizeof(expected) - 1 && !memcmp(data, expected, n));
+				/* Keep userspace and driver records on the same printk queue. */
+				char *split = strchr(data, '\n');
+				*split++ = 0;
+				CHECK(dprintf(kmsg, "<5>CI_PCM %s\n", data) > 0);
+				CHECK(dprintf(kmsg, "<5>CI_PCM %s", split) > 0);
+				CHECK(dprintf(kmsg, "<5>AUDIO_PCM registered\n") > 0);
 				return;
 			}
 		}
@@ -62,18 +71,21 @@ int main(void)
 	CHECK(fd >= 0 && read(fd, model, sizeof(model)) == sizeof("linux,dummy-virt"));
 	CHECK(!strcmp(model, "linux,dummy-virt"));
 	close(fd);
+	int kmsg = open("/dev/kmsg", O_WRONLY);
+	CHECK(kmsg >= 0);
 	for (size_t i = 0; i < sizeof(modules) / sizeof(*modules); ++i) {
 		dprintf(1, "loading %s\n", modules[i]);
 		fd = open(modules[i], O_RDONLY);
 		CHECK(fd >= 0 && !syscall(SYS_finit_module, fd, "", 0));
 		close(fd);
 	}
-	check_pcm();
+	check_pcm(kmsg);
 	syswrite("/sys/bus/platform/drivers/houji-ci/unbind");
 	syswrite("/sys/bus/platform/drivers/houji-ci/bind");
-	check_pcm();
+	check_pcm(kmsg);
 	syswrite("/sys/bus/platform/drivers/houji-ci/unbind");
-	dprintf(1, "AUDIO_OK\n");
+	CHECK(dprintf(kmsg, "<5>AUDIO_OK\n") > 0);
+	close(kmsg);
 	reboot(RB_POWER_OFF);
 	return 1;
 }

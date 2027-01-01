@@ -16,16 +16,16 @@ verify = runpy.run_path(str(HERE.parent / "ci/check-modules.py"))["verify"]
 
 
 def validate(log):
-    # printk and the userspace console have independent queues. Preserve
-    # ordering within each, including both teardown events and both PCMs.
+    # All records now use printk. Check both sequences independently as
+    # card publication can race with the first read of /proc/asound/pcm.
     kernel = ["CI_GRAPH graphs=4 subgraphs=4 containers=4 modules=15",
               "CI_GRAPH card instantiated=1", "CI_GRAPH removed"]
     user = ["AUDIO_PCM registered"] * 2 + ["AUDIO_OK"]
     pcm = ["00-00: MultiMedia1 Playback (*) :  : playback 1",
            "00-02: MultiMedia3 Capture (*) :  : capture 1"]
     if (re.findall(r"CI_GRAPH .*", log) != kernel * 2 or
-            re.findall(r"^AUDIO_.*", log, re.M) != user or
-            re.findall(r"^\d+-\d+: .*", log, re.M) != pcm * 2 or
+            re.findall(r"\bAUDIO_(?:PCM|OK|FAIL).*", log) != user or
+            re.findall(r"\bCI_PCM (.*)", log) != pcm * 2 or
             "reboot: Power down" not in log or
             re.search(r"Kernel panic|WARNING:|BUG:|Oops:|Unknown symbol|AUDIO_FAIL|"
                       r"ASoC:.*(?:fail|error|not found)|not a valid token|not yet supported|"
@@ -39,7 +39,7 @@ def run(build, modules, firmware, tests):
     exports = {name: int(crc, 16) for crc, name, *_ in
                (row.split() for row in (build / "Module.symvers").read_bytes().splitlines())}
     files = {"init": fragment["arm64_static"]((tests / "client").read_bytes()),
-             "dev": None, "dev/console": (5, 1), "sys": None, "proc": None,
+             "dev": None, "dev/console": (5, 1), "dev/kmsg": (1, 11), "sys": None, "proc": None,
              "lib": None, "lib/firmware": None, "lib/firmware/qcom": None,
              "lib/firmware/qcom/houji": None,
              "lib/firmware/" + check["GRAPH"]: (firmware / check["GRAPH"]).read_bytes()}
@@ -63,7 +63,8 @@ def run(build, modules, firmware, tests):
                             "-initrd", rd, "-append", "console=ttyAMA0 rdinit=/init panic=-1 loglevel=7"],
                       cwd=tmp, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=60)
         log = proc.stdout.decode(errors="replace").replace("\r", "")
-        lines = [x for x in log.splitlines() if re.search(r"CI_GRAPH|AUDIO_|MultiMedia|ASoC:|audio-test", x)]
+        lines = [x for x in log.splitlines() if re.search(
+            r"CI_GRAPH|AUDIO_|MultiMedia|ASoC:|audio-test|WARNING:|BUG:|Oops:|module verification", x)]
         print(*lines, sep="\n")
         if proc.returncode:
             raise RuntimeError(log[-4000:])
