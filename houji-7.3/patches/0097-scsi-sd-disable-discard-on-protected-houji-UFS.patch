@@ -1,0 +1,58 @@
+Subject: [PATCH] scsi: sd: do not advertise discard on protected houji UFS
+
+The bring-up host rejects UNMAP and WRITE SAME even in the volatile
+overlay. Advertising discard until the first illegal request exposes
+filesystems to failed background trims. Report disabled provisioning
+at probe and on revalidation, and reject unsupported mode changes.
+
+Leave the command filter intact. Do not change other SCSI hosts, or
+normal UFS configurations without the bring-up guard.
+
+diff --git a/drivers/scsi/sd.c b/drivers/scsi/sd.c
+--- a/drivers/scsi/sd.c
++++ b/drivers/scsi/sd.c
+@@ -152,6 +152,13 @@
+ 	mutex_unlock(&sd_mutex_lock);
+ }
+ 
++/* Neither read-only bring-up nor the volatile overlay implements UNMAP. */
++static bool sd_houji_protected_ufs(struct scsi_device *sdp)
++{
++	return IS_ENABLED(CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT) &&
++		!strcmp(sdp->host->hostt->proc_name ?: "", "ufshcd");
++}
++
+ static void sd_disable_discard(struct scsi_disk *sdkp)
+ {
+ 	sdkp->provisioning_mode = SD_LBP_DISABLE;
+@@ -163,6 +170,10 @@
+ {
+ 	unsigned int logical_block_size = sdkp->device->sector_size;
+ 	unsigned int max_blocks = 0;
++
++	/* Apply this on initial discovery and every capacity revalidation. */
++	if (sd_houji_protected_ufs(sdkp->device))
++		mode = SD_LBP_DISABLE;
+ 
+ 	lim->discard_alignment = sdkp->unmap_alignment * logical_block_size;
+ 	lim->discard_granularity = max(sdkp->physical_block_size,
+@@ -595,6 +606,8 @@
+ 	mode = sysfs_match_string(lbp_mode, buf);
+ 	if (mode < 0)
+ 		return -EINVAL;
++	if (sd_houji_protected_ufs(sdp) && mode != SD_LBP_DISABLE)
++		return -EOPNOTSUPP;
+ 
+ 	lim = queue_limits_start_update(sdkp->disk->queue);
+ 	sd_config_discard(sdkp, &lim, mode);
+@@ -3062,9 +3075,7 @@
+ 	int old_wp = sdkp->write_prot;
+ 
+ 	/* The UFS host rejects writes; let file systems see that up front. */
+-	if (IS_ENABLED(CONFIG_SCSI_UFS_HOUJI_WRITE_PROTECT) &&
+-	    !strcmp(sdp->host->hostt->proc_name ?: "", "ufshcd") &&
+-	    ufs_houji_disks_read_only()) {
++	if (sd_houji_protected_ufs(sdp) && ufs_houji_disks_read_only()) {
+ 		sdkp->write_prot = 1;
+ 		set_disk_ro(sdkp->disk, 1);
+ 		return;

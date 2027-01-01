@@ -7,6 +7,21 @@ stop() { echo "WP-TEST: $1"; poweroff -f; }
 grep -q 'linux,dummy-virt' /sys/firmware/devicetree/base/compatible || stop "not QEMU virt, refusing"
 i=0; while [ ! -b /dev/sda ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
 grep -q QEMU /sys/block/sda/device/vendor || stop "not a QEMU disk, refusing"
+provision=/sys/class/scsi_disk/0:0:0:0/provisioning_mode
+no_discard() {
+    [ "$(cat "$provision")" = disabled ] &&
+    [ "$(cat /sys/block/sda/queue/discard_max_hw_bytes)" = 0 ] &&
+    [ "$(cat /sys/block/sda/queue/discard_max_bytes)" = 0 ]
+}
+no_discard || stop "unexpected discard capability"
+echo disabled >"$provision" || stop "cannot select disabled mode"
+for mode in full unmap writesame_16 writesame_10 writesame_zero; do
+    if echo "$mode" 2>/dev/null >"$provision"; then stop "unexpected provisioning mode $mode"; fi
+    no_discard || stop "discard mode changed"
+done
+echo 1 >/sys/block/sda/device/rescan || stop "rescan failed"
+no_discard || stop "discard after rescan"
+echo "WP-TEST: discard disabled before IO and after rescan"
 P=/sys/module/ufshcd_core/parameters
 if [ "$(cat $P/houji_overlay)" = Y ]; then
     /bin/busybox mkdir -p /tmp /mnt; mount -t tmpfs tmpfs /tmp

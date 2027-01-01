@@ -12,8 +12,8 @@ boot() { # 模式 内核参数 必须出现的检查项...
     -device ufs,id=ufs0,serial=citest -drive file="$w/disk",format=raw,if=none,id=d0 -device ufs-lu,drive=d0,bus=ufs0,lun=0 \
     -kernel "$img" -initrd "$w/rd.gz" -append "console=ttyAMA0 rdinit=/init panic=-1 $args" > "$log" 2>&1 </dev/null || true
   grep -E 'WP-TEST|wptest|ufs: |overlay' "$log" || { tail -40 "$log"; exit 1; }
-  for want in "$@" done; do grep -q "WP-TEST: $want" "$log" || { echo "::error::$mode 缺少: $want"; exit 1; }; done
-  if grep -nE 'Kernel panic|Oops|BUG:|WARNING: |CFI failure|I/O error' "$log"; then echo "::error::$mode 出现内核错误"; exit 1; fi
+  for want in "$@" 'discard disabled before IO and after rescan' done; do grep -q "WP-TEST: $want" "$log" || { echo "::error::$mode 缺少: $want"; exit 1; }; done
+  if grep -nE 'Kernel panic|Oops|BUG:|WARNING: |CFI failure|I/O error|critical target error|Issue discard.*failed' "$log"; then echo "::error::$mode 出现内核错误"; exit 1; fi
   [ "$(sha256sum < "$w/disk")" = "$before" ] || { echo "::error::$mode 测试磁盘被改变"; exit 1; }
   echo "$mode: 测试磁盘内容完全未变"
 }
