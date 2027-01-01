@@ -113,6 +113,7 @@ static void check_nodes(int present)
 {
 	static const char *const paths[] = {
 		TOUCH, KNOCK, "/proc/tp_fw_version", "/proc/tp_lockdown_info",
+		"/sys/class/touch/touch_dev/resolution_factor",
 		"/sys/class/touch/touch_dev/abnormal_event",
 		"/sys/class/touch/touch_dev/touch_finger_status",
 		"/sys/class/touch/touch_dev/touch_thp_ic_cmd_data",
@@ -267,13 +268,11 @@ static void exercise(void)
 	presence("/sys/bus/platform/drivers/houji-touch-core", 1);
 	presence("/sys/bus/platform/drivers/houji-tcm-child", 1);
 	presence("/sys/bus/spi/drivers/houji-n3-tcm", 1);
-	presence(TOUCH, 0);
+	check_nodes(0);
 	module(PEER, 1);
 	acquire(&first, 16);
 	module(PEER, 0);
 	disconnected(&first);
-	presence(TOUCH, 0);
-	presence(KNOCK, 0);
 	stale(first.touch);
 	stale(first.knock);
 	module(PEER, 1);
@@ -283,8 +282,6 @@ static void exercise(void)
 	module(PEER, 0);
 	disconnected(&second);
 	release_view(&second, 32);
-	presence(TOUCH, 0);
-	presence(KNOCK, 0);
 }
 #endif
 

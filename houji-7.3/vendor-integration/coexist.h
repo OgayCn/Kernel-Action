@@ -53,8 +53,7 @@ static void touch_group(int load)
 	presence("/sys/bus/platform/drivers/houji-touch-core", load);
 	presence("/sys/bus/platform/drivers/houji-tcm-child", load);
 	presence("/sys/bus/spi/drivers/houji-n3-tcm", load);
-	presence(TOUCH, 0);
-	presence(KNOCK, 0);
+	check_nodes(0);
 }
 
 /* Remove one group while the other is still present. Reverse order on round two. */
