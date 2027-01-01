@@ -70,14 +70,26 @@ jobs:
           }
           sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/audio-kernel techpacks-mm/src/mm-drivers/msm_ext_display
           sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi
-          git -C "$T/vendor" apply --whitespace=error "$GITHUB_WORKSPACE/houji-7.3/audio-vendor/houji-asoc.patch"
-          git -C "$T/vendor" apply --whitespace=error "$GITHUB_WORKSPACE/houji-7.3/audio-vendor/houji-exports.patch"
-          HOSTCC='gcc -fsanitize=undefined -fno-sanitize-recover=all' python3 -B houji-7.3/audio-vendor/test-socinfo.py "$T/k" "$T/vendor"
           H="$GITHUB_WORKSPACE/houji-7.3/audio-vendor"
-          git -C "$T/vendor" apply --whitespace=error "$H/houji-wake.patch"
+          for change in asoc exports wake amp common events machine gpr spf lpi; do
+            git -C "$T/vendor" apply --whitespace=error "$H/houji-$change.patch"
+          done
+          git -C "$T/vendor" diff --check
           git -C "$T/k" apply --whitespace=error "$H/houji-tlmm.patch"
-          HOSTCC='gcc -fsanitize=undefined -fno-sanitize-recover=all' python3 -B "$H/test-wake.py" "$T/k"
+          export HOSTCC='gcc -fsanitize=undefined -fno-sanitize-recover=all'
+          python3 -B "$H/test-socinfo.py" "$T/k" "$T/vendor"
+          python3 -B "$H/test-wake.py" "$T/k"
+          for test in amp events gpr spf; do
+            python3 -B "$H/test-$test.py" "$T/vendor"
+          done
+      - name: 先用同一份内核配置检查全部厂商对象
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
+          python3 -B houji-7.3/audio-vendor/probe.py "$T/k" "$T/vendor" "$T/soc" "$T/preflight"
       - name: 从 7.3.6 重建内核和导出表
+        id: kernel
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/k"
@@ -89,6 +101,11 @@ jobs:
           grep -w houji_swr_set_wake Module.symvers
           grep -vw houji_swr_set_wake Module.symvers > other.symvers
           echo '2d43a5dec0d21d7ac36c0dbc744477c50a1c1a7980121fc5264edb2efc6a365d  other.symvers' | sha256sum -c -
+      - uses: actions/cache/save@v5
+        if: always() && (steps.kernel.outcome == 'success' || steps.kernel.outcome == 'failure')
+        with:
+          path: ~/.cache/ccache
+          key: houji73-ccache-${{ github.run_id }}
       - name: 编译 34 组模块并校验导入版本与依赖
         run: |
           set -euo pipefail

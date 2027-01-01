@@ -21,8 +21,10 @@ def stage(base, soc, out):
     meta = json.loads((HERE / "sources.json").read_text())
     modules = meta["modules"]
     options = meta["config"]
-    assert len(modules) == 33 and len(options) == 41
+    assert len(modules) == 33 and len(options) == 40
+    assert "CONFIG_PINCTRL_LPI" not in options
     assert len({n for files in modules.values() for n in files}) == 61
+    assert "pinctrl_lpi_dlkm" not in modules
     out.mkdir()
     # Only stage source text. No upstream build scripts, binaries or board files.
     for name, path in (("audio", base / AUDIO), ("display", base / DISPLAY)):
@@ -33,6 +35,7 @@ def stage(base, soc, out):
             dest = out / name / item.relative_to(path)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(item, dest)
+    shutil.copyfile(HERE / "houji-lpi-events.c", out / "audio/soc/houji-lpi-events.c")
     groups = {k: ["audio/" + file for file in v] for k, v in modules.items()}
     groups["msm_ext_display"] = ["display/src/msm_ext_display.c"]
     for key in options:
@@ -72,6 +75,9 @@ def report(groups, out, symvers):
     assert uses["qcom_smem_get"] == {"machine_dlkm"}
     assert "socinfo_get_part_info" not in uses
     assert providers["houji_gpr_send_pkt"] == "gpr_dlkm"
+    assert providers["msm_audio_attach_lpi"] == "houji_lpi_events"
+    assert uses["msm_audio_attach_lpi"] == {"machine_dlkm"}
+    assert "digital_cdc_rsc_mgr_hw_vote_reset" not in uses.keys() | providers.keys()
     assert uses["houji_gpr_send_pkt"] == {"audio_pkt_dlkm", "audio_prm_dlkm", "spf_core_dlkm"}
     assert providers["houji_wcd_clsh_set_hph_mode"] == "wcd9xxx_dlkm"
     for op in ("init", "deinit", "start", "stop", "get_impedance"):
@@ -110,6 +116,16 @@ def verify_link(groups, out, symvers, vendor):
             owners[symbol] = Path(provider.decode()).name
     assert set(vendor) <= {k.decode() for k in crcs}
     assert {p.stem for p in out.glob("*.ko")} == set(groups)
+    for name, compatible in {
+        "gpr_dlkm": "xiaomi,houji-gpr",
+        "cs35l41_dlkm": "xiaomi,houji-cs35l41",
+        "machine_dlkm": "xiaomi,houji-asoc",
+    }.items():
+        aliases = sp.check_output(["modinfo", "-F", "alias", out / (name + ".ko")],
+                                  text=True).splitlines()
+        base = "of:N*T*C" + compatible
+        assert sorted(aliases) == [base, base + "C*"], (name, aliases)
+    print("PASS Houji-only OF aliases for transport, amplifiers and machine")
     graph = {}
     count = 0
     for name in sorted(groups):
@@ -122,7 +138,7 @@ def verify_link(groups, out, symvers, vendor):
     print("No load or hardware test. Driver binding, user ABI and suspend are unverified.")
 
 
-def main(k, src, soc, out, symvers):
+def main(k, src, soc, out, symvers=None):
     groups = stage(src, soc, out)
     make = ["make", "-s", "-k", "-j" + str(os.cpu_count() or 2), "-C", k,
             "ARCH=arm64", "LLVM=1", "M=" + str(out)]
@@ -133,7 +149,9 @@ def main(k, src, soc, out, symvers):
             with obj.open("rb") as f:
                 header = f.read(20)
             assert header[:6] == b"\x7fELF\x02\x01" and header[16:] == b"\x01\x00\xb7\x00", obj
-    print("PASS 61 Houji audio objects plus external display, AArch64 ELF")
+    print("PASS 60 vendor audio objects, Houji LPI client and external display, AArch64 ELF")
+    if symvers is None:
+        return
     vendor = report(groups, out, symvers)
     sp.run(make + ["modules"], check=True)
     verify_link(groups, out, symvers, vendor)

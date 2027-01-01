@@ -1,0 +1,601 @@
+Subject: [PATCH] ASoC: separate Houji amplifier ownership and fail incomplete probes
+
+Source: https://github.com/ninthcj/SM8650-houji
+Base: 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 after houji-asoc, houji-exports and houji-wake
+License: GPL-2.0-only (retain individual file notices)
+
+Require an opt-in board description. Do not bind Google CS35L41 nodes
+or accept a second amplifier as the first after a partial probe.
+Check both DAI names against the I2C address and the receiver controls.
+No changes to boost or calibration values.
+
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-i2c.c b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-i2c.c
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-i2c.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-i2c.c
+@@ -50,13 +50,15 @@
+ 	.cache_type = REGCACHE_RBTREE,
+ };
+ 
+-static const struct i2c_device_id cs35l41_id_i2c[] = {
+-	{"cs35l40", 0},
+-	{"cs35l41", 0},
+-	{}
+-};
+-
+-MODULE_DEVICE_TABLE(i2c, cs35l41_id_i2c);
++static int houji_amp_check(unsigned int bus_addr, u32 suffix, bool right,
++			   bool high, bool low)
++{
++	if (bus_addr == 0x40 && suffix == 40 && right && !high && !low)
++		return 0;
++	if (bus_addr == 0x42 && suffix == 42 && !right && high && low)
++		return 0;
++	return -EINVAL;
++}
+ 
+ #include <linux/version.h>
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
+@@ -70,10 +72,26 @@
+ 	struct device *dev = &client->dev;
+ 	struct cs35l41_platform_data *pdata = dev_get_platdata(dev);
+ 	const struct regmap_config *regmap_config = &cs35l41_regmap_i2c;
++	struct device_node *np = dev->of_node;
++	u32 suffix;
+ 	int ret;
+ 
+-
+-	dev_info(dev, "%s: E\n", __func__);
++	if (!np || pdata || !of_machine_is_compatible("xiaomi,houji") ||
++	    !of_device_is_compatible(np, "xiaomi,houji-cs35l41") ||
++	    of_device_is_compatible(np, "cirrus,cs35l41") ||
++	    of_device_is_compatible(np, "cirrus,cs35l40"))
++		return -ENODEV;
++	if (client->irq <= 0)
++		return client->irq ?: -EINVAL;
++	if (of_property_count_u32_elems(np, "cirrus,i2c-addr") != 1 ||
++	    of_property_read_u32(np, "cirrus,i2c-addr", &suffix))
++		return -EINVAL;
++	ret = houji_amp_check(client->addr, suffix,
++			      of_property_read_bool(np, "cirrus,right-channel-amp"),
++			      of_property_match_string(np, "pinctrl-names", "rcv_gpio_high") >= 0,
++			      of_property_match_string(np, "pinctrl-names", "rcv_gpio_low") >= 0);
++	if (ret)
++		return dev_err_probe(dev, ret, "Inconsistent Houji amplifier wiring\n");
+ 
+ 	cs35l41 = devm_kzalloc(dev, sizeof(struct cs35l41_private), GFP_KERNEL);
+ 
+@@ -95,14 +113,7 @@
+ #endif
+ 		return ret;
+ 	}
+-	ret = cs35l41_probe(cs35l41, pdata);
+-	if ((ret != 0 ) && (ret != -ENODEV) && (ret != -ENOMEM)) {
+-		dev_err(dev, "I2C bus IO error. Try to defer probe\n");
+-		ret = -EPROBE_DEFER;
+-	}
+-	dev_info(dev, "%s: X\n", __func__);
+-
+-	return ret;
++	return cs35l41_probe(cs35l41, NULL);
+ }
+ 
+ static void cs35l41_i2c_remove(struct i2c_client *client)
+@@ -114,28 +125,17 @@
+ 
+ #ifdef CONFIG_OF
+ static const struct of_device_id cs35l41_of_match[] = {
+-	{.compatible = "cirrus,cs35l40"},
+-	{.compatible = "cirrus,cs35l41"},
++	{ .compatible = "xiaomi,houji-cs35l41" },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, cs35l41_of_match);
+ #endif
+ 
+-#ifdef CONFIG_ACPI
+-static const struct acpi_device_id cs35l41_acpi_match[] = {
+-	{ "CLSA3541", 0 },
+-	{},
+-};
+-MODULE_DEVICE_TABLE(acpi, cs35l41_acpi_match);
+-#endif
+-
+ static struct i2c_driver cs35l41_i2c_driver = {
+ 	.driver = {
+-		.name		= "cs35l41",
++		.name		= "houji-cs35l41",
+ 		.of_match_table = of_match_ptr(cs35l41_of_match),
+-		.acpi_match_table = ACPI_PTR(cs35l41_acpi_match),
+ 	},
+-	.id_table	= cs35l41_id_i2c,
+ 	.probe		= cs35l41_i2c_probe,
+ 	.remove		= cs35l41_i2c_remove,
+ };
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41-cal.c
+@@ -138,26 +138,22 @@
+ static int cs35l41_rcv_switch_pinctrl_put(struct snd_kcontrol *kcontrol,
+ 				    struct snd_ctl_elem_value *ucontrol)
+ {
+-    struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+-    struct cs35l41_private	*cs35l41 = snd_soc_component_get_drvdata(component);
+-
+-    cs35l41->enable_rcv_switch = ucontrol->value.integer.value[0];
+-
+-    if (cs35l41->cs35l41_rcv_pinctrl && cs35l41->enable_rcv_pin_control) {
+-        if (cs35l41->enable_rcv_switch) {
+-            dev_err(cs35l41->dev, "%s: enable_rcv_switch %d, rcv switch gpio pull up\n", __func__,
+-					cs35l41->enable_rcv_switch);
+-            pinctrl_select_state(cs35l41->cs35l41_rcv_pinctrl,
+-					cs35l41->pinctrl_state[0]);
+-        } else {
+-            dev_err(cs35l41->dev, "%s: enable_rcv_switch %d, rcv switch gpio pull down\n", __func__,
+-					cs35l41->enable_rcv_switch);
+-            pinctrl_select_state(cs35l41->cs35l41_rcv_pinctrl,
+-					cs35l41->pinctrl_state[1]);
+-        }
+-    }
+-
+-    return 0;
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
++	long val = ucontrol->value.integer.value[0];
++	int ret;
++
++	if (!cs35l41->enable_rcv_pin_control)
++		return -EOPNOTSUPP;
++	if (val != 0 && val != 1)
++		return -EINVAL;
++	ret = pinctrl_select_state(cs35l41->cs35l41_rcv_pinctrl,
++				   cs35l41->pinctrl_state[val ? 0 : 1]);
++	if (ret)
++		return ret;
++	ret = val != cs35l41->enable_rcv_switch;
++	cs35l41->enable_rcv_switch = val;
++	return ret;
+ }
+ 
+ static int cs35l41_spksw_gpio_init(struct cs35l41_private *cs35l41)
+diff --git a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41.c b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41.c
+--- a/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41.c
++++ b/techpacks-conn/src/audio-kernel/asoc/codecs/cs35l41/cs35l41.c
+@@ -15,7 +15,6 @@
+  */
+ #define xDEBUG
+ #define FAST_SWITCH_WORKAROUND
+-#define PROBE_FAILED_REGISTER_DUMMY_DAI
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/version.h>
+@@ -2994,32 +2993,17 @@
+ 	.set_sysclk = cs35l41_dai_set_sysclk,
+ };
+ 
+-static void *cs35lxx_devm_kstrdup(struct device *dev, char *buf)
+-{
+-	char *str = NULL;
+-
+-	str = devm_kzalloc(dev, strlen(buf) + 1, GFP_KERNEL);
+-	if (!str)
+-		return str;
+-
+-	memcpy(str, buf, strlen(buf));
+-	return str;
+-}
+-
+ static int cs35lxx_dai_drv_append_suffix(struct cs35l41_private *cs35l41,
+-				struct snd_soc_dai_driver *dai_drv,
+-				int num_dai)
+-{
+-	char buf[MAX_NAME_LEN];
++					struct snd_soc_dai_driver *dai_drv,
++					int num_dai)
++{
+ 	int i;
+ 
+-	dev_err(cs35l41->dev, "cs35lxx_dai_drv_append_suffix addr:%d \n", cs35l41->addr);
+-	if ((dai_drv != NULL) && (num_dai > 0)) {
+-		for (i = 0; i < num_dai; i++) {
+-			snprintf(buf, MAX_NAME_LEN, "%s-rx-00%d",
+-					dai_drv[i].name, cs35l41->addr);
+-			dai_drv[i].name = cs35lxx_devm_kstrdup(cs35l41->dev, buf);
+-		}
++	for (i = 0; i < num_dai; i++) {
++		dai_drv[i].name = devm_kasprintf(cs35l41->dev, GFP_KERNEL,
++						 "%s-rx-00%d", dai_drv[i].name, cs35l41->addr);
++		if (!dai_drv[i].name)
++			return -ENOMEM;
+ 	}
+ 
+ 	return 0;
+@@ -3062,28 +3046,7 @@
+ 	.set_sysclk = cs35l41_component_set_sysclk,
+ };
+ 
+-#ifdef PROBE_FAILED_REGISTER_DUMMY_DAI
+-static struct snd_soc_dai_driver dummy_dai = {
+-	.name = "cs35l41-pcm",
+-	.id = 0,
+-	.playback = {
+-	.stream_name = "AMP Playback",
+-	.channels_min = 1,
+-	.channels_max = 2,
+-	.rates = SNDRV_PCM_RATE_KNOT,
+-	.formats = CS35L41_RX_FORMATS,
+-	},
+-	.capture = {
+-	.stream_name = "AMP Capture",
+-	.channels_min = 1,
+-	.channels_max = 8,
+-	.rates = SNDRV_PCM_RATE_KNOT,
+-	.formats = CS35L41_TX_FORMATS,
+-	},
+-};
+-
+-static struct snd_soc_component_driver dummy_codec;
+-#endif
++
+ static int cs35l41_handle_of_data(struct device *dev,
+ 				  struct cs35l41_platform_data *pdata,
+ 				  struct cs35l41_private *cs35l41)
+@@ -3784,11 +3747,10 @@
+ 		dev_err(cs35l41->dev, "%s: Invalid sample rate = %d\n", __func__, rate);
+ 		return -EINVAL;
+ 	}
+-	regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
++	return regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
+ 			CS35L41_GLOBAL_FS_MASK,
+ 			cs35l41_fs_rates[i].fs_cfg << CS35L41_GLOBAL_FS_SHIFT);
+ 
+-	return 0;
+ }
+ 
+ static ssize_t cs35l41_amp_short_store(struct device *dev,
+@@ -3849,10 +3811,10 @@
+ 			//goto exit;
+ 			return ret;
+ 		}
+-		dev_err(cs35l41->dev, "found pin control %s\n", n);
++		dev_dbg(cs35l41->dev, "found pin control %s\n", n);
+ 		cs35l41->pinctrl_state[i] = state;
+-		cs35l41->enable_rcv_pin_control = 1;
+-	}
++	}
++	cs35l41->enable_rcv_pin_control = 1;
+ 	return ret;
+ }
+ #endif
+@@ -3865,8 +3827,6 @@
+ 	int timeout = 100;
+ 	int irq_pol = 0;
+ 	u32 *p_trim_data;
+-	static u32 probe_err_count = 0;
+-	int probe_max_count = 3;
+ 	dev_info(cs35l41->dev, "cs35l41 probe E\n");
+ 
+ 	cs35l41->fast_switch_en = false;
+@@ -3888,23 +3848,11 @@
+ 		return ret;
+ 	}
+ 
+-	if (pdata) {
+-		cs35l41->pdata = *pdata;
+-	} else if (cs35l41->dev->of_node) {
+-		ret = cs35l41_handle_of_data(cs35l41->dev, &cs35l41->pdata,
+-					     cs35l41);
+-		if (ret != 0) {
+-			ret = -ENODEV;
+-			goto err;
+-		}
+-	} else {
+-#ifdef CONFIG_ACPI
+-
+-#else
+-		ret = -ENODEV;
+-		goto err;
+-#endif
+-	}
++	if (pdata || !cs35l41->dev->of_node)
++		return -EINVAL;
++	ret = cs35l41_handle_of_data(cs35l41->dev, &cs35l41->pdata, cs35l41);
++	if (ret)
++		return ret;
+ 
+ 	ret = regulator_bulk_enable(cs35l41->num_supplies, cs35l41->supplies);
+ 	if (ret != 0) {
+@@ -3913,36 +3861,24 @@
+ 		return ret;
+ 	}
+ 
+-	/* returning NULL can be an option if in stereo mode */
+-	cs35l41->reset_gpio = devm_gpiod_get_optional(cs35l41->dev, "reset",
+-							GPIOD_OUT_LOW);
++	/* Houji has dedicated reset lines for both amplifiers. */
++	cs35l41->reset_gpio = devm_gpiod_get(cs35l41->dev, "reset", GPIOD_OUT_LOW);
+ 	if (IS_ERR(cs35l41->reset_gpio)) {
+ 		ret = PTR_ERR(cs35l41->reset_gpio);
+-		cs35l41->reset_gpio = NULL;
+-		if (ret == -EBUSY) {
+-			dev_info(cs35l41->dev,
+-				 "Reset line busy, assuming shared reset\n");
+-		} else {
+-			dev_err(cs35l41->dev,
+-				"Failed to get reset GPIO: %d\n", ret);
++		goto err;
++	}
++	usleep_range(2000, 2100);
++	gpiod_set_value_cansleep(cs35l41->reset_gpio, 1);
++	usleep_range(2000, 2100);
++
++	ret = cs35l41_spksw_gpio_init(cs35l41);
++	if (ret)
++		goto err;
++	if (cs35l41->addr == 42) {
++		ret = cs35l41_rcv_handset_switch_init(cs35l41);
++		if (ret)
+ 			goto err;
+-		}
+-	}
+-	if (cs35l41->reset_gpio) {
+-		/* satisfy minimum reset pulse width spec */
+-		usleep_range(2000, 2100);
+-		gpiod_set_value_cansleep(cs35l41->reset_gpio, 1);
+-	}
+-
+-	usleep_range(2000, 2100);
+-
+-	/* Add a switch for L2 project to switch between differnt modes */
+-	cs35l41_spksw_gpio_init(cs35l41);
+-
+-#if defined(CONFIG_TARGET_PRODUCT_HOUJI)
+-	/* Add a switch for N3 project to switch rcv gpio70 modes */
+-	cs35l41_rcv_handset_switch_init(cs35l41);
+-#endif
++	}
+ 
+ 	do {
+ 		if (timeout == 0) {
+@@ -3955,11 +3891,15 @@
+ 			goto err;
+ 		}
+ 		usleep_range(1000, 1100);
+-		regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS4, &int_status);
++		ret = regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS4, &int_status);
++		if (ret)
++			goto err;
+ 		timeout--;
+ 	} while (!(int_status & CS35L41_OTP_BOOT_DONE));
+ 
+-	regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &int_status);
++	ret = regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &int_status);
++	if (ret)
++		goto err;
+ 	if (int_status & CS35L41_OTP_BOOT_ERR) {
+ 		dev_err(cs35l41->dev, "OTP Boot error\n");
+ 		ret = -EINVAL;
+@@ -4008,24 +3948,23 @@
+ 	cs35l41->vol_ctl.prev_active_dev = CS35L41_OUTPUT_DEV_SPK;
+ 	cs35l41->vol_ctl.ramp_wq =
+ 		create_singlethread_workqueue("cs35l41_ramp");
++	if (!cs35l41->vol_ctl.ramp_wq) {
++		ret = -ENOMEM;
++		goto err_vol;
++	}
+ 	INIT_WORK(&cs35l41->vol_ctl.ramp_work, cs35l41_vol_ramp);
++	mutex_init(&cs35l41->force_int_lock);
+ 
+ 	ret = devm_request_threaded_irq(cs35l41->dev, cs35l41->irq, NULL,
+ 			cs35l41_irq, IRQF_ONESHOT | IRQF_SHARED | irq_pol,
+ 			"cs35l41", cs35l41);
+ 
+-	/* CS35L41 needs INT for PDN_DONE */
+-	if (ret != 0) {
+-		dev_err(cs35l41->dev, "Failed to request IRQ: %d\n", ret);
+-		//ret = -ENODEV;
+-		//goto err;
+-	}
+-
+-	/* Set interrupt masks for critical errors */
+-	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1,
+-			CS35L41_INT1_MASK_DEFAULT);
+-
+-	mutex_init(&cs35l41->force_int_lock);
++	if (ret)
++		goto err_ramp;
++	ret = regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1,
++			   CS35L41_INT1_MASK_DEFAULT);
++	if (ret)
++		goto err_otp;
+ 
+ 	if (!cs35l41->pdata.fwname_use_revid)
+ 		cs35l41->dsp.part = cs35l41->dt_name;
+@@ -4041,7 +3980,7 @@
+ 		if (ret < 0) {
+ 			dev_err(cs35l41->dev,
+ 				"Failed to apply A0 errata patch %d\n", ret);
+-			goto err;
++			goto err_otp;
+ 		}
+ 		break;
+ 	case CS35L41_REVID_B0:
+@@ -4054,7 +3993,7 @@
+ 		if (ret < 0) {
+ 			dev_err(cs35l41->dev,
+ 				"Failed to apply B0 errata patch %d\n", ret);
+-			goto err;
++			goto err_otp;
+ 		}
+ 		break;
+ 	case CS35L41_REVID_B2:
+@@ -4066,7 +4005,7 @@
+ 		if (ret < 0) {
+ 			dev_err(cs35l41->dev,
+ 				"Failed to apply B2 errata patch %d\n", ret);
+-			goto err;
++			goto err_otp;
+ 		}
+ 
+ 		if (cs35l41->pdata.hibernate_enable)
+@@ -4094,10 +4033,12 @@
+ 	/* read all trim regs */
+ 	p_trim_data = cs35l41->trim_cache;
+ 	for (i = 0; i < CS35L41_TRIM_CACHE_REGIONS; i++) {
+-		regmap_raw_read(cs35l41->regmap,
++		ret = regmap_raw_read(cs35l41->regmap,
+ 				cs35l41_trim_cache_regs[i].reg,
+ 				p_trim_data, cs35l41_trim_cache_regs[i].size *
+ 				sizeof(u32));
++		if (ret)
++			goto err_otp;
+ 		p_trim_data += cs35l41_trim_cache_regs[i].size;
+ 	}
+ 
+@@ -4120,37 +4061,26 @@
+ 		dev_err(cs35l41->dev, "%s: dai_driver malloc failed \n",
+ 			__func__);
+ 		ret = -ENOMEM;
+-		goto err_mem;
++		goto err_dsp;
+ 	}
+ 
+ 	memcpy(cs35l41->dai_driver, cs35l41_dai, sizeof(cs35l41_dai));
+-	cs35lxx_dai_drv_append_suffix(cs35l41, cs35l41->dai_driver, ARRAY_SIZE(cs35l41_dai));
+-
+-	ret = snd_soc_register_component(cs35l41->dev,
+-					&soc_component_dev_cs35l41,
+-					cs35l41->dai_driver, ARRAY_SIZE(cs35l41_dai));
+-	if (ret < 0) {
+-		dev_err(cs35l41->dev, "%s: Register codec failed\n", __func__);
+-#if IS_ENABLED(CONFIG_MIEV)
+-		mievent_report(906001352,"PA detection exception",cs35l41->dev);
+-#endif
++	ret = cs35lxx_dai_drv_append_suffix(cs35l41, cs35l41->dai_driver,
++					    ARRAY_SIZE(cs35l41_dai));
++	if (ret)
+ 		goto err_dsp;
+-	}
+-
+-	dev_info(cs35l41->dev, "Cirrus Logic CS35L41 (%x), Revision: %02X\n",
+-			regid, reg_revid);
+-
+ 	cs35l41->wq = create_singlethread_workqueue("cs35l41");
+-	if (cs35l41->wq == NULL) {
++	if (!cs35l41->wq) {
+ 		ret = -ENOMEM;
+-		goto err_codec;
+-	}
+-
++		goto err_dsp;
++	}
+ 	INIT_DELAYED_WORK(&cs35l41->hb_work, cs35l41_hibernate_work);
+ 	mutex_init(&cs35l41->hb_lock);
+ 
+ 	// Initial Brownout parameter
+ 	ret = regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL3, 0x1000, 0x1000);
++	if (ret)
++		goto err_hb;
+ #if defined(CONFIG_TARGET_PRODUCT_NUWA) // M2
+ 	ret = regmap_write(cs35l41->regmap, CS35L41_VPBR_CFG, 0x02005305);
+ #elif defined(CONFIG_TARGET_PRODUCT_FUXI) // M3
+@@ -4165,65 +4095,60 @@
+ 	ret = regmap_write(cs35l41->regmap, CS35L41_VPBR_CFG, 0x02005306);
+ #endif
+ 
+-	/* Workarounds for specific project: */
+-	// Preset sample rate
+-	cs35l41_preset_sample_rate(cs35l41, 48000);
+-
++	if (ret)
++		goto err_hb;
++	ret = cs35l41_preset_sample_rate(cs35l41, 48000);
++	if (ret)
++		goto err_hb;
++
++	ret = snd_soc_register_component(cs35l41->dev, &soc_component_dev_cs35l41,
++					 cs35l41->dai_driver, ARRAY_SIZE(cs35l41_dai));
++	if (ret)
++		goto err_hb;
+ 	ret = sysfs_create_group(&cs35l41->dev->kobj, &cs35l41_attribute_group);
+-	if (ret < 0) {
+-		dev_err(cs35l41->dev, "failed to create sysfs attr files");
+-	}
+-
+-	dev_info(cs35l41->dev, "cs35l41 probe X\n");
+-
+-	return 0;
+-err_codec:
++	if (!ret)
++		return 0;
+ 	snd_soc_unregister_component(cs35l41->dev);
++err_hb:
++	cancel_delayed_work_sync(&cs35l41->hb_work);
++	destroy_workqueue(cs35l41->wq);
++	mutex_destroy(&cs35l41->hb_lock);
+ err_dsp:
+ 	wm_adsp2_remove(&cs35l41->dsp);
+-err_mem:
++	mutex_destroy(&cs35l41->rate_lock);
+ err_otp:
+-	if (cs35l41->vol_ctl.ramp_wq)
+-		destroy_workqueue(cs35l41->vol_ctl.ramp_wq);
++	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0xffffffff);
++	devm_free_irq(cs35l41->dev, cs35l41->irq, cs35l41);
++err_ramp:
++	cancel_work_sync(&cs35l41->vol_ctl.ramp_work);
++	destroy_workqueue(cs35l41->vol_ctl.ramp_wq);
+ 	mutex_destroy(&cs35l41->force_int_lock);
++err_vol:
+ 	mutex_destroy(&cs35l41->vol_ctl.vol_mutex);
+ err:
+-	probe_err_count++;
+-#ifdef PROBE_FAILED_REGISTER_DUMMY_DAI
+-	if (probe_err_count >= probe_max_count) {
+-		dev_warn(cs35l41->dev, "%s: Register dummy codec\n", __func__);
+-#if IS_ENABLED(CONFIG_MIEV)
+-		mievent_report(906001351,"PA internal exception",cs35l41->dev);
+-#endif
+-		memset(&dummy_codec, 0, sizeof(struct snd_soc_component_driver));
+-		ret =  snd_soc_register_component(cs35l41->dev, &dummy_codec,
+-		&dummy_dai, 1);
+-		if (ret < 0) {
+-			dev_err(cs35l41->dev, "%s: Register dummy codec failed\n", __func__);
+-		}
+-		probe_err_count = 0;
+-		return 0;
+-	}
+-#endif
+ 	regulator_bulk_disable(cs35l41->num_supplies, cs35l41->supplies);
+ 	return ret;
+ }
+ 
+ int cs35l41_remove(struct cs35l41_private *cs35l41)
+ {
++	sysfs_remove_group(&cs35l41->dev->kobj, &cs35l41_attribute_group);
++	snd_soc_unregister_component(cs35l41->dev);
++	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0xffffffff);
++	devm_free_irq(cs35l41->dev, cs35l41->irq, cs35l41);
++	cancel_delayed_work_sync(&cs35l41->hb_work);
++	cancel_work_sync(&cs35l41->vol_ctl.ramp_work);
+ 	destroy_workqueue(cs35l41->wq);
+-	sysfs_remove_group(&cs35l41->dev->kobj, &cs35l41_attribute_group);
+-	mutex_destroy(&cs35l41->hb_lock);
+ 	destroy_workqueue(cs35l41->vol_ctl.ramp_wq);
+-	mutex_destroy(&cs35l41->vol_ctl.vol_mutex);
+-	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0xFFFFFFFF);
+-	mutex_destroy(&cs35l41->force_int_lock);
+ 	wm_adsp2_remove(&cs35l41->dsp);
+ 	mutex_destroy(&cs35l41->rate_lock);
++	mutex_destroy(&cs35l41->hb_lock);
++	mutex_destroy(&cs35l41->vol_ctl.vol_mutex);
++	mutex_destroy(&cs35l41->force_int_lock);
+ 	regulator_bulk_disable(cs35l41->num_supplies, cs35l41->supplies);
+-	snd_soc_unregister_component(cs35l41->dev);
+-	return 0;
+-}
++	return 0;
++}
++
+ int mievent_report(unsigned int eventid,const char *value,struct device *dev)
+ {
+ #if IS_ENABLED(CONFIG_MIEV)

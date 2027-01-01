@@ -16,7 +16,6 @@
     "CONFIG_MSM_QDSP6_NOTIFIER",
     "CONFIG_MSM_QDSP6_PDR",
     "CONFIG_MSM_QDSP6_SSR",
-    "CONFIG_PINCTRL_LPI",
     "CONFIG_SND_EVENT",
     "CONFIG_SND_SOC_CS35L41",
     "CONFIG_SND_SOC_LPASS_CDC",
@@ -73,8 +72,8 @@
     "audio_pkt_dlkm": [
       "ipc/audio-pkt.c"
     ],
-    "pinctrl_lpi_dlkm": [
-      "soc/pinctrl-lpi.c"
+    "houji_lpi_events": [
+      "soc/houji-lpi-events.c"
     ],
     "swr_dlkm": [
       "soc/regmap-swr.c",

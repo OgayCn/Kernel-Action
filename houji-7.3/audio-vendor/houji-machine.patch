@@ -1,0 +1,417 @@
+Subject: [PATCH] ASoC: bind the two Houji speakers by phandle on every probe
+
+Source: https://github.com/ninthcj/SM8650-houji
+Base: 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 after houji-asoc and houji-exports
+License: GPL-2.0-only (retain individual file notices)
+
+Do not infer the adapter number from a different DT. Require both
+Houji amplifiers before registering the TDM link. Work on private DAI
+component copies so failed probes never mutate the templates.
+
+diff --git a/techpacks-conn/src/audio-kernel/asoc/msm_dailink.h b/techpacks-conn/src/audio-kernel/asoc/msm_dailink.h
+--- a/techpacks-conn/src/audio-kernel/asoc/msm_dailink.h
++++ b/techpacks-conn/src/audio-kernel/asoc/msm_dailink.h
+@@ -423,8 +423,8 @@
+ #if defined(CONFIG_TARGET_PRODUCT_HOUJI)
+ SND_SOC_DAILINK_DEFS(sec_tdm_rx_0,
+ 	DAILINK_COMP_ARRAY(COMP_CPU("snd-soc-dummy-dai")),
+-	DAILINK_COMP_ARRAY(COMP_CODEC("cs35l41.2-0040", "cs35l41-rx-0040"),
+-			   COMP_CODEC("cs35l41.2-0042", "cs35l41-rx-0042")),
++	DAILINK_COMP_ARRAY(COMP_CODEC("houji-amp-bottom", "cs35l41-rx-0040"),
++			   COMP_CODEC("houji-amp-top", "cs35l41-rx-0042")),
+ 	DAILINK_COMP_ARRAY(COMP_PLATFORM("snd-soc-dummy")));
+ #else
+ SND_SOC_DAILINK_DEFS(sec_tdm_rx_0,
+diff --git a/techpacks-conn/src/audio-kernel/asoc/pineapple.c b/techpacks-conn/src/audio-kernel/asoc/pineapple.c
+--- a/techpacks-conn/src/audio-kernel/asoc/pineapple.c
++++ b/techpacks-conn/src/audio-kernel/asoc/pineapple.c
+@@ -87,9 +87,12 @@
+ 	bool dedicated_wsa2; /* used to define how wsa2 slave devices are used */
+ };
+ 
+-static bool is_initial_boot;
+-static bool codec_reg_done;
+-static struct snd_soc_card snd_soc_card_pineapple_msm;
++static atomic_t houji_card_claimed = ATOMIC_INIT(0);
++
++static void houji_release_card(void *data)
++{
++	atomic_set(&houji_card_claimed, 0);
++}
+ static int dmic_0_1_gpio_cnt;
+ static int dmic_2_3_gpio_cnt;
+ static int dmic_4_5_gpio_cnt;
+@@ -1274,6 +1277,22 @@
+ 			ARRAY_SIZE(msm_tdm_dai_links)];
+ 
+ 
++static void pineapple_put_codec_node(void *data)
++{
++	of_node_put(data);
++}
++
++static int houji_amp_address(const char *name)
++{
++	if (!name)
++		return 0;
++	if (!strcmp(name, "houji-amp-bottom"))
++		return 0x40;
++	if (!strcmp(name, "houji-amp-top"))
++		return 0x42;
++	return 0;
++}
++
+ static int msm_populate_dai_link_component_of_node(
+ 					struct snd_soc_card *card)
+ {
+@@ -1293,9 +1312,23 @@
+ 		if (dai_link[i].init == NULL)
+ 			dai_link[i].init = &msm_common_dai_link_init;
+ 
++		/* The original DAI links point into shared static arrays. */
++		if (dai_link[i].num_codecs) {
++			codecs_comp = devm_kmemdup(cdev, dai_link[i].codecs,
++						   array_size(dai_link[i].num_codecs,
++							      sizeof(*codecs_comp)),
++						   GFP_KERNEL);
++			if (!codecs_comp)
++				return -ENOMEM;
++			dai_link[i].codecs = codecs_comp;
++		}
++
+ 		/* populate codec_of_node for snd card dai links */
+ 		if (dai_link[i].num_codecs > 0) {
+ 			for (j = 0; j < dai_link[i].num_codecs; j++) {
++				int addr = houji_amp_address(dai_link[i].codecs[j].name);
++				u32 reg;
++
+ 				if (dai_link[i].codecs[j].of_node ||
+ 						!dai_link[i].codecs[j].name)
+ 					continue;
+@@ -1303,8 +1336,11 @@
+ 				index = of_property_match_string(cdev->of_node,
+ 						"asoc-codec-names",
+ 						dai_link[i].codecs[j].name);
+-				if (index < 0)
++				if (index < 0) {
++					if (addr)
++						return -EINVAL;
+ 					continue;
++				}
+ 				np = of_parse_phandle(cdev->of_node,
+ 						      "asoc-codec",
+ 						      index);
+@@ -1316,6 +1352,13 @@
+ 					ret = -ENODEV;
+ 					goto err;
+ 				}
++				ret = devm_add_action_or_reset(cdev, pineapple_put_codec_node, np);
++				if (ret)
++					return ret;
++				if (addr && (!of_device_is_available(np) ||
++					     !of_device_is_compatible(np, "xiaomi,houji-cs35l41") ||
++					     of_property_read_u32(np, "reg", &reg) || reg != addr))
++					return -EINVAL;
+ 				dai_link[i].codecs[j].of_node = np;
+ 				dai_link[i].codecs[j].name = NULL;
+ 			}
+@@ -1419,10 +1462,7 @@
+ 			 ARRAY_SIZE(msm_stub_be_dai_links)];
+ 
+ static const struct of_device_id pineapple_asoc_machine_of_match[]  = {
+-	{ .compatible = "qcom,pineapple-asoc-snd",
+-	  .data = "codec"},
+-	{ .compatible = "qcom,pineapple-asoc-snd-stub",
+-	  .data = "stub_codec"},
++	{ .compatible = "xiaomi,houji-asoc", .data = "codec" },
+ 	{},
+ };
+ 
+@@ -1534,7 +1574,10 @@
+ 	}
+ 
+ 	if (!strcmp(match->data, "codec")) {
+-		card = &snd_soc_card_pineapple_msm;
++		card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
++		if (!card)
++			return ERR_PTR(-ENOMEM);
++		card->owner = THIS_MODULE;
+ 
+ 		/* late probe uses dai link at index '0' to get wcd component */
+ 		memcpy(msm_pineapple_dai_links + total_links,
+@@ -2051,7 +2094,6 @@
+ 		return ret;
+ 	}
+ done:
+-	codec_reg_done = true;
+ 	msm_common_dai_link_init(rtd);
+ 
+ 	return ret;
+@@ -2076,13 +2118,9 @@
+ 		dev_dbg(dev, "%s: TODO \n", __func__);
+ 	}
+ 
+-	snd_card_notify_user(SND_CARD_STATUS_ONLINE);
+-	dev_dbg(dev, "%s: setting snd_card to ONLINE\n", __func__);
+-
+ 	pdata = snd_soc_card_get_drvdata(card);
+ 	if (!pdata) {
+-		dev_dbg(dev, "%s: pdata is NULL \n", __func__);
+-		goto err;
++		return -EINVAL;
+ 	}
+ 	rtd_wcd = snd_soc_get_pcm_runtime(card, &card->dai_link[0]);
+ 	if (!rtd_wcd) {
+@@ -2125,6 +2163,9 @@
+ 	msm_set_upd_config(rtd);
+ 
+ err:
++	/* No WSA backend on Houji. SSR readiness comes from the three clients. */
++	if (!ret)
++		ret = snd_card_notify_user(SND_CARD_STATUS_ONLINE);
+ 	return ret;
+ }
+ 
+@@ -2163,25 +2204,42 @@
+ 
+ static int msm_audio_ssr_register(struct device *dev)
+ {
+-	struct device_node *np = dev->of_node;
+-	struct snd_event_clients *ssr_clients = NULL;
+-	struct device_node *node = NULL;
+-	int ret = 0;
+-	int i = 0;
+-
+-	for (i = 0; ; i++) {
+-		node = of_parse_phandle(np, "qcom,msm_audio_ssr_devs", i);
+-		if (!node)
+-			break;
+-		snd_event_mstr_add_client(&ssr_clients,
+-					msm_audio_ssr_compare, node);
+-	}
+-
+-	ret = snd_event_master_register(dev, &pineapple_ssr_ops,
+-					ssr_clients, NULL);
+-	if (!ret)
+-		snd_event_notify(dev, SND_EVENT_UP);
+-
++	static const char * const expected[] = {
++		"xiaomi,houji-gpr", "qcom,sm8650-lpass-lpi-pinctrl", "qcom,lpass-cdc",
++	};
++	const char *prop = "qcom,msm_audio_ssr_devs";
++	struct snd_event_clients *clients = NULL;
++	struct device_node *nodes[ARRAY_SIZE(expected)];
++	int ret, i;
++
++	if (of_count_phandle_with_args(dev->of_node, prop, NULL) != ARRAY_SIZE(expected))
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(expected); i++) {
++		nodes[i] = of_parse_phandle(dev->of_node, prop, i);
++		if (!nodes[i])
++			return -EINVAL;
++		ret = devm_add_action_or_reset(dev, pineapple_put_codec_node, nodes[i]);
++		if (ret)
++			return ret;
++		if (!of_device_is_available(nodes[i]) ||
++		    !of_device_is_compatible(nodes[i], expected[i]))
++			return -EINVAL;
++	}
++	ret = msm_audio_attach_lpi(dev, nodes[1]);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(expected); i++) {
++		snd_event_mstr_add_client(&clients, msm_audio_ssr_compare, nodes[i]);
++		if (IS_ERR(clients))
++			return PTR_ERR(clients);
++	}
++
++	ret = snd_event_master_register(dev, &pineapple_ssr_ops, clients, NULL);
++	if (ret)
++		return ret;
++	ret = snd_event_notify(dev, SND_EVENT_UP);
++	if (ret)
++		snd_event_master_deregister(dev);
+ 	return ret;
+ }
+ 
+@@ -2204,6 +2262,25 @@
+ 		return;
+ 
+ 	pdata->common_pdata = common_pdata;
++}
++
++static void houji_common_release(void *data)
++{
++	struct snd_soc_card *card = data;
++
++	msm_common_snd_deinit(msm_common_get_pdata(card));
++	msm_common_set_pdata(card, NULL);
++}
++
++static void houji_put_pins(void *data)
++{
++	struct msm_asoc_mach_data *pdata = data;
++
++	of_node_put(pdata->wcd_usbss_handle);
++	of_node_put(pdata->dmic01_gpio_p);
++	of_node_put(pdata->dmic23_gpio_p);
++	of_node_put(pdata->dmic45_gpio_p);
++	of_node_put(pdata->dmic67_gpio_p);
+ }
+ 
+ static int msm_asoc_machine_probe(struct platform_device *pdev)
+@@ -2211,13 +2288,20 @@
+ 	struct snd_soc_card *card = NULL;
+ 	struct msm_asoc_mach_data *pdata = NULL;
+ 	int ret = 0;
+-	struct clk *lpass_audio_hw_vote = NULL;
+ 	const struct of_device_id *match;
+ 
+ 	if (!pdev->dev.of_node) {
+ 		dev_err(&pdev->dev, "%s: No platform supplied from device tree\n", __func__);
+ 		return -EINVAL;
+ 	}
++	if (!of_machine_is_compatible("xiaomi,houji") ||
++	    !of_device_is_compatible(pdev->dev.of_node, "xiaomi,houji-asoc"))
++		return -ENODEV;
++	if (atomic_cmpxchg(&houji_card_claimed, 0, 1))
++		return -EBUSY;
++	ret = devm_add_action_or_reset(&pdev->dev, houji_release_card, NULL);
++	if (ret)
++		return ret;
+ 	pdata = devm_kzalloc(&pdev->dev,
+ 			sizeof(struct msm_asoc_mach_data), GFP_KERNEL);
+ 	if (!pdata)
+@@ -2282,26 +2366,11 @@
+ 	}
+ 
+ 	ret = msm_populate_dai_link_component_of_node(card);
+-	if (ret) {
+-		ret = -EPROBE_DEFER;
++	if (ret)
+ 		goto err;
+-	}
+ 
+ 	/* parse upd configuration */
+ 	msm_parse_upd_configuration(pdev, pdata);
+-
+-	ret = devm_snd_soc_register_card(&pdev->dev, card);
+-	if (ret == -EPROBE_DEFER) {
+-		if (codec_reg_done)
+-			ret = -EINVAL;
+-		goto err;
+-	} else if (ret) {
+-		dev_err(&pdev->dev, "%s: snd_soc_register_card failed (%d)\n",
+-			__func__, ret);
+-		goto err;
+-	}
+-	dev_info(&pdev->dev, "%s: Sound card %s registered\n",
+-		 __func__, card->name);
+ 
+ 	if (wcd_mbhc_cfg.enable_usbc_analog)
+ 		wcd_mbhc_cfg.swap_gnd_mic = msm_usbc_swap_gnd_mic;
+@@ -2324,6 +2393,9 @@
+ 	pdata->dmic67_gpio_p = of_parse_phandle(pdev->dev.of_node,
+ 					      "qcom,cdc-dmic67-gpios",
+ 					       0);
++	ret = devm_add_action_or_reset(&pdev->dev, houji_put_pins, pdata);
++	if (ret)
++		return ret;
+ 	if (pdata->dmic01_gpio_p)
+ 		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic01_gpio_p, false);
+ 	if (pdata->dmic23_gpio_p)
+@@ -2333,52 +2405,29 @@
+ 	if (pdata->dmic67_gpio_p)
+ 		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic67_gpio_p, false);
+ 
+-	msm_common_snd_init(pdev, card);
+-
+-	/* Register LPASS audio hw vote */
+-	lpass_audio_hw_vote = devm_clk_get(&pdev->dev, "lpass_audio_hw_vote");
+-	if (IS_ERR(lpass_audio_hw_vote)) {
+-		ret = PTR_ERR(lpass_audio_hw_vote);
+-		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
+-			__func__, "lpass_audio_hw_vote", ret);
+-		lpass_audio_hw_vote = NULL;
+-		ret = 0;
+-	}
+-	pdata->lpass_audio_hw_vote = lpass_audio_hw_vote;
+-	pdata->core_audio_vote_count = 0;
++	ret = msm_common_snd_init(pdev, card);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(&pdev->dev, houji_common_release, card);
++	if (ret)
++		return ret;
++
++	pdata->lpass_audio_hw_vote = pdata->common_pdata->lpass_audio_hw_vote;
++	ret = devm_snd_soc_register_card(&pdev->dev, card);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret, "Cannot register sound card\n");
+ 
+ 	ret = msm_audio_ssr_register(&pdev->dev);
+ 	if (ret)
+-		pr_err("%s: Registration with SND event FWK failed ret = %d\n",
+-			__func__, ret);
+-
+-	is_initial_boot = true;
+-
+-	/* change card status to ONLINE */
+-	dev_dbg(&pdev->dev, "%s: setting snd_card to ONLINE\n", __func__);
+-	snd_card_set_card_status(SND_CARD_STATUS_ONLINE);
+-
++		return dev_err_probe(&pdev->dev, ret, "Cannot register audio events\n");
+ 	return 0;
+ err:
+-	devm_kfree(&pdev->dev, pdata);
+ 	return ret;
+ }
+ 
+ static void msm_asoc_machine_remove(struct platform_device *pdev)
+ {
+-	struct snd_soc_card *card = platform_get_drvdata(pdev);
+-	struct msm_asoc_mach_data *pdata = NULL;
+-	struct msm_common_pdata *common_pdata = NULL;
+-
+-	if (card)
+-		pdata = snd_soc_card_get_drvdata(card);
+-
+-	if (pdata)
+-		common_pdata = pdata->common_pdata;
+-
+-	msm_common_snd_deinit(common_pdata);
+ 	snd_event_master_deregister(&pdev->dev);
+-	snd_soc_unregister_card(card);
+ }
+ 
+ static struct platform_driver pineapple_asoc_machine_driver = {
+@@ -2395,14 +2444,21 @@
+ 
+ static int __init msm_asoc_machine_init(void)
+ {
+-	snd_card_sysfs_init();
+-	return platform_driver_register(&pineapple_asoc_machine_driver);
++	int ret = snd_card_sysfs_init();
++
++	if (ret)
++		return ret;
++	ret = platform_driver_register(&pineapple_asoc_machine_driver);
++	if (ret)
++		snd_card_sysfs_exit();
++	return ret;
+ }
+ module_init(msm_asoc_machine_init);
+ 
+ static void __exit msm_asoc_machine_exit(void)
+ {
+ 	platform_driver_unregister(&pineapple_asoc_machine_driver);
++	snd_card_sysfs_exit();
+ }
+ module_exit(msm_asoc_machine_exit);
+ 
+@@ -2413,5 +2469,4 @@
+ #endif
+ MODULE_DESCRIPTION("ALSA SoC msm");
+ MODULE_LICENSE("GPL v2");
+-MODULE_ALIAS("platform:" DRV_NAME);
+ MODULE_DEVICE_TABLE(of, pineapple_asoc_machine_of_match);
