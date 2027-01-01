@@ -80,7 +80,7 @@ static void devfreq_suspend_device(struct devfreq *d)
 
 static struct devfreq *devfreq_add_device(struct device *d, int *profile, const char *name, void *data)
 {
-	assert(d == &platform.dev && profile == &p->gpu_profile.profile && data == &adreno_tz_data);
+	assert(d == &platform.dev && profile == &p->gpu_profile.profile && !data);
 	assert(!strcmp(name, "powersave") && gov && thread && wq && !p->enabled && !p->devfreq_ready);
 	if (fault == DEV_ERR) return ERR;
 	if (fault == DEV_NULL) return NULL;

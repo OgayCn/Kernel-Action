@@ -1,7 +1,7 @@
-name: 小米 14 / 7.3.6 同次签名的显示、GPU、音频与触摸
+name: 小米 14 / 7.3.6 KGSL 调频与联合装载
 on:
   push:
-    branches: [port/houji-7.3-graphics-joint]
+    branches: [port/houji-7.3-kgsl-devfreq]
     paths: ['houji-7.3/**', 'houji-7.3-sde/**', '.github/workflows/houji-vendor-ci.yml']
 permissions:
   contents: read
@@ -223,6 +223,9 @@ jobs:
           sha256sum arch/arm64/boot/Image Module.symvers > "$T/joint.sha256"
           cp -a --reflink=auto "$T/guest-only" "$T/joint-guest"
           CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3/kgsl/build.sh" . "$T/joint-kgsl"
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/kgsl/tests/devfreq-guest.py" "$T/kgsl" "$T/df-test"
+          make -s M="$T/df-test" modules
+          make -s M="$T/df-test" INSTALL_MOD_PATH="$T/df-only" INSTALL_MOD_STRIP=1 modules_install
           make -s M="$T/kgsl" KERNEL_SRC="$T/k" CONFIG_ARCH_PINEAPPLE=y \
             INSTALL_MOD_PATH="$T/joint-guest" INSTALL_MOD_STRIP=1 modules_install
           CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3-sde/probe.sh" . "$T/joint-sde" --joint-guest
@@ -246,9 +249,9 @@ jobs:
           sudo apt-get install -y -qq erofs-utils
           python3 -B houji-7.3/vendor-integration/toolbox-loader.py houji-7.3-sde/native "$T/partition-init" --partitions
           python3 -B houji-7.3/vendor-integration/partitions.py "$T/k" "$T/guest-only" "$T/partition-init" "$T/probe" "$T/touch"
-      - name: 两种 ARM64 客体对照显示驱动缺少容器和仅有空容器时的行为
+      - name: 两种 ARM64 客体复测显示容器并回放调频与温控限制
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP"
           python3 -B houji-7.3/vendor-integration/partitions.py "$T/k" "$T/joint-guest" \
-            "$T/partition-init" "$T/probe" "$T/touch" "$T/joint-sde" "$T/kgsl"
+            "$T/partition-init" "$T/probe" "$T/touch" "$T/joint-sde" "$T/kgsl" "$T/df-only"

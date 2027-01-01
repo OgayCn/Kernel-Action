@@ -107,6 +107,17 @@ static void graphics_test(const string& path) {
         owner("dsi_phy", "msm_drm");
         owner("kgsl-3d", "msm_kgsl");
         owner("kgsl-iommu", "msm_kgsl");
+        for (int i = 0; i < 2; i++) {
+            int fd = open("/df-test.ko", O_RDONLY | O_CLOEXEC);
+            ENSURE(fd >= 0 && !syscall(SYS_finit_module, fd, "", 0));
+            ENSURE(!close(fd));
+            ENSURE(read_file("/sys/module/houji_df_test/initstate") == "live\n");
+            missing("/sys/devices/houji-df-test");
+            missing("/sys/class/devfreq/houji-df-test");
+            ENSURE(!syscall(SYS_delete_module, "houji_df_test", O_NONBLOCK));
+            missing("/sys/module/houji_df_test");
+        }
+        verify("graphics");
     } else if (mode == "absent") {
         missing(node);
         int fd = open((path + "/msm_drm.ko").c_str(), O_RDONLY | O_CLOEXEC);

@@ -7,6 +7,7 @@ git -C "$s" fetch -q --depth=1 https://git.codelinaro.org/clo/la/platform/vendor
 while read -r p; do [ -z "$p" ] || git -C "$s" apply --whitespace=nowarn "$here/patches/$p" || { echo "::error::KGSL 补丁失败 $p"; exit 1; }; done < "$here/patches/series"
 HOSTCC=clang python3 -B "$here/tests/test-open.py" "$s"
 HOSTCC=clang python3 -B "$here/tests/test-pwrscale.py" "$s"
+HOSTCC=clang python3 -B "$here/tests/test-thermal.py" "$s"
 # 硬件围栏、CoreSight 依赖 7.3 没有的私有驱动；高通的调频器依赖安全区，调试阶段先固定在最低频率
 sed -i '/HW_FENCE/d; /CORESIGHT/,/^endif/d; s/KGSL_POOL=1 \\$/KGSL_POOL=1/; s/msm-adreno-tz/powersave/' "$s/config/gki_pineapple.conf"; cat "$s/config/gki_pineapple.conf"
 make -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -k -j"$(nproc)" M="$s" KERNEL_SRC="$k" CONFIG_ARCH_PINEAPPLE=y KBUILD_MODPOST_WARN="${MODPOST_WARN:-}" \

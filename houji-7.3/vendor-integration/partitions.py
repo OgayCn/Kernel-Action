@@ -118,7 +118,9 @@ def softdeps(root, vendor):
 
 
 def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
-    assert len(graphics) in (0, 2)
+    assert len(graphics) in (0, 3)
+    fixture = graphics[-1] if graphics else None
+    graphics = graphics[:2]
     release = (kernel/"include/config/kernel.release").read_text().strip()
     assert release.startswith("7.3.6-android18-houji-4k-")
     root = installed / "lib/modules" / release
@@ -172,6 +174,11 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
     if late:
         assert not any(deps[n] & late for n in seen["board"])
         tree["expected-graphics"] = "\n".join(sorted(seen["board"] | late)) + "\n"
+        test, = (fixture/"lib/modules"/release).rglob("houji_df_test.ko")
+        assert info(test, "signer") in signers and info(test, "sig_hashalgo") == "sha256"
+        assert info(test, "vermagic").split()[0] == release and not info(test, "depends")
+        assert "houji_df_test" not in paths
+        tree["df-test.ko"] = test.read_bytes()
     for stage, names in seen.items():
         tree["expected-"+stage] = "\n".join(sorted(names))+"\n"
     print(f"PASS topology: {len(sys)} system, {len(vendor-sys)} additional vendor, "
@@ -198,19 +205,25 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
             log = p.stdout.decode(errors="replace").replace("\r", "")
             fail = (r"Kernel panic|Internal error:|BUG:|WARNING:|Oops:|Call trace:|Unknown symbol|"
                     r"disagrees about version|module verification failed|already registered|"
-                    r"duplicate filename|failed to load regulatory.db|PARTITION fail|CFI failure")
+                    r"duplicate filename|failed to load regulatory.db|PARTITION fail|CFI failure|"
+                    r"HOUJI_DF fail|failed to update frequency from PM QoS|Couldn't update frequency transition")
             expected = [f"{key} live={len(value)}" for key, value in seen.items()]
             if mode == "empty":
                 expected.append(f"graphics live={len(seen['board'] | late)}")
+                expected.append(expected[-1])
             elif mode == "absent":
                 expected.append("no-holder ENODEV")
                 expected.append(f"board live={len(seen['board'])}")
             expected.append("PASS")
+            marker = "HOUJI_DF PASS simple_ondemand opp=8 qos thermal early"
             if (p.returncode or re.search(fail, log) or "reboot: Power down" not in log
+                    or log.count(marker) != (2 if mode == "empty" else 0)
                     or re.findall(r"PARTITION (.+)", log) != expected):
                 print([s for s in log.splitlines() if re.search(fail, s) or "PARTITION" in s][:20])
                 print(log[-2400:])
                 raise RuntimeError(cpu + " module replay")
+            if mode == "empty":
+                print(cpu, marker, "x2 (synthetic counters, no GPU)", flush=True)
             print(cpu, "read-only EROFS", "alias" if alias else "direct", mode, expected, flush=True)
 
 
