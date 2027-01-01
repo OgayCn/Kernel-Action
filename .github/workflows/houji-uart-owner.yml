@@ -2,7 +2,7 @@ name: 小米 14 / 7.3.6 对比 OS4 串口和内核蓝牙设备树
 on:
   push:
     branches: [port/houji-7.3-uart-owner]
-    paths: ['houji-7.3/dts/**', 'houji-7.3/ci/test-uart-map.py', 'houji-7.3-sde/native/test-drivers.py', 'houji-7.3-sde/native/test-phases.py', '.github/workflows/houji-uart-owner.yml']
+    paths: ['houji-7.3/dts/**', 'houji-7.3/ci/test-uart-*.py', 'houji-7.3-sde/native/test-drivers.py', 'houji-7.3-sde/native/test-phases.py', '.github/workflows/houji-uart-owner.yml']
 permissions:
   contents: read
 jobs:
@@ -32,10 +32,16 @@ jobs:
             printf 'dtb-$(CONFIG_ARCH_QCOM) += %s\n' "$b-$v.dtb" >> "$q/Makefile"
           done
           make -s -C "$k" defconfig
-          for pass in before after; do
+          grep -Eq '\{[[:space:]]*27,[[:space:]]*61[[:space:]]*\}' "$k/drivers/pinctrl/qcom/pinctrl-sm8650.c"
+          grep -F 'platform_get_irq_optional(pdev, 1)' "$k/drivers/tty/serial/qcom_geni_serial.c"
+          grep -F 'dev_pm_set_dedicated_wake_irq(' "$k/drivers/tty/serial/qcom_geni_serial.c"
+          for pass in before after wake; do
             cp "houji-7.3/dts/$b.dts" "$q/"
-            if [ "$pass" = after ]; then
+            if [ "$pass" != before ]; then
               printf '\n#include "houji-os4-uart.dtsi"\n' >> "$q/$b.dts"
+            fi
+            if [ "$pass" = wake ]; then
+              printf '\n#include "houji-os4-uart-wake.dtsi"\n' >> "$q/$b.dts"
             fi
             make -s -C "$k" -j"$(nproc)" DTC_FLAGS=-@ qcom/"$b"{,-kgsl,-sde,-kgsl-sde}.dtb
             for v in sde kgsl-sde; do
@@ -51,4 +57,5 @@ jobs:
           for old in "$RUNNER_TEMP/before/"*.dtb; do
             echo "$(basename "$old")"
             python3 -B houji-7.3/ci/test-uart-map.py "$old" "$RUNNER_TEMP/after/$(basename "$old")"
+            python3 -B houji-7.3/ci/test-uart-wake.py "$RUNNER_TEMP/after/$(basename "$old")" "$RUNNER_TEMP/wake/$(basename "$old")"
           done

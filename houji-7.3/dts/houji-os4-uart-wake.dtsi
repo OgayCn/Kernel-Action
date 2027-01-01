@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Optional follow-up to houji-os4-uart.dtsi, for offline DT checks only.
+ * GPIO states follow pineapple-pinctrl.dtsi, SE14. The downstream serial
+ * driver requests a falling edge. Upstream uses the configured IRQ type.
+ */
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&tlmm {
+	houji_uart_cts: houji-uart-cts-state {
+		pins = "gpio24";
+		function = "qup2_se6";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	houji_uart_rts: houji-uart-rts-state {
+		pins = "gpio25";
+		function = "qup2_se6";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	houji_uart_tx: houji-uart-tx-state {
+		pins = "gpio26";
+		function = "qup2_se6";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	houji_uart_rx: houji-uart-rx-state {
+		pins = "gpio27";
+		function = "qup2_se6";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	houji_uart_rx_sleep: houji-uart-rx-sleep-state {
+		pins = "gpio27";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+&uart14 {
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 461 IRQ_TYPE_LEVEL_HIGH 0>,
+			      <&tlmm 27 IRQ_TYPE_EDGE_FALLING>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&houji_uart_cts &houji_uart_rts &houji_uart_tx &houji_uart_rx>;
+	pinctrl-1 = <&houji_uart_cts &houji_uart_rts &houji_uart_tx &houji_uart_rx_sleep>;
+};
