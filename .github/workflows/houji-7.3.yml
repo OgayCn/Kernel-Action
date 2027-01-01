@@ -94,11 +94,12 @@ jobs:
             grep -nE 'error:|error\[|undefined|\*\*\*' build.log | head -80; echo "::error::内核编译失败"; exit 1; }
           grep -nE 'warning:' build.log | sort -u | head -40 || true
           O="$GITHUB_WORKSPACE/out"; mkdir -p "$O"
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-cert-list.py" .
+          make -s INSTALL_MOD_PATH="$RUNNER_TEMP/m" INSTALL_MOD_STRIP=1 modules_install
           CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3/kgsl/build.sh" . "$O/kgsl"; mv "$O/kgsl"/msm_kgsl.{ko,h} "$O/"; llvm-strip --strip-debug "$O/msm_kgsl.ko"; rm -rf "$O/kgsl"; modinfo "$O/msm_kgsl.ko" | grep -E "vermagic|depends|import_ns"
           CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3-sde/probe.sh" . "$RUNNER_TEMP/sde"
           cp "$RUNNER_TEMP/sde"/{msm_drm.ko,sm8650-xiaomi-houji-sde.dtb} "$O/"; llvm-strip --strip-debug "$O/msm_drm.ko"
           ccache -s | head -12
-          make -s INSTALL_MOD_PATH="$RUNNER_TEMP/m" INSTALL_MOD_STRIP=1 modules_install
           cp arch/arm64/boot/Image "$O/"; cp .config "$O/kernel.config"; cp System.map Module.symvers "$O/"
           make -s kernelrelease | tee "$O/release.txt"; tar -C "$RUNNER_TEMP/m" --zstd -cf "$O/modules.tar.zst" lib; ls -lh "$O"
       - uses: actions/cache/save@v5
@@ -122,9 +123,10 @@ jobs:
           cp "$K/lib/test_firmware.c" "$T/"
           printf '%s\n' 'obj-m := test_firmware.o' > "$T/Makefile"
           make -s -C "$K" ARCH=arm64 LLVM=1 M="$T" modules
+          bash houji-7.3/ci/install-test-module.sh "$K" "$T" test_firmware "$T/signed/test_firmware.ko"
           aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s \
             "$H/test-firmware.c" -o "$T/client"
-          python3 -B "$H/test-firmware.py" --kernel out/Image --module "$T/test_firmware.ko" --client "$T/client"
+          python3 -B "$H/test-firmware.py" --kernel out/Image --module "$T/signed/test_firmware.ko" --client "$T/client"
       - name: 在临时 ARM64 虚拟机加载 AudioReach 拓扑并重新注册声卡
         run: |
           set -euo pipefail
@@ -137,9 +139,7 @@ jobs:
           cp "$H/fixture.c" "$T/"
           printf '%s\n' 'obj-m := fixture.o' 'ccflags-y := -I$(srctree)/sound/soc/qcom/qdsp6' > "$T/Makefile"
           make -s -C "$K" ARCH=arm64 LLVM=1 M="$T" modules
-          # depmod needs the original providers in the isolated installation.
-          cp -a "$RUNNER_TEMP/m" "$T/installed"
-          make -s -C "$K" ARCH=arm64 LLVM=1 M="$T" INSTALL_MOD_PATH="$T/installed" INSTALL_MOD_STRIP=1 modules_install
+          bash houji-7.3/ci/install-test-module.sh "$K" "$T" fixture "$T/installed/fixture.ko"
           aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s "$H/client.c" -o "$T/client"
           python3 -B "$H/replay.py" out "$RUNNER_TEMP/m" "$T/firmware" "$T"
   qemu:
@@ -150,7 +150,7 @@ jobs:
     strategy: { fail-fast: false, matrix: { cpu: [cortex-a76, max] } }
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm kmod cpio zstd
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm kmod cpio zstd wireless-regdb
       - uses: actions/download-artifact@v4
         with: { pattern: 'houji-*', merge-multiple: true, path: in }
       - run: bash houji-7.3/ci/modules.sh in/modules.tar.zst in/initramfs.cpio.gz

@@ -1,0 +1,25 @@
+Subject: [PATCH] certs: align after the concatenated DER list
+
+Google 7.3.6 aligns signing_key.x509 inside both length boundaries.
+A 1324-byte certificate is advertised as 1328 bytes, so the loader
+tries to parse four zero bytes after installing the build certificate.
+With appended trusted keys the gap also precedes the next certificate.
+
+Keep the list contiguous and put the alignment outside both lengths.
+No changes to the parser, trusted keys, signing or verification policy.
+
+diff --git a/certs/system_certificates.S b/certs/system_certificates.S
+--- a/certs/system_certificates.S
++++ b/certs/system_certificates.S
+@@ -10,10 +10,10 @@ system_certificate_list:
+ __cert_list_start:
+ __module_cert_start:
+ 	.incbin "certs/signing_key.x509"
+-	.balign 8 /* hack to pad in case of short serial number */
+ __module_cert_end:
+ 	.incbin "certs/x509_certificate_list"
+ __cert_list_end:
++	.balign 8 /* Alignment is not part of the DER list. */
+ 
+ #ifdef CONFIG_SYSTEM_EXTRA_CERTIFICATE
+ 	.globl system_extra_cert

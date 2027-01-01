@@ -151,8 +151,8 @@ if [ "$full" ]; then
         M="$w/vkms" CONFIG_DRM_VKMS=m modules
     test "$(modinfo -F name "$w/vkms/vkms.ko")" = vkms
     test -z "$(modinfo -F depends "$w/vkms/vkms.ko")"
-    install -Dm644 "$w/vkms/vkms.ko" "$GITHUB_WORKSPACE/out/ci-only/vkms.ko"
-    llvm-strip --strip-debug "$GITHUB_WORKSPACE/out/ci-only/vkms.ko"
+    bash "$here/../houji-7.3/ci/install-test-module.sh" "$k" "$w/vkms" vkms \
+        "$GITHUB_WORKSPACE/out/ci-only/vkms.ko" CONFIG_DRM_VKMS=m
     # Replay against the same /soc tree installed in the combined image.
     # The standalone display image retains its original /soc@0 paths.
     install -m644 "$w/kgsl-sde-rgb.dtb" "$GITHUB_WORKSPACE/out/ci-only/native-rgb.dtb"

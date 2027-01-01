@@ -15,8 +15,11 @@ if [[ ${rd##*/} == initramfs.cpio.gz ]]; then
   "$ndk/aarch64-linux-android34-clang" -O2 -Wall -Werror -static -s -DHOUJI_TEST_VKMS -DHOUJI_KMS_ATOMIC \
     "$here/../../houji-7.3-sde/diag/kmstest.c" -o "$w/qemu-atomic" || exit 1
   cp "$(dirname "$img")/ci-only/vkms.ko" "$w/vkms.ko" || exit 1
+  # Supply the runner distribution's regulatory database to virt only.
+  test -s /lib/firmware/regulatory.db || exit 1
+  install -Dm644 /lib/firmware/regulatory.db "$w/lib/firmware/regulatory.db" || exit 1
   cp "$rd" "$w/guest.gz" || exit 1
-  (cd "$w" && printf '%s\n' qemu-dma-heap vkms.ko qemu-kms qemu-atomic | cpio -o -H newc -R 0:0 --quiet | gzip -9n) >> "$w/guest.gz" || exit 1
+  (cd "$w" && printf '%s\n' qemu-dma-heap vkms.ko qemu-kms qemu-atomic lib/firmware lib/firmware/regulatory.db | cpio -o -H newc -R 0:0 --quiet | gzip -9n) >> "$w/guest.gz" || exit 1
   rd="$w/guest.gz"; heap_test=1
 fi
 rc=0
@@ -30,6 +33,10 @@ for want in READY 'modules ok' 'report disk ok' 'redact ok' 'tty1 ok' 'driver uf
   grep -q "HOUJI-INIT: $want" "$log" || { echo "::error::$cpu 缺少检查项: $want"; exit 1; }
 done
 if (( heap_test )); then
+  grep -Fq 'Loaded X.509 cert' "$log" || exit 1
+  if grep -nE 'Problem (parsing|loading) in-kernel X[.]509|module verification failed|regulatory[.]db.*(fail|invalid|malformed)|failed to load regulatory[.]db' "$log"; then
+    echo "::error::$cpu certificate, module or regulatory database failure"; exit 1
+  fi
   for name in system system-movable display system-uncached; do
     grep -qE "^DMA-TEST: /dev/dma_heap/qcom,$name two 12816384-byte buffers ok[[:space:]]*$" "$log" ||
       { echo "::error::$cpu DMA heap qcom,$name"; exit 1; }
