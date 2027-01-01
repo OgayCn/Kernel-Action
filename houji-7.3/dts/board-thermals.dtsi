@@ -18,7 +18,7 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		#io-channel-cells = <1>;
-		interrupts = <0 0x90 1 1>, <0 0x91 1 1>;
+		/* Use the two interrupts-extended entries from pmk8550.dtsi. */
 		pinctrl-names = "default";
 		pinctrl-0 = <&houji_charge_therm_pins>;
 
@@ -62,5 +62,92 @@
 			qcom,ratiometric;
 			qcom,pre-scaling = <1 1>;
 		};
+
+		channel@103 {
+			reg = <ADC5_GEN3_DIE_TEMP(1)>;
+			label = "pm8550_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@203 {
+			reg = <ADC5_GEN3_DIE_TEMP(2)>;
+			label = "pm8550vs_c_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@303 {
+			reg = <ADC5_GEN3_DIE_TEMP(3)>;
+			label = "pm8550vs_d_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@403 {
+			reg = <ADC5_GEN3_DIE_TEMP(4)>;
+			label = "pm8550vs_e_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@603 {
+			reg = <ADC5_GEN3_DIE_TEMP(6)>;
+			label = "pm8550vs_g_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@703 {
+			reg = <ADC5_GEN3_DIE_TEMP(7)>;
+			label = "pm8550b_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@803 {
+			reg = <ADC5_GEN3_DIE_TEMP(8)>;
+			label = "pm8550ve_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
 	};
+};
+
+/* Only expose the alarm functions on the four additional PMICs. */
+&pm8550vs_c_gpios { status = "disabled"; };
+&pm8550vs_c { status = "okay"; };
+&pm8550vs_d_gpios { status = "disabled"; };
+&pm8550vs_d { status = "okay"; };
+&pm8550vs_e_gpios { status = "disabled"; };
+&pm8550vs_e { status = "okay"; };
+&pm8550vs_g_gpios { status = "disabled"; };
+&pm8550vs_g { status = "okay"; };
+
+&pm8550_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(1)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550vs_c_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(2)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550vs_d_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(3)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550vs_e_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(4)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550vs_g_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(6)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550b_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(7)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550ve_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(8)>;
+	io-channel-names = "thermal";
 };

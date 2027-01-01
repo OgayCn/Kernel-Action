@@ -1,7 +1,7 @@
-name: 小米 14 / 7.3.6 KGSL 温区绑定、调频与联合装载
+name: 小米 14 / 7.3.6 GPU 和 PMIC 温区、调频与联合装载
 on:
   push:
-    branches: [port/houji-7.3-kgsl-cooling]
+    branches: [port/houji-7.3-pmic-thermal]
     paths: ['houji-7.3/**', 'houji-7.3-sde/**', '.github/workflows/houji-vendor-ci.yml']
 permissions:
   contents: read
@@ -65,6 +65,16 @@ jobs:
           python3 -B "$H/check-slimbus.py" config "$RUNNER_TEMP/baseline.config" .config
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
           sha256sum .config | tee "$RUNNER_TEMP/config.sha256"
+      - name: 编译主线和 KGSL 设备树并核对温控与 ADC 选择
+        run: |
+          set -euo pipefail
+          K="$RUNNER_TEMP/k"
+          B="$K/arch/arm64/boot/dts/qcom/sm8650-xiaomi-houji"
+          make -s -C "$K" ARCH=arm64 LLVM=1 DTC_FLAGS=-@ qcom/sm8650-xiaomi-houji{,-kgsl}.dtb
+          python3 -E houji-7.3/kgsl/check-dt.py "$B.dtb" "$B-kgsl.dtb"
+          python3 -E houji-7.3/ci/test-pmic.py "$B.dtb" "$B-kgsl.dtb"
+          HOSTCC=clang python3 -B houji-7.3/ci/test-adc.py "$K" "$B.dtb"
+          (cd "$K" && sha256sum -c "$RUNNER_TEMP/config.sha256")
       - name: 准备固定版本的厂商源码
         run: |
           set -euo pipefail

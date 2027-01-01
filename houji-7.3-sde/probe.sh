@@ -102,6 +102,7 @@ done
 python3 -E "$here/dts/check-combined.py" "$q" "$w"
 python3 -E "$here/dts/check-combined.py" "$q" "$w" --rgb
 python3 -E "$here/../houji-7.3/kgsl/tests/test-cooling.py" "$q/$board-kgsl-sde-rgb.dtb"
+python3 -E "$ci/test-pmic.py" "$q/$board"-{kgsl,sde,sde-rgb,kgsl-sde,kgsl-sde-rgb}.dtb "$w"/{kgsl,kgsl-sde,kgsl-sde-rgb}.dtb
 python3 -E "$here/tests/test-profile.py" "$q"
 cp "$q/$board"-{kgsl-sde,kgsl-sde-rgb}.dtb "$out/"
 cp "$q/$board-sde.dtb" "$out/$board-sde-stock.dtb"
