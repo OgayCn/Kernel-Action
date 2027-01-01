@@ -2,7 +2,7 @@ name: 小米 14 / 首阶段快速回放
 # 只复用已经编译成功的上游内核进行离线验证。这里不打包、不上传产物。
 on:
   push:
-    branches: ['port/houji-7.3-android-display', 'port/houji-7.3-module-boot']
+    branches: ['port/houji-7.3-android-display', 'port/houji-7.3-module-boot', 'port/houji-7.3-cma-replay']
     paths: ['houji-7.3-sde/native/**', '.github/workflows/houji-native-replay.yml']
 permissions:
   actions: read
@@ -18,14 +18,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm g++-aarch64-linux-gnu libc6-dev-arm64-cross zstd
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm g++-aarch64-linux-gnu libc6-dev-arm64-cross zstd device-tree-compiler
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 53088180519
+          run-id: ${{ github.ref_name == 'port/houji-7.3-cma-replay' && '53182910022' || '53088180519' }}
           pattern: 'houji-{kernel,initramfs}'
           merge-multiple: true
           path: in
+      - if: github.ref_name == 'port/houji-7.3-cma-replay'
+        run: |
+          set -euo pipefail
+          cd in
+          echo "946d6dc654040c6a4a002534c3f968384160023b634cf8b32cf4287640554697  Image" | sha256sum -c -
+          echo "c46f08c3e4aedbb89ebf53c4252b33f82d2c1a686d040c1ae3a1832dffddb5dc  initramfs.cpio.gz" | sha256sum -c -
+          echo "fccbc235ec24389cc64630e787347ee1efd68cb7c38ffc5a7e323f15e536d1db  ci-only/native-rgb.dtb" | sha256sum -c -
+          echo "13756af945935d9be97e2748a91008d3d9630f2301360a7bf8409a4849e2b392  modules.tar.zst" | sha256sum -c -
       - run: bash houji-7.3-sde/native/ci.sh in listed
   replay:
     if: github.ref_name == 'port/houji-7.3-android-display'

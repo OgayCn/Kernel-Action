@@ -11,6 +11,7 @@ common = joint["common"]
 INIT = """#!/bin/busybox sh
 export PATH=/bin
 exec </dev/null >/dev/console 2>&1
+trap 'echo CLOSURE_FAIL binder; /bin/busybox poweroff -f; while :; do /bin/busybox sleep 1; done' EXIT
 /bin/busybox --install -s /bin || exit 1
 set -eu
 mount -t proc proc /proc
@@ -30,6 +31,7 @@ for name in qcom,system qcom,system-uncached qcom,display; do
 done
 /fixture-binder
 echo END_BINDER
+trap - EXIT
 poweroff -f
 """
 
