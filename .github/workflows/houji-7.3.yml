@@ -98,7 +98,7 @@ jobs:
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/check-cert-list.py" .
           make -s INSTALL_MOD_PATH="$RUNNER_TEMP/m" INSTALL_MOD_STRIP=1 modules_install
           CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3/kgsl/build.sh" . "$O/kgsl"; mv "$O/kgsl"/msm_kgsl.{ko,h} "$O/"; llvm-strip --strip-debug "$O/msm_kgsl.ko"; rm -rf "$O/kgsl"; modinfo "$O/msm_kgsl.ko" | grep -E "vermagic|depends|import_ns"
-          CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3-sde/probe.sh" . "$RUNNER_TEMP/sde"
+          CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3-sde/probe.sh" . "$RUNNER_TEMP/sde" --board-ci
           cp "$RUNNER_TEMP/sde"/{msm_drm.ko,sm8650-xiaomi-houji-sde.dtb} "$O/"; llvm-strip --strip-debug "$O/msm_drm.ko"
           ccache -s | head -12
           cp arch/arm64/boot/Image "$O/"; cp .config "$O/kernel.config"; cp System.map Module.symvers "$O/"

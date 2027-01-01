@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
 # 把小米公开的高通显示驱动（SDE）移植补丁针对 7.3 编译，列出还差什么。移植完成前不产出可用的模块。
-# 用法：probe.sh <内核源码树> <输出目录>。内核已完整编译（有 Module.symvers）时要求全部通过，并输出 msm_drm.ko 和设备树；否则只产出清单
+# 用法：probe.sh <内核源码树> <输出目录> [--joint-guest|--board-ci]。默认不额外安装模块。
 set -euo pipefail
+[[ $# -eq 2 || $# -eq 3 ]] || exit 2
+readonly install_mode=${3:-none}
+case "$install_mode" in
+  none) ;;
+  --joint-guest) test -d "$RUNNER_TEMP/joint-guest/lib/modules" ;;
+  --board-ci) test -d "$RUNNER_TEMP/m/lib/modules"; test -d "$GITHUB_WORKSPACE/out" ;;
+  *) echo "unknown SDE install mode" >&2; exit 2 ;;
+esac
+if [[ $install_mode != none ]]; then
+  test -s "$1/Module.symvers"
+fi
 here=$(cd "$(dirname "$0")" && pwd); k=$(realpath "$1"); out=$(realpath -m "$2"); mkdir -p "$out"; compat="$here/../houji-7.3/kgsl/compat"
 # 小米 14 与 14 Pro 共用的官方源码：vendor_opensource_display-drivers 的 shennong-u-oss
 SDE_COMMIT=abe499b28a74c723bdf619e07add6923d8e3aec8
@@ -145,17 +156,17 @@ if [ "$full" ]; then
   echo '显示驱动编译并链接通过'
   # Optional private install for the joint QEMU test. Keep this separate
   # from both the normal board output and the original guest module tree.
-  if [[ ${3:-} == --joint-guest ]]; then
+  if [[ $install_mode == --joint-guest ]]; then
     test "$k" = "$RUNNER_TEMP/k" && test "$out" = "$RUNNER_TEMP/joint-sde" || exit 1
     test -d "$RUNNER_TEMP/joint-guest/lib/modules"
     make -s -C "$k" ARCH=arm64 LLVM=1 M="$s/msm" module_srcpath="$s" KERNEL_SRC="$k" DISPLAY_ROOT="$s" \
       CONFIG_ARCH_PINEAPPLE=y CONFIG_DRM_MSM_DP= CONFIG_DRM_MSM_DP_MST= \
       INSTALL_MOD_PATH="$RUNNER_TEMP/joint-guest" INSTALL_MOD_STRIP=1 modules_install
     cp "$s/msm/Module.symvers" "$out/Module.symvers"
-  fi
+    echo 'SDE installed in the joint guest only'
   # CI 单独编译同一份 Google 源码的虚拟显示模块。只供 QEMU 使用，
   # 不改手机配置、modules_install 结果或任何 AK3 的 ramdisk。
-  if [[ ${GITHUB_ACTIONS:-} == true && -d "$GITHUB_WORKSPACE/out" ]]; then
+  elif [[ $install_mode == --board-ci ]]; then
     cp -r "$k/drivers/gpu/drm/vkms" "$w/vkms"
     make -s -C "$k" ARCH=arm64 LLVM=1 CC="${CC:-clang}" -j"$(nproc)" \
         M="$w/vkms" CONFIG_DRM_VKMS=m modules
