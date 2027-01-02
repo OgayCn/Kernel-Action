@@ -102,6 +102,8 @@ def build(k, soc):
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder)
         stage(k, soc, out)
+        runpy.run_path(str(here/"service-batches.py"))["stage"](out)
+        runpy.run_path(str(here/"test-service-batches.py"))["test"](out)
         goals = [part+".o" for parts in groups.values() for part in parts]
         subprocess.run(["make", "-s", "-k", "-j2", "ARCH=arm64", "LLVM=1", "M="+str(out), *goals],
                        cwd=k, check=True)
