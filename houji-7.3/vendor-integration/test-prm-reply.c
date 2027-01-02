@@ -37,7 +37,11 @@ static int wait_for_completion_timeout(struct completion *done, int limit);
 
 /* tested */
 
-static struct q6prm live;
+/* The sender owns the instance. Callbacks use its current context, as on GPR.
+ * A static singleton caused GCC 13/14 to mark the unlocked wait unreachable.
+ */
+static struct q6prm *context;
+#define live (*context)
 static int first, second, transport;
 static u32 low, previous;
 
@@ -95,6 +99,8 @@ int main(void)
 {
 	int cases = 0;
 	gpr_device_t dev = {0};
+	struct q6prm model = {0};
+	context = &model;
 	live.gdev = &dev;
 	prm_sequence = 0xffffe;
 	const u32 resources[] = { 0x08001032, 0x08001a6e, 0x0800102c };
@@ -118,6 +124,8 @@ int main(void)
 		previous = pkt.hdr.token;
 		cases++;
 	}
+	assert(cases == 18432);
+	context = NULL;
 	printf("PASS Google PRM %d cases, resources, request/release, stale and duplicate replies, wrap\n", cases);
 	return 0;
 }
