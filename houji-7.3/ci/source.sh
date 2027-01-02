@@ -6,10 +6,12 @@ git init -q "$dst"; cd "$dst"
 git fetch -q --depth=1 --no-tags https://android.googlesource.com/kernel/common "$KERNEL_COMMIT"
 git checkout -q FETCH_HEAD
 while read -r p; do git apply --whitespace=nowarn "$here/patches/$p" || { echo "::error::补丁失败 $p"; exit 1; }; done < "$here/patches/series"
+cp "$here/dsp/houji_dsp_boot.h" drivers/remoteproc/
 # Keep the baseline independent of the board patch series.
 git diff --exit-code "$KERNEL_COMMIT" -- arch/arm64/configs/gki_defconfig
 python3 -B "$here/ci/test-config.py"
 python3 -B "$here/ci/test-module-set.py"
+python3 -B "$here/ci/test-touch-bus.py" .
 python3 -B "$here/ci/test-touch-lifetime.py" .
 python3 -B "$here/ci/test-touch-report.py" .
 python3 -B "$here/ci/test-touch-snapshots.py" .

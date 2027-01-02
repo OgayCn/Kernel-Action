@@ -75,7 +75,7 @@ static void module(const char *name, int load)
 #ifndef GUEST_LOADER_TEST
 #define ATTR_ROOT "/sys/class/touch/touch_dev"
 static unsigned int bound_checks, removal_checks, group_checks;
-static unsigned int queue_checks;
+static unsigned int queue_checks, point_checks;
 
 /* Keep successful runs under the default /dev/kmsg burst limit. */
 static void report_checks(int round)
@@ -88,8 +88,10 @@ static void report_checks(int round)
 
 	CHECK(bound_checks == expected && removal_checks == expected);
 	CHECK(group_checks == expected && queue_checks == expected);
-	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals %u groups of 21 %u ring tests\n",
-		      round, bound_checks, removal_checks, group_checks, queue_checks) > 0);
+	CHECK(point_checks == expected);
+	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals %u groups of 21 %u ring tests %u point tests\n",
+		      round, bound_checks, removal_checks, group_checks, queue_checks, point_checks) > 0);
+	point_checks = 0;
 	bound_checks = removal_checks = group_checks = queue_checks = 0;
 }
 
@@ -190,12 +192,12 @@ static void check_attributes(int present)
 	group_checks++;
 }
 
-static void check_nodes(int present)
+static int check_nodes(int present)
 {
 	static const char *const paths[] = {
 		TOUCH, KNOCK, "/proc/tp_fw_version", "/proc/tp_lockdown_info",
 	};
-	int matches = 0;
+	int matches = 0, evdev = -1;
 	DIR *dir;
 
 	check_attributes(present);
@@ -204,7 +206,7 @@ static void check_nodes(int present)
 	dir = opendir("/dev/input");
 	if (!dir) {
 		CHECK(!present && errno == ENOENT);
-		return;
+		return -1;
 	}
 	for (;;) {
 		char name[128] = {0};
@@ -226,12 +228,15 @@ static void check_nodes(int present)
 		if (!strcmp(name, "synaptics_tcm_touch")) {
 			CHECK(present && ++matches == 1);
 			input_caps(fd, item->d_name);
+			evdev = fd;
+			continue;
 		}
 		CHECK(!close(fd));
 	}
 	CHECK(!closedir(dir) && matches == present);
 	if (present)
 		bound_checks++;
+	return evdev;
 }
 
 static const size_t sizes[] = {10, 25, 45, 1, 1};
@@ -258,6 +263,9 @@ struct view {
 	unsigned char *page[5];
 };
 
+#include "vm-points.h"
+#include "vm-read-frame.h"
+
 #define FRAME_INDEX _IO('T', 4)
 #define NEXT_RAW _IOR('T', 5, int)
 #define PUBLISH_RAW _IOW('T', 5, int)
@@ -276,7 +284,7 @@ static void queue_mask(int fd, int mask)
 	CHECK(poll(&p, 1, 0) == !!mask && p.revents == mask);
 }
 
-static void drain(struct view *v, int fd, int end, int pending)
+static void drain(struct view *v, int fd, int end, int pending, int64_t begin, int64_t finish)
 {
 	struct command msg;
 	int count = pending > 10 ? 10 : pending;
@@ -284,11 +292,9 @@ static void drain(struct view *v, int fd, int end, int pending)
 	queue_mask(fd, ALL_QUEUES);
 	for (int i = end - count; i < end; i++) {
 		int slot = ioctl(fd, FRAME_INDEX, 0UL);
-		int value;
 
 		CHECK(slot == i % 10);
-		memcpy(&value, v->page[0] + slot * 4096, sizeof(value));
-		CHECK(value == i + 1);
+		begin = check_frame(v->page[0] + slot * 4096, i, begin, finish);
 	}
 	CHECK(ioctl(fd, FRAME_INDEX, 0UL) == -1 && errno == EPERM);
 	queue_mask(fd, POLLRDNORM | POLLRDBAND);
@@ -331,8 +337,10 @@ static void queue_test(struct view *v)
 		char text[16];
 		int fd = open("/sys/module/" PEER "/parameters/burst", O_WRONLY | O_CLOEXEC);
 		int len = snprintf(text, sizeof(text), "%d", bursts[j]);
+		int64_t begin = wall_ns(), finish;
 
 		CHECK(fd >= 0 && write(fd, text, len) == len && !close(fd));
+		finish = wall_ns();
 		for (int i = 0; i < bursts[j]; i++) {
 			int value = end + 1;
 
@@ -340,11 +348,11 @@ static void queue_test(struct view *v)
 			CHECK(!ioctl(v->touch, PUBLISH_RAW, 0UL));
 			end++;
 		}
-		drain(v, readers[0], end, bursts[j]);
+		drain(v, readers[0], end, bursts[j], begin, finish);
 		queue_mask(readers[1], ALL_QUEUES);
 		/* Hold the second reader over the first two bursts. */
 		if (j)
-			drain(v, readers[1], end, j == 1 ? end : bursts[j]);
+			drain(v, readers[1], end, j == 1 ? end : bursts[j], begin, finish);
 	}
 	CHECK(!close(readers[1]));
 	queue_checks++;
@@ -357,7 +365,9 @@ static void acquire(struct view *v, int mark)
 	unsigned short geometry[4];
 	int flags = PROT_READ | PROT_WRITE;
 
-	check_nodes(1);
+	int evdev = check_nodes(1);
+
+	CHECK(evdev >= 0);
 	check_status();
 	/* Leave this descriptor unread so seq_file has no cached bytes. */
 	v->resolution = open(ATTR_ROOT "/resolution_factor", O_RDONLY | O_CLOEXEC);
@@ -387,6 +397,7 @@ static void acquire(struct view *v, int mark)
 		CHECK(tail != MAP_FAILED && tail[4095] == mark + i);
 		CHECK(!munmap(tail, 4096));
 	}
+	point_test(v, evdev, mark);
 	queue_test(v);
 	v->watcher = epoll_create1(EPOLL_CLOEXEC);
 	CHECK(v->watcher >= 0);

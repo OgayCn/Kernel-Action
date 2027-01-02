@@ -37,6 +37,15 @@ def guest_tree(dtb, cmd, mode):
     assert "linux,dummy-virt" in sp.check_output(["fdtget", dtb, "/", "compatible"], text=True).split()
     sp.run(["fdtput", "-c", dtb, node], check=True)
     sp.run(["fdtput", "-t", "s", dtb, node, "compatible", "test,houji-queue-only"], check=True)
+    source = "/houji-virtual-panel"
+    tree = sp.check_output(["dtc", "-q", "-I", "dtb", "-O", "dts", dtb], text=True)
+    phandles = {int(x, 0) for x in re.findall(r"phandle = <(0x[0-9a-fA-F]+|[0-9]+)>", tree)}
+    value = str(next(i for i in range(1, 65536) if i not in phandles))
+    sp.run(["fdtput", "-c", dtb, source], check=True)
+    sp.run(["fdtput", "-t", "s", dtb, source, "compatible", "test,houji-virtual-panel"], check=True)
+    for path, key in ((source, "phandle"), (node, "panel")):
+        sp.run(["fdtput", "-t", "u", dtb, path, key, value], check=True)
+        assert sp.check_output(["fdtget", "-t", "u", dtb, path, key], text=True).strip() == value
     shapes = {"MI_TOUCH_MODE_PARAMETERS_SIZE": 5, "MI_GRIP_PARAMETERS_SIZE": 32,
               "MI_CORNERFILTER_AREA_STEP_SIZE": 4}
     entries = re.findall(r'parse_u32_array_param_dt\(np,\s*"(mi_tp,[\w-]+)",\s*[^,;]+,\s*(MI_\w+)\);',
@@ -54,8 +63,10 @@ def verify(log, combined=False):
     assert not re.search(fatal, log), next(line for line in log.splitlines() if re.search(fatal, line))
     assert re.findall(r"HOUJI-VM: (.+)", log) == ["round 1 complete", "round 2 complete", "PASS"]
     expected = 3 if combined else 2
+    assert re.findall(r"HOUJI-FOLLOW: (.+)", log) == [
+        "defer on off on reattach off released"] * (expected * 2)
     assert re.findall(r"HOUJI-CAPS: (.+)", log) == [
-        f"round {n} verified {expected} bindings {expected} removals {expected} groups of 21 {expected} ring tests"
+        f"round {n} verified {expected} bindings {expected} removals {expected} groups of 21 {expected} ring tests {expected} point tests"
         for n in (1, 2)]
     lookup = [f"{m} loaded zsmalloc and zram" for m in ("automatic", "explicit")] if combined else []
     assert re.findall(r"HOUJI-LOOKUP: (.+)", log) == lookup
@@ -104,8 +115,10 @@ def run_guests(kernel, init, probe, modules, extra):
             print(cpu, "PASS two rounds,", len(modules), "distinct modules,", binds,
                   "synthetic peer bindings, N3 sysfs and evdev 263800000000003,",
                   "21 attributes at 0664 per binding, stale sysfs fd, all five mappings,",
-                  "two readers over 10+23+1 frame, command and raw entries per binding")
-    print("No phone, SPI traffic, touch events, Android services or vendor firmware.")
+                  "two readers over 10+23+1 frame, command and raw entries per binding,",
+                  binds, "DRM follower cycles and synthetic multitouch sequences,",
+                  binds * 34, "full 24+1564 byte frames, two rejected inputs per frame")
+    print("No phone, SPI traffic, physical touch input, Android services or vendor firmware.")
 
 
 if __name__ == "__main__":

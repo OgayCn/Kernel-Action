@@ -6,16 +6,16 @@
 #include <linux/platform_device.h>
 #include <linux/of_platform.h>
 #include <linux/power_supply.h>
+#include "vm-follow.h"
 #include "xiaomi_touch.h"
+#include "vm-frame.h"
 
 static struct platform_device *core;
 static struct platform_device *peer;
 static bool ready;
 static int produced;
 
-/* Only this throwaway peer publishes numbered markers. No controller,
- * protocol data, input events or changes to production driver entry points.
- */
+/* Only the throwaway peer publishes the synthetic test pattern. */
 static int burst(const char *val, const struct kernel_param *kp)
 {
 	unsigned int count;
@@ -26,12 +26,11 @@ static int burst(const char *val, const struct kernel_param *kp)
 		return -EINVAL;
 	while (count--) {
 		int values[] = { produced + 1, 73 };
-		int *p = get_raw_data_base(0);
+		int ret = vm_publish(produced);
 
-		if (!p)
-			return -ENODEV;
-		*p = ++produced;
-		notify_raw_data_update(0);
+		if (ret)
+			return ret;
+		produced++;
 		add_common_data_to_buf(0, SET_CUR_VALUE, DATA_MODE_27,
 				       produced <= 10 ? 2 : 1, values);
 	}
@@ -86,6 +85,9 @@ static int __init guest_start(void)
 	of_node_put(np);
 	if (!peer)
 		return -ENODEV;
+	ret = vm_follow_test(&peer->dev);
+	if (ret)
+		goto put;
 
 	core = platform_device_register_simple("houji-touch-core", PLATFORM_DEVID_NONE, NULL, 0);
 	if (IS_ERR(core)) {

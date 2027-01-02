@@ -22,7 +22,7 @@ def markers(combined):
             out.append(f"HOUJI-LOOKUP: {mode} loaded zsmalloc and zram")
     n = 3 if combined else 2
     for i in (1, 2):
-        out.append(f"HOUJI-CAPS: round {i} verified {n} bindings {n} removals {n} groups of 21 {n} ring tests")
+        out.append(f"HOUJI-CAPS: round {i} verified {n} bindings {n} removals {n} groups of 21 {n} ring tests {n} point tests")
         out.append(f"HOUJI-VM: round {i} complete")
     out.append("HOUJI-VM: PASS")
     return out
@@ -33,9 +33,14 @@ def main():
         messages = markers(combined)
         # Keep space for diagnostics within the default ten-message burst.
         assert len(messages) <= 7
-        lines = ["Linux version 7.3.6-android18-houji-test", *messages, "reboot: Power down"]
+        # The peer logs in kernel context, outside the userspace kmsg budget.
+        follow = "HOUJI-FOLLOW: defer on off on reattach off released"
+        lines = ["Linux version 7.3.6-android18-houji-test", *messages,
+                 *([follow] * (6 if combined else 4)), "reboot: Power down"]
         log = "\n".join(lines)
         verify(log, combined)
+        reject(log.replace(follow, "", 1), combined)
+        reject(log + "\n" + follow, combined)
         reject(log, not combined)
         for line in lines:
             reject(log.replace(line, ""), combined)
@@ -43,7 +48,7 @@ def main():
             reject(log + "\n" + message, combined)
         expected = 3 if combined else 2
         reject(log.replace("groups of 21", "groups of 16", 1), combined)
-        for key in ("bindings", "removals", "groups", "ring tests"):
+        for key in ("bindings", "removals", "groups", "ring tests", "point tests"):
             reject(log.replace(f"{expected} {key}", f"0 {key}", 1), combined)
         for bad in ("WARNING:", "Call trace:", "HOUJI-VM: FAIL", "Unknown symbol x"):
             reject(log + "\n" + bad, combined)

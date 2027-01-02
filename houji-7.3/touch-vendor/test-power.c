@@ -7,17 +7,17 @@
 #define HOUJI_POWER_TEST
 struct device { int fault; };
 struct regulator { int votes; };
-static struct regulator analog = { 1 }, io = { 1 }, err;
+static struct regulator analog = { 1 }, io = { 1 }, err, absent;
 static unsigned int faults, lookups, delays;
-#define IS_ERR(p) ((p) == &err)
-#define PTR_ERR(p) ((p) == &err ? -517 : 0)
-static struct regulator *devm_regulator_get(struct device *dev, const char *name)
+#define IS_ERR(p) ((p) == &err || (p) == &absent)
+#define PTR_ERR(p) ((p) == &err ? -517 : (p) == &absent ? -ENODEV : 0)
+static struct regulator *devm_regulator_get_optional(struct device *dev, const char *name)
 {
 	lookups++;
 	if (!strcmp(name, "avdd"))
-		return dev->fault == 1 ? &err : &analog;
+		return dev->fault == 1 ? &err : dev->fault == 3 ? &absent : &analog;
 	assert(!strcmp(name, "iovdd"));
-	return dev->fault == 2 ? &err : &io;
+	return dev->fault == 2 ? &err : dev->fault == 4 ? &absent : &io;
 }
 static void usleep_range(int lo, int hi)
 {
@@ -51,11 +51,11 @@ int main(void)
 	struct houji_rails rails = {0};
 	struct device dev;
 
-	for (int failure = 1; failure <= 2; failure++) {
+	for (int failure = 1; failure <= 4; failure++) {
 		lookups = 0;
 		dev.fault = failure;
-		assert(houji_rails_get(&dev, &rails) == -517 && !rails.avdd && !rails.iovdd);
-		assert(lookups == (unsigned int)failure);
+		assert(houji_rails_get(&dev, &rails) == (failure <= 2 ? -517 : -ENODEV));
+		assert(!rails.avdd && !rails.iovdd && lookups == (failure % 2 ? 1U : 2U));
 		assert(houji_rails_set(&rails, true) == -ENODEV);
 	}
 	dev.fault = 0;
@@ -84,5 +84,5 @@ int main(void)
 		assert(!houji_rails_set(&rails, false));
 		assert(analog.votes == 1 && io.votes == 1);
 	}
-	puts("PASS 2 supply lookup errors, 65536 power sequences, rollback, retry and foreign votes");
+	puts("PASS 4 missing or deferred supplies, 65536 power sequences, rollback, retry and foreign votes");
 }
