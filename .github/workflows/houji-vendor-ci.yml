@@ -1,7 +1,7 @@
 name: 小米 14 / 7.3.6 GPU 和 PMIC 温区、调频与联合装载
 on:
   push:
-    branches: [port/houji-7.3-pmic-thermal]
+    branches: [port/houji-7.3-kgsl-devfreq]
     paths: ['houji-7.3/**', 'houji-7.3-sde/**', '.github/workflows/houji-vendor-ci.yml']
 permissions:
   contents: read
@@ -190,6 +190,8 @@ jobs:
           cd "$RUNNER_TEMP/k"
           export ARCH=arm64 LLVM=1 CCACHE_MAXSIZE=4G CCACHE_COMPILERCHECK="%compiler% --version" KBUILD_BUILD_USER=houji KBUILD_BUILD_HOST=github
           sha256sum -c "$RUNNER_TEMP/config.sha256"
+          ccache --zero-stats
+          trap 'ccache --show-stats' EXIT
           make -j"$(nproc)" -k CC="ccache clang" Image modules > build.log 2>&1 || {
             grep -nE 'error:|error\[|undefined|\*\*\*' build.log | head -80; exit 1; }
           grep -E 'warning:' build.log | sort -u | head -40 || true
