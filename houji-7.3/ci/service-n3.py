@@ -104,6 +104,7 @@ def stage(vendor, soc, out):
     for removed in ("legacy_smc_call", "qtee_shmbridge_is_enabled(", "qtee_shmbridge_flush_shm_buf(",
                     "qtee_shmbridge_inv_shm_buf(", "qseecom_process_listener_from_smcinvoke("):
         assert removed not in text, removed
+    text = runpy.run_path(str(here/"service-n3-mapping.py"))["adjust"](text)
     file.write_text(text, encoding="utf8", newline="\n")
     return dest
 
@@ -137,6 +138,7 @@ def build(k, vendor, soc):
         assert {"qcom_scm_qtee_invoke_smc", "qcom_scm_qtee_callback_response", "qcom_scm_is_available",
                 "qcom_tzmem_bridge_active", compat["registration"]} <= need
         runpy.run_path(str(here/"test-service-n3.py"))["test"](dest/"smcinvoke.c")
+        runpy.run_path(str(here/"test-service-mapping.py"))["test"](dest/"smcinvoke.c")
         runpy.run_path(str(here/"test-service-workers.py"))["test"](dest/"smcinvoke.c", True, n3=True)
         print("N3_EXPORTS", *sorted(exports))
         print("N3_EXTERNAL", *sorted(need))
