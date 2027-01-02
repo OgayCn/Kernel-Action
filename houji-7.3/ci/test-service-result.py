@@ -228,6 +228,95 @@ def test(root, enabled):
     run(transport+constants+"\n"+extract(caller, "int si_object_invoke_ctx_invoke(")+retry_cases)
 
 
+ack_helpers = r"""
+typedef uint32_t u32;
+typedef int32_t s32;
+static u64 value;
+static int trace_count, failure;
+static void trace_si_objcet_do_ctx_invoke_ret(int id, int flags, int i, u64 response, int ret)
+{
+    assert(i == 0 && ++trace_count == calls);
+    assert(!!(flags & OIC_FLAG_BUSY) == (calls == 2));
+    assert(ret == (transport_error == calls ? failure : 0));
+    assert(response == (ret ? UINT64_MAX : calls == 1 && inbound ? QTEE_RESULT_INBOUND_REQ_NEEDED : status));
+}
+static int synthetic_call(int callback, unsigned out, unsigned size, u64 *result, u64 *response)
+{
+    assert(callback == calls && ++calls <= 2 && out == 23 && size == 24);
+    if (transport_error == calls)
+        return failure;
+    *response = calls == 1 && inbound ? QTEE_RESULT_INBOUND_REQ_NEEDED : status;
+    *result = value;
+    return 0;
+}
+static int qcom_scm_qtee_invoke_smc(unsigned in, unsigned len, unsigned out, unsigned size,
+                                   u64 *result, u64 *response)
+{
+    assert(in == 11 && len == 12);
+    return synthetic_call(0, out, size, result, response);
+}
+static int qcom_scm_qtee_callback_response(unsigned out, unsigned size, u64 *result, u64 *response)
+{
+    return synthetic_call(1, out, size, result, response);
+}
+"""
+
+ack_cases = r"""
+int main(void)
+{
+    struct si_object obj = {0};
+    struct si_arg args[2] = {{0}};
+    int count = 0;
+    const u64 statuses[] = {0, 1, 2, 4, UINT32_MAX, 1ULL << 32};
+    const u64 values[] = {0, 1, INT32_MAX, 0x80000000, UINT32_MAX, UINT64_MAX,
+                          0xffffffff80000000ULL, 1ULL << 32, 0xffffffff00000000ULL, 0xffffffff7fffffffULL};
+    (void)observed;
+    (void)result_code;
+    for (unsigned s = 0; s < sizeof(statuses)/sizeof(*statuses); ++s)
+    for (unsigned v = 0; v < sizeof(values)/sizeof(*values); ++v)
+    for (inbound = 0; inbound <= 1; ++inbound)
+    for (transport_error = 0; transport_error <= 1+inbound; ++transport_error)
+    for (failure = -16; failure <= -5; failure += 11)
+    for (output_error = 0; output_error >= -1; --output_error) {
+        struct si_object_invoke_ctx ctx = {0};
+        ctx.in.paddr = 11; ctx.in.msg.size = 12;
+        ctx.out.paddr = 23; ctx.out.msg.size = 24;
+        status = statuses[s]; value = values[v];
+        trace_count = calls = updates = released = fetched = uninit = output_puts = input_puts = revived = 0;
+        int result = 42;
+        int ret = si_object_do_invoke(&ctx, &obj, 0, args, &result);
+        int valid = !transport_error && !status && v < 7;
+        int first_error = transport_error == 1;
+        int update = valid && !value;
+        assert(ret == (first_error ? -EAGAIN : !valid ? -ENODEV : update ? output_error : 0));
+        assert(result == (valid ? (int)value : 42));
+        assert(updates == update && output_puts == (update && output_error ? 2 : 0));
+        assert(calls == (first_error ? 1 : 1+inbound) && calls == trace_count);
+        assert(uninit == 1 && revived == !!transport_error && input_puts == first_error);
+        assert(released == calls-!!transport_error && fetched == released);
+        assert(ctx.flags == (first_error ? 0 : OIC_FLAG_QTEE));
+        ++count;
+    }
+    printf("PASS %d ACK direct cases, result width, callbacks and ownership\n", count);
+}
+"""
+
+
+def test_ack(root):
+    directory = root/"si_ack"
+    header = (directory/"si_core.h").read_text()
+    inbound, = [s for s in header.splitlines() if s.startswith("#define QTEE_RESULT_INBOUND_REQ_NEEDED ")]
+    part = prelude.split("static int si_object_invoke_ctx_invoke(")[0]
+    part = part.replace("struct { struct { void *addr; } msg; } out;",
+                        "struct { unsigned paddr; struct { void *addr; unsigned size; } msg; } in, out;")
+    caller = (directory/"qcom_scm_invoke.c").read_text()
+    core = (directory/"si_core.c").read_text()
+    assert "msleep(" not in caller and "qcom_scm_invoke_smc(" not in caller
+    source = "#define CONFIG_QSEECOM_PROXY 0\n"+inbound+"\n"+part+ack_helpers
+    source += extract(caller, "int si_object_invoke_ctx_invoke(")
+    run(source+extract(core, "int si_object_do_invoke(")+ack_cases)
+
+
 def run(source):
     with tempfile.TemporaryDirectory() as temp:
         src = Path(temp)/"result.c"
@@ -241,3 +330,4 @@ def run(source):
 if __name__ == "__main__":
     for enabled in (False, True):
         test(Path(sys.argv[1]), enabled)
+    test_ack(Path(sys.argv[1]))

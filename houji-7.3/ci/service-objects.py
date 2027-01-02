@@ -16,6 +16,7 @@ PARTS = {
     "si": ["si_core", "si_core_async", "si_core_helpers", "qcom_scm_invoke", "xts/mem-object"],
 }
 PARTS["si_proxy"] = PARTS["si"].copy()
+PARTS["si_ack"] = PARTS["si"].copy()
 CONFIG = "67123fa9f0c036fb15d85822f30f46009c819fd7cad47764d324f2d83f046216"
 
 
@@ -51,6 +52,48 @@ def adapt(si, soc):
          "\n\t\t\t\tret = -ENODEV;"
          "\n\t\t\t\tbreak;"
          "\n\t\t\t}"+marker.removeprefix("\n#endif"))
+    if si.name == "si_ack":
+        # No listener data on ACK. Compile a separate non-FFA, non-proxy
+        # consumer and preserve the full object result until after handoff.
+        edit("si_core.h", "int *result,\n\tu64 *response_type, unsigned int *data);",
+             "u64 *result,\n\tu64 *response_type);")
+        edit("si_core.c", "unsigned int data;\n\tu64 response_type;", "u64 raw_result, response_type;")
+        edit("si_core.c", "si_object_invoke_ctx_invoke(oic, result, &response_type, &data);",
+             "si_object_invoke_ctx_invoke(oic, &raw_result, &response_type);")
+        edit("si_core.c", "if (ret || response_type) {",
+             "if (ret || response_type ||\n\t\t\t    (raw_result != (u32)raw_result &&\n"
+             "\t\t\t     raw_result != (u64)(s32)raw_result)) {")
+        edit("si_core.c", "if (!*result) {\n\t\t\t\tret = update_args(u, oic);",
+             "*result = (s32)raw_result;\n\t\t\tif (!*result) {\n\t\t\t\tret = update_args(u, oic);")
+        file = si/"qcom_scm_invoke.c"
+        source = file.read_text()
+        marker = "/* 6 Sec. retry seems reasonable!? */"
+        assert source.count(marker) == 1
+        # The upstream SCM layer already retries busy calls. Do not nest
+        # the downstream loop or populate outputs after transport failure.
+        file.write_text(source.split(marker)[0]+r"""
+#if IS_ENABLED(CONFIG_QCOM_SI_CORE_MEM_FFA) || IS_ENABLED(CONFIG_QSEECOM_PROXY)
+#error This direct ACK client cannot carry FFA handles or listener data
+#endif
+
+int si_object_invoke_ctx_invoke(struct si_object_invoke_ctx *oic,
+			       u64 *result, u64 *response_type)
+{
+	int ret;
+
+	if (oic->flags & OIC_FLAG_BUSY)
+		ret = qcom_scm_qtee_callback_response(oic->out.paddr, oic->out.msg.size,
+						      result, response_type);
+	else
+		ret = qcom_scm_qtee_invoke_smc(oic->in.paddr, oic->in.msg.size,
+					      oic->out.paddr, oic->out.msg.size,
+					      result, response_type);
+	trace_si_objcet_do_ctx_invoke_ret(oic->context_id, oic->flags, 0,
+					  ret ? ~0ULL : *response_type, ret);
+	return ret;
+}
+""", encoding="utf8", newline="\n")
+        return
     # On transport failure a provider need not populate response_type.
     edit("qcom_scm_invoke.c", "oic->flags, i, *response_type, ret);",
          "oic->flags, i, ret ? ~0ULL : *response_type, ret);")
@@ -71,7 +114,7 @@ def adapt(si, soc):
 def stage(vendor, soc, out):
     xts = vendor/VENDOR/"smcinvoke/si_core_xts"
     roots = {"xts": xts, "separate": xts, "proxy": soc/"drivers/misc",
-             "si": soc/CORE, "si_proxy": soc/CORE}
+             "si": soc/CORE, "si_proxy": soc/CORE, "si_ack": soc/CORE}
     out.mkdir()
     for key, root in roots.items():
         dest = out/key
@@ -92,7 +135,7 @@ def stage(vendor, soc, out):
         if key in ("xts", "separate"):
             includes += [str(vendor/VENDOR/d) for d in (".", "linux", "include/linux", "include/uapi",
                                                        "include/uapi/linux", "include")]
-        elif key in ("si", "si_proxy"):
+        elif key in ("si", "si_proxy", "si_ack"):
             includes.append("$(src)/xts")
         includes += [str(soc/"include"), str(soc/"include/uapi")]
         flags = ["-I"+p for p in includes]
@@ -107,7 +150,7 @@ def stage(vendor, soc, out):
         (dest/"Kbuild").write_text("ccflags-y += "+" ".join(flags)+"\nobj-m += "+key+"_probe.o\n"+
                                   key+"_probe-y := "+" ".join(n+".o" for n in PARTS[key])+"\n",
                                   encoding="ascii", newline="\n")
-    for key in ("si", "si_proxy"):
+    for key in ("si", "si_proxy", "si_ack"):
         adapt(out/key, soc)
 
 
@@ -162,14 +205,19 @@ def compile_objects(k, out):
     assert registration in imports["separate"] and registration not in imports["xts"]
     listener = "qseecom_process_listener_from_smcinvoke"
     assert listener not in imports["si"] and listener in imports["si_proxy"]
-    assert exports["si"] == exports["si_proxy"]
+    assert exports["si"] == exports["si_proxy"] == exports["si_ack"]
+    old = {"qcom_scm_invoke_smc", "qcom_scm_invoke_callback_response"}
+    ack = {"qcom_scm_qtee_invoke_smc", "qcom_scm_qtee_callback_response"}
+    assert old <= imports["si"] and not old & imports["si_ack"]
+    assert ack <= imports["si_ack"] and listener not in imports["si_ack"]
+    print("PASS direct ACK transport imports. No proxy or FFA compatibility claimed.")
     print("PASS proxy-aware SI imports the listener. This checks linkage names only.")
-    for layout in (("si", "xts"), ("si_proxy", "separate", "proxy")):
+    for layout in (("si", "xts"), ("si_proxy", "separate", "proxy"), ("si_ack", "xts")):
         assert sum(len(exports[n]) for n in layout) == len(set.union(*(exports[n] for n in layout)))
         needed = set.union(*(imports[n]-defined[n] for n in layout))
         needed -= set.union(*(exports[n] for n in layout)) | {"__this_module"}
-        print("LAYOUT", layout[1], *sorted(needed), flush=True)
-    print("PASS two mutually exclusive symbol layouts. External imports still need ACK providers.")
+        print("LAYOUT", "ack" if layout[0] == "si_ack" else layout[1], *sorted(needed), flush=True)
+    print("PASS three mutually exclusive symbol layouts. External imports still need ACK providers.")
 
 
 if __name__ == "__main__":
