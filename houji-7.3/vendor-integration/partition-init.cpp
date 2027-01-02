@@ -81,11 +81,26 @@ static void missing(const string& path) {
     ENSURE(lstat(path.c_str(), &st) == -1 && errno == ENOENT);
 }
 
-static void owner(const string& driver, const string& mod) {
+static void owner(const string& driver, const string& mod, const string& bus = "platform") {
     struct stat actual {}, expected {};
-    string path = "/sys/bus/platform/drivers/" + driver + "/module";
+    string path = "/sys/bus/" + bus + "/drivers/" + driver + "/module";
     ENSURE(!stat(path.c_str(), &actual) && !stat(("/sys/module/" + mod).c_str(), &expected));
     ENSURE(actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino);
+}
+
+static void lpass_test() {
+    owner("houji-gpr", "gpr_dlkm", "rpmsg");
+    if (read_file("/graphics-mode") == "base") {
+        missing("/sys/bus/rpmsg/drivers/qcom,apr");
+        missing("/sys/bus/aprbus");
+        missing("/sys/bus/platform/drivers/q6prm-lpass-clock");
+        return;
+    }
+    owner("qcom,apr", "apr", "rpmsg");
+    owner("qcom-apm", "snd_q6apm", "aprbus");
+    owner("qcom-prm", "q6prm", "aprbus");
+    owner("q6prm-lpass-clock", "q6prm_clocks");
+    missing("/sys/bus/platform/devices/6e80000.pinctrl");
 }
 
 static void graphics_test(const string& path) {
@@ -189,7 +204,7 @@ int main() {
     ENSURE(!access("/sys/bus/platform/drivers/qcom,slim-ngd-ctrl", F_OK));
     ENSURE(access("/dev/btfmslim", F_OK) == -1 && errno == ENOENT);
     ENSURE(!access("/sys/bus/rpmsg/drivers/qcom,fastrpc", F_OK));
-    ENSURE(!access("/sys/bus/rpmsg/drivers/houji-gpr", F_OK));
+    lpass_test();
     ENSURE(!access("/sys/bus/i2c/drivers/houji-cs35l41", F_OK));
     ENSURE(!access("/sys/bus/platform/drivers/msm-ext-disp", F_OK));
     ENSURE(read_file("/sys/kernel/snd_card/card_state") == "0");

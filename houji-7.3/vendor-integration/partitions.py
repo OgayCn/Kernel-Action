@@ -20,6 +20,7 @@ TRANSPORT = {"virtio_pci", "virtio_blk"}
 BOARD = set("""fastrpc hci_uart nxp_nci_i2c qcom_battmgr pci_pwrctrl_pwrseq coresight_funnel
                qcom_hv_haptics qcom_q6v5_pas ath12k_wifi7""".split())
 BUS = {"bam_dma", "slimbus", "slim_qcom_ngd_ctrl"}
+LPASS = {"apr", "q6prm", "snd_q6apm", "snd_q6dsp_common", "q6prm_clocks"}
 GRAPHICS = {"msm_drm": "gabe499b28a74-dirty", "msm_kgsl": "g7f4e7b2763c0-dirty"}
 BUILTIN = ["arm_smmu", "nvmem_qfprom", "socinfo"]
 GOVERNORS = ["governor_msm_adreno_tz", "governor_gpubw_mon", "governor_msm_adreno_ro"]
@@ -140,9 +141,18 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
     assert BOARD <= (PHASE["drivers"]["OF"] | {n for _, n in PHASE["drivers"]["BUS"].values()})
     assert not (audio & touch or (audio | touch) & BOARD)
     roots = BOARD | audio | touch | BUS | late
+    # Keep the original vendor-only audio control. In the combined run the
+    # Google LPI controller needs the upstream GPR/PRM route on the N3 DT.
+    assert not resolve(roots, deps) & LPASS
+    if late:
+        runpy.run_path(str(HERE/"lpass-clocks.py"))["audit"](
+            graphics[0]/"sm8650-xiaomi-houji-kgsl-sde-rgb.dtb", root/"modules.alias")
+        assert resolve({"q6prm_clocks"}, deps) == LPASS
+        roots.add("q6prm_clocks")
     sys = resolve(SYSTEM, deps)
     disk = resolve(TRANSPORT, deps)
     vendor = resolve(roots, deps)
+    assert vendor & LPASS == (LPASS if late else set())
     assert len(sys) == 59 and len(disk) == 4 and not (disk & (sys | vendor))
     assert sys & vendor == PHASE["SHARED"]
     assert not (vendor & {"houji_vm_panel", "sched_walt", "mi_schedule", "metis", "os_cpu_perf_actuator"})
