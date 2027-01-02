@@ -1,0 +1,237 @@
+Subject: [PATCH] pinctrl: qcom: require both LPASS clock votes on Houji
+
+Base: Google android18-7.3-lts eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7
+License: GPL-2.0-only
+
+pm_clk_resume() logs a per-clock failure but can return success. On N3
+we need both PRM votes before accessing the LPI registers. Let the bulk
+clock API unwind partial failures and propagate the error to runtime PM.
+Drop our votes on suspend or after managed PM shutdown, before clk_put.
+Keep the PM clock list unchanged on other boards.
+
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+@@ -8,6 +8,8 @@
+ 
+ #include <linux/array_size.h>
+ #include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/gpio/driver.h>
+ 
+ #include "../core.h"
+ 
+@@ -125,6 +127,35 @@
+ 	unsigned int flags;
+ };
+ 
++#define LPI_MAX_NR_GPIO		32
++
++struct lpi_pinctrl {
++	struct device *dev;
++	struct clk_bulk_data votes[2];
++	bool houji_clocks;
++	bool votes_held;
++	struct pinctrl_dev *ctrl;
++	struct gpio_chip chip;
++	struct pinctrl_desc desc;
++	char __iomem *tlmm_base;
++	char __iomem *slew_base;
++	/* Protects from concurrent register updates */
++	struct mutex lock;
++	DECLARE_BITMAP(ever_gpio, LPI_MAX_NR_GPIO);
++	const struct lpi_pinctrl_variant_data *data;
++};
++
++/* Called by runtime PM, or after PM is disabled during devres unwind. */
++static inline void lpi_drop_votes(void *data)
++{
++	struct lpi_pinctrl *pctrl = data;
++
++	if (pctrl->votes_held) {
++		clk_bulk_disable_unprepare(ARRAY_SIZE(pctrl->votes), pctrl->votes);
++		pctrl->votes_held = false;
++	}
++}
++
+ int lpi_pinctrl_probe(struct platform_device *pdev);
+ void lpi_pinctrl_remove(struct platform_device *pdev);
+ 
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -23,21 +23,22 @@
+ 
+ #include "pinctrl-lpass-lpi.h"
+ 
+-#define MAX_NR_GPIO		32
+ #define GPIO_FUNC		0
+ 
+-struct lpi_pinctrl {
+-	struct device *dev;
+-	struct pinctrl_dev *ctrl;
+-	struct gpio_chip chip;
+-	struct pinctrl_desc desc;
+-	char __iomem *tlmm_base;
+-	char __iomem *slew_base;
+-	/* Protects from concurrent register updates */
+-	struct mutex lock;
+-	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
+-	const struct lpi_pinctrl_variant_data *data;
+-};
++static int lpi_access_get(struct lpi_pinctrl *pctrl)
++{
++	int ret;
++
++	ret = pm_runtime_resume_and_get(pctrl->dev);
++	if (ret < 0)
++		return ret;
++	if (pctrl->houji_clocks && !pctrl->votes_held) {
++		pm_runtime_put_autosuspend(pctrl->dev);
++		return -EIO;
++	}
++
++	return 0;
++}
+ 
+ static void __iomem *lpi_gpio_reg(struct lpi_pinctrl *state,
+ 				  unsigned int pin, unsigned int addr)
+@@ -70,7 +71,7 @@
+ {
+ 	int ret;
+ 
+-	ret = pm_runtime_resume_and_get(state->dev);
++	ret = lpi_access_get(state);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -131,7 +132,7 @@
+ 	if (WARN_ON(i == g->nfuncs))
+ 		return -EINVAL;
+ 
+-	ret = pm_runtime_resume_and_get(pctrl->dev);
++	ret = lpi_access_get(pctrl);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -248,7 +249,7 @@
+ 	else
+ 		reg = pctrl->slew_base + LPI_SLEW_RATE_CTL_REG;
+ 
+-	ret = pm_runtime_resume_and_get(pctrl->dev);
++	ret = lpi_access_get(pctrl);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -316,7 +317,7 @@
+ 	 * As per Hardware Programming Guide, when configuring pin as output,
+ 	 * set the pin value before setting output-enable (OE).
+ 	 */
+-	ret = pm_runtime_resume_and_get(pctrl->dev);
++	ret = lpi_access_get(pctrl);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -496,6 +497,37 @@
+ 	return ret;
+ }
+ 
++static int lpi_setup_clocks(struct lpi_pinctrl *pctrl)
++{
++	struct device *dev = pctrl->dev;
++	int ret;
++
++	if (of_device_is_compatible(dev->of_node, "qcom,sm8650-lpass-lpi-pinctrl") &&
++	    of_machine_is_compatible("xiaomi,houji")) {
++		pctrl->votes[0].id = "core";
++		pctrl->votes[1].id = "audio";
++		ret = devm_clk_bulk_get(dev, ARRAY_SIZE(pctrl->votes), pctrl->votes);
++		if (ret)
++			return dev_err_probe(dev, ret, "missing LPASS clocks\n");
++
++		if (clk_is_match(pctrl->votes[0].clk, pctrl->votes[1].clk))
++			return dev_err_probe(dev, -EINVAL, "duplicate LPASS clocks\n");
++
++		pctrl->houji_clocks = true;
++		return devm_add_action_or_reset(dev, lpi_drop_votes, pctrl);
++	}
++
++	ret = devm_pm_clk_create(dev);
++	if (ret)
++		return ret;
++
++	ret = of_pm_clk_add_clks(dev);
++	if (ret < 0 && ret != -ENODEV)
++		return ret;
++
++	return 0;
++}
++
+ int lpi_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	const struct lpi_pinctrl_variant_data *data;
+@@ -513,7 +545,7 @@
+ 	if (!data)
+ 		return -EINVAL;
+ 
+-	if (WARN_ON(data->npins > MAX_NR_GPIO))
++	if (WARN_ON(data->npins > LPI_MAX_NR_GPIO))
+ 		return -EINVAL;
+ 
+ 	pctrl->data = data;
+@@ -531,12 +563,8 @@
+ 					     "Slew resource not provided\n");
+ 	}
+ 
+-	ret = devm_pm_clk_create(dev);
++	ret = lpi_setup_clocks(pctrl);
+ 	if (ret)
+-		return ret;
+-
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0 && ret != -ENODEV)
+ 		return ret;
+ 
+ 	pm_runtime_set_autosuspend_delay(dev, 100);
+diff --git a/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
+@@ -219,8 +219,37 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
++static int sm8650_lpi_resume(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++	int ret;
++
++	if (!pctrl->houji_clocks)
++		return pm_clk_resume(dev);
++	if (pctrl->votes_held)
++		return 0;
++
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(pctrl->votes), pctrl->votes);
++	if (ret)
++		return ret;
++
++	pctrl->votes_held = true;
++	return 0;
++}
++
++static int sm8650_lpi_suspend(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++
++	if (!pctrl->houji_clocks)
++		return pm_clk_suspend(dev);
++
++	lpi_drop_votes(pctrl);
++	return 0;
++}
++
+ static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
++	RUNTIME_PM_OPS(sm8650_lpi_suspend, sm8650_lpi_resume, NULL)
+ };
+ 
+ static struct platform_driver lpi_pinctrl_driver = {
