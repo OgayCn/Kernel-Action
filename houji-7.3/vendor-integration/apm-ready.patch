@@ -1,0 +1,201 @@
+Subject: [PATCH] ASoC: q6apm: require a fresh successful SPF state response
+
+Base: Google android18-7.3-lts eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7 after 0049
+License: GPL-2.0-only
+
+A negative allocation result converted to bool is true. A failed send or
+timeout also used to return the previous state. Separate SPF replies from
+graph commands and match the outstanding token and reversed endpoints.
+Only publish the service after probe succeeds and serialize removal with
+the last readiness query. Do not change the public q6apm type or symbols.
+
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -2,6 +2,8 @@
+ // Copyright (c) 2020, Linaro Limited
+ 
+ #include <dt-bindings/soc/qcom,gpr.h>
++#include <linux/cleanup.h>
++#include <linux/completion.h>
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
+@@ -11,6 +13,7 @@
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/apr.h>
++#include <linux/unaligned.h>
+ #include <linux/wait.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+@@ -147,24 +150,85 @@
+ }
+ 
+ 
+-static int q6apm_get_apm_state(struct q6apm *apm)
+-{
+-	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(0,
+-								APM_CMD_GET_SPF_STATE, 0);
++/* The readiness API exposes a single service. Serialize its publication,
++ * removal and state queries. The receive callback must not take this mutex.
++ */
++static DEFINE_MUTEX(apm_service_lock);
++static DEFINE_SPINLOCK(apm_reply_lock);
++static DECLARE_COMPLETION(apm_state_done);
++static u32 apm_sequence;
++static struct {
++	gpr_device_t *target;
++	struct gpr_hdr request;
++	bool ready;
++} apm_pending;
++
++static void apm_state_reply(gpr_device_t *gdev, const struct gpr_resp_pkt *data)
++{
++	const struct gpr_hdr *req = &apm_pending.request;
++	const struct gpr_hdr *hdr = &data->hdr;
++	unsigned long flags;
++
++	spin_lock_irqsave(&apm_reply_lock, flags);
++	if (apm_pending.target != gdev || hdr->token != req->token ||
++	    hdr->src_domain != req->dest_domain || hdr->dest_domain != req->src_domain ||
++	    hdr->src_port != req->dest_port || hdr->dest_port != req->src_port)
++		goto out;
++
++	if (hdr->opcode == APM_CMD_RSP_GET_SPF_STATE) {
++		if (data->payload_size < (int)sizeof(u32) || !data->payload)
++			goto out;
++		apm_pending.ready = get_unaligned_le32(data->payload) == 1;
++	} else if (hdr->opcode != GPR_BASIC_RSP_RESULT ||
++		   data->payload_size < (int)sizeof(struct gpr_ibasic_rsp_result_t) ||
++		   !data->payload || get_unaligned_le32(data->payload) != APM_CMD_GET_SPF_STATE ||
++		   !get_unaligned_le32((const u8 *)data->payload + sizeof(u32))) {
++		/* A basic acknowledgement alone cannot establish readiness. */
++		goto out;
++	}
++
++	apm_pending.target = NULL;
++	complete(&apm_state_done);
++out:
++	spin_unlock_irqrestore(&apm_reply_lock, flags);
++}
++
++static bool q6apm_get_apm_state(struct q6apm *apm)
++{
++	struct gpr_pkt *pkt __free(kfree) = NULL;
++	unsigned long flags;
++	bool ready;
++	int ret;
++
++	lockdep_assert_held(&apm_service_lock);
++	if (!++apm_sequence)
++		apm_sequence++;
++	pkt = audioreach_alloc_apm_cmd_pkt(0, APM_CMD_GET_SPF_STATE, apm_sequence);
+ 	if (IS_ERR(pkt))
+-		return PTR_ERR(pkt);
+-
+-	q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
+-
+-	return apm->state;
++		return false;
++
++	guard(mutex)(&apm->lock);
++	spin_lock_irqsave(&apm_reply_lock, flags);
++	reinit_completion(&apm_state_done);
++	apm_pending.target = apm->gdev;
++	apm_pending.request = pkt->hdr;
++	apm_pending.ready = false;
++	spin_unlock_irqrestore(&apm_reply_lock, flags);
++
++	ret = gpr_send_pkt(apm->gdev, pkt);
++	ready = ret >= 0 && wait_for_completion_timeout(&apm_state_done, 5 * HZ);
++
++	spin_lock_irqsave(&apm_reply_lock, flags);
++	apm_pending.target = NULL;
++	ready = ready && apm_pending.ready;
++	spin_unlock_irqrestore(&apm_reply_lock, flags);
++	return ready;
+ }
+ 
+ bool q6apm_is_adsp_ready(void)
+ {
+-	if (g_apm)
+-		return q6apm_get_apm_state(g_apm);
+-
+-	return false;
++	guard(mutex)(&apm_service_lock);
++	return g_apm && q6apm_get_apm_state(g_apm);
+ }
+ EXPORT_SYMBOL_GPL(q6apm_is_adsp_ready);
+ 
+@@ -905,9 +969,9 @@
+ 	idr_init(&apm->modules_idr);
+ 
+ 	dev_set_drvdata(dev, apm);
+-	g_apm = apm;
+-
+-	q6apm_get_apm_state(apm);
++
++	scoped_guard(mutex, &apm_service_lock)
++		q6apm_get_apm_state(apm);
+ 
+ 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
+ 	if (ret < 0) {
+@@ -916,15 +980,22 @@
+ 	}
+ 
+ 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
+-	if (ret)
++	if (ret) {
+ 		snd_soc_unregister_component(dev);
+-
+-	return ret;
++		return ret;
++	}
++
++	guard(mutex)(&apm_service_lock);
++	g_apm = apm;
++	return 0;
+ }
+ 
+ static void apm_remove(gpr_device_t *gdev)
+ {
+-	g_apm = NULL;
++	scoped_guard(mutex, &apm_service_lock) {
++		if (g_apm == dev_get_drvdata(&gdev->dev))
++			g_apm = NULL;
++	}
+ 	of_platform_depopulate(&gdev->dev);
+ 	snd_soc_unregister_component(&gdev->dev);
+ }
+@@ -952,17 +1023,22 @@
+ 	if (!apm)
+ 		return 0;
+ 
++	if (hdr->opcode == APM_CMD_RSP_GET_SPF_STATE) {
++		apm_state_reply(gdev, data);
++		return 0;
++	}
++	if (data->payload_size <= 0 || !data->payload)
++		return 0;
++
+ 	result = data->payload;
+-
+ 	switch (hdr->opcode) {
+-	case APM_CMD_RSP_GET_SPF_STATE:
+-		apm->result.opcode = hdr->opcode;
+-		apm->result.status = 0;
+-		/* First word of result it state */
+-		apm->state = result->opcode;
+-		wake_up(&apm->wait);
+-		break;
+ 	case GPR_BASIC_RSP_RESULT:
++		if (data->payload_size < (int)sizeof(*result))
++			return 0;
++		if (result->opcode == APM_CMD_GET_SPF_STATE) {
++			apm_state_reply(gdev, data);
++			return 0;
++		}
+ 		switch (result->opcode) {
+ 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
+ 		case APM_CMD_GRAPH_START:
