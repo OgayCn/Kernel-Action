@@ -1,0 +1,284 @@
+Subject: [PATCH] drm/sde: expose distinct N3 submodes and immutable mi_mode_info
+
+Houji's original public DSI timings carry the SF and panel rates in hskew.
+Keep those timings untouched, including the factory timing whose minimum
+field is the legacy 127 marker. Name the modes at discovery and fixup and
+report the modes actually retained by DRM, in the same order as mode_properties.
+On a missing or unsupported mode, never publish a partial or obsolete table.
+
+Reference: ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1
+(techpacks-mm/src/display-drivers, mi_disp.h and mi_sde_connector.c).
+No mode selection, panel transfer, or timing register changes.
+---
+diff --git a/msm/mi_disp/mi_n3_mode.h b/msm/mi_disp/mi_n3_mode.h
+new file mode 100644
+--- /dev/null
++++ b/msm/mi_disp/mi_n3_mode.h
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef MI_N3_MODE_H
++#define MI_N3_MODE_H
++
++#include "mi_panel_id.h"
++
++struct mi_n3_mode {
++	u32 timing, kind, sf, minimum;
++	const char *label;
++};
++
++/* Only accept encodings from N3 command timings. Do not interpret a
++ * different panel's horizontal skew as a refresh rate.
++ */
++static inline bool mi_n3_decode(const struct drm_display_mode *m, struct mi_n3_mode *out)
++{
++	u32 hz = drm_mode_vrefresh(m);
++	u32 skew = m->hskew;
++
++	if (m->hdisplay != 1200 || m->vdisplay != 2670)
++		return false;
++
++	if (!skew) {
++		if (hz != 120 && hz != 90 && hz != 60 && hz != 40 && hz != 30 && hz != 24)
++			return false;
++		*out = (struct mi_n3_mode){ hz, 0, hz, hz, "normal" };
++		return true;
++	}
++	if (hz != 120)
++		return false;
++
++	out->timing = hz;
++	out->sf = (skew >> 7) & 127;
++	out->minimum = skew & 127;
++	out->kind = skew >> 14;
++	switch (skew) {
++	case 0x7c0a:
++	case 0x7c01:
++		out->label = "idle";
++		break;
++	case 0xbc0a:
++		out->label = "auto";
++		break;
++	case 0xde18:
++		out->label = "qsync";
++		break;
++	case 0x7c7f:
++		/* Factory marker, not a second idle mode. */
++		out->kind = 5;
++		out->label = "test";
++		break;
++	default:
++		return false;
++	}
++	return true;
++}
++
++static inline int mi_n3_name(char *name, size_t size, const struct mi_n3_mode *v)
++{
++	if (v->kind)
++		return snprintf(name, size, "1200x2670x%ucmd@%ux%u%s",
++				v->timing, v->sf, v->minimum, v->label);
++	return snprintf(name, size, "1200x2670x%ucmd", v->timing);
++}
++
++static inline void mi_n3_name_mode(struct dsi_panel *panel, struct drm_display_mode *m)
++{
++	struct mi_n3_mode v;
++	char name[DRM_DISPLAY_MODE_LEN];
++	int len;
++
++	if (!panel || mi_get_panel_id_by_dsi_panel(panel) != N3_PANEL_PA ||
++	    strcmp(m->name, "1200x2670x120cmd") ||
++	    !mi_n3_decode(m, &v) || !v.kind)
++		return;
++	len = mi_n3_name(name, sizeof(name), &v);
++	if (len > 0 && len < sizeof(name))
++		memcpy(m->name, name, len + 1);
++}
++
++#endif
+diff --git a/msm/dsi/dsi_drm.c b/msm/dsi/dsi_drm.c
+--- a/msm/dsi/dsi_drm.c
++++ b/msm/dsi/dsi_drm.c
+@@ -21,6 +21,7 @@
+ #include "mi_disp_print.h"
+ #include "mi_dsi_display.h"
+ #include "mi_panel_id.h"
++#include "mi_n3_mode.h"
+ #endif
+ 
+ #define to_dsi_bridge(x)     container_of((x), struct dsi_bridge, base)
+@@ -606,6 +607,9 @@
+ 
+ 	/* convert back to drm mode, propagating the private info & flags */
+ 	dsi_convert_to_drm_mode(&dsi_mode, adjusted_mode);
++#ifdef MI_DISPLAY_MODIFY
++	mi_n3_name_mode(display->panel, adjusted_mode);
++#endif
+ 	dsi_convert_to_msm_mode(&dsi_mode, &conn_state->msm_mode);
+ 	return true;
+ }
+@@ -1221,6 +1225,9 @@
+ 
+ 		memset(&drm_mode, 0x0, sizeof(drm_mode));
+ 		dsi_convert_to_drm_mode(&modes[i], &drm_mode);
++#ifdef MI_DISPLAY_MODIFY
++		mi_n3_name_mode(display->panel, &drm_mode);
++#endif
+ 		m = drm_mode_duplicate(connector->dev, &drm_mode);
+ 		if (!m) {
+ 			DSI_ERR("failed to add mode %ux%u\n",
+diff --git a/msm/sde/sde_connector.h b/msm/sde/sde_connector.h
+--- a/msm/sde/sde_connector.h
++++ b/msm/sde/sde_connector.h
+@@ -542,6 +542,8 @@
+  * @blob_ext_hdr: Pointer to blob structure for 'ext_hdr_properties' property
+  * @blob_dither: Pointer to blob structure for default dither config
+  * @blob_mode_info: Pointer to blob structure for mode info
++ * @n3_mode_prop: Optional immutable N3 mode metadata
++ * @n3_mode_blob: Connector reference to the last published table
+  * @blob_panel_id: Pointer to blob structure for blob_panel_id
+  * @event_table: Array of registered events
+  * @event_lock: Lock object for event_table
+@@ -614,6 +616,8 @@
+ 	struct drm_property_blob *blob_ext_hdr;
+ 	struct drm_property_blob *blob_dither;
+ 	struct drm_property_blob *blob_mode_info;
++	struct drm_property *n3_mode_prop;
++	struct drm_property_blob *n3_mode_blob;
+ 	struct drm_property_blob *blob_panel_id;
+ 
+ 	struct sde_connector_evt event_table[SDE_CONN_EVENT_COUNT];
+diff --git a/msm/sde/sde_connector.c b/msm/sde/sde_connector.c
+--- a/msm/sde/sde_connector.c
++++ b/msm/sde/sde_connector.c
+@@ -30,6 +30,7 @@
+ #include "mi_disp_debugfs.h"
+ #include "mi_dsi_display.h"
+ #include "mi_disp_lhbm.h"
++#include "mi_n3_mode.h"
+ #endif
+ 
+ #define BL_NODE_NAME_SIZE 32
+@@ -1364,6 +1365,7 @@
+ 		drm_property_blob_put(c_conn->blob_dither);
+ 	if (c_conn->blob_mode_info)
+ 		drm_property_blob_put(c_conn->blob_mode_info);
++	drm_property_blob_put(c_conn->n3_mode_blob);
+ 	if (c_conn->blob_ext_hdr)
+ 		drm_property_blob_put(c_conn->blob_ext_hdr);
+ 
+@@ -2742,6 +2744,68 @@
+ 	/* debugfs under connector->debugfs are deleted by drm_debugfs */
+ }
+ 
++#ifdef MI_DISPLAY_MODIFY
++static int mi_n3_build_modes(struct drm_connector *conn, struct sde_kms_info *info)
++{
++	struct drm_display_mode *m, *prev;
++	struct mi_n3_mode v;
++	char name[DRM_DISPLAY_MODE_LEN];
++	int len;
++
++	list_for_each_entry(m, &conn->modes, head) {
++		if (!mi_n3_decode(m, &v))
++			return -EINVAL;
++		len = mi_n3_name(name, sizeof(name), &v);
++		if (len <= 0 || len >= sizeof(name) || strcmp(m->name, name))
++			return -EINVAL;
++		list_for_each_entry(prev, &conn->modes, head) {
++			if (prev == m)
++				break;
++			if (!strcmp(prev->name, name))
++				return -EINVAL;
++		}
++
++		/* Account for all keys and the final NUL before appending. */
++		if (sizeof(info->data) - info->len < 192)
++			return -ENOSPC;
++		sde_kms_info_add_keystr(info, "mode_name", name);
++		sde_kms_info_add_keyint(info, "timing_refresh_rate", v.timing);
++		sde_kms_info_add_keyint(info, "ddic_mode", v.kind);
++		sde_kms_info_add_keyint(info, "sf_refresh_rate", v.sf);
++		sde_kms_info_add_keyint(info, "ddic_min_refresh_rate", v.minimum);
++	}
++	return 0;
++}
++
++/* Called under the probe's mode_config mutex. A failed refresh must
++ * not leave old metadata alongside a new list of modes.
++ */
++static int mi_n3_publish_modes(struct sde_connector *s, bool populated)
++{
++	struct drm_connector *conn = &s->base;
++	struct sde_kms_info *info = NULL;
++	int rc = 0, clear;
++
++	if (!s->n3_mode_prop)
++		return 0;
++	if (populated) {
++		info = vzalloc(sizeof(*info));
++		rc = info ? mi_n3_build_modes(conn, info) : -ENOMEM;
++		if (!rc && info->len)
++			rc = drm_property_replace_global_blob(conn->dev, &s->n3_mode_blob,
++					info->len + 1, info->data, &conn->base, s->n3_mode_prop);
++	}
++	if (rc || !info || !info->len) {
++		clear = drm_property_replace_global_blob(conn->dev, &s->n3_mode_blob,
++				0, NULL, &conn->base, s->n3_mode_prop);
++		if (clear)
++			rc = clear;
++	}
++	vfree(info);
++	return rc;
++}
++#endif
++
+ static int sde_connector_fill_modes(struct drm_connector *connector,
+ 		uint32_t max_width, uint32_t max_height)
+ {
+@@ -2769,9 +2833,14 @@
+ 	if (rc) {
+ 		SDE_ERROR_CONN(sde_conn,
+ 			"failed to setup mode info prop, rc = %d\n", rc);
+-		return 0;
+-	}
+-
++		mode_count = 0;
++	}
++
++#ifdef MI_DISPLAY_MODIFY
++	rc = mi_n3_publish_modes(sde_conn, mode_count > 0);
++	if (rc)
++		SDE_ERROR_CONN(sde_conn, "N3 mode metadata unavailable, rc = %d\n", rc);
++#endif
+ 	return mode_count;
+ }
+ 
+@@ -3373,6 +3442,19 @@
+ 		msm_property_install_range(&c_conn->property_info, "dyn_transfer_time",
+ 				 0x0, 0, 1000000, 0, CONNECTOR_PROP_DYN_TRANSFER_TIME);
+ 
++#ifdef MI_DISPLAY_MODIFY
++		if (dsi_display && dsi_display->panel &&
++		    mi_get_panel_id_by_dsi_panel(dsi_display->panel) == N3_PANEL_PA) {
++			c_conn->n3_mode_prop = drm_property_create(dev,
++					DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
++					"mi_mode_info", 0);
++			if (c_conn->n3_mode_prop)
++				drm_object_attach_property(&connector->base,
++						c_conn->n3_mode_prop, 0);
++			else
++				SDE_ERROR_CONN(c_conn, "N3 mode property allocation failed\n");
++		}
++#endif
+ 		mutex_lock(&c_conn->base.dev->mode_config.mutex);
+ 		sde_connector_fill_modes(&c_conn->base,
+ 						dev->mode_config.max_width,
+@@ -3687,6 +3769,7 @@
+ 		drm_property_blob_put(c_conn->blob_dither);
+ 	if (c_conn->blob_mode_info)
+ 		drm_property_blob_put(c_conn->blob_mode_info);
++	drm_property_blob_put(c_conn->n3_mode_blob);
+ 	if (c_conn->blob_ext_hdr)
+ 		drm_property_blob_put(c_conn->blob_ext_hdr);
+ 

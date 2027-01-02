@@ -87,6 +87,7 @@ for variant in sde kgsl-sde; do
   python3 -E "$here/dts/n3-rgb.py" check "$stock" "$rgb" --variant "$variant"
   python3 -E "$here/tests/test-n3-commands.py" "$stock" "$rgb"
   HOSTCC=clang python3 "$here/tests/test-dsi-dma.py" "$s" "$k" --dtb "$rgb"
+  HOSTCC=clang python3 "$here/tests/test-n3-modes.py" "$s" "$k" "$rgb"
   python3 -E "$here/dts/check-shared.py" "$stock" "$rgb"
   python3 -E "$ci/check-reserved.py" "$rgb" "$ci/reserved-OS4.0.2.0.XNCCN.txt"
 done

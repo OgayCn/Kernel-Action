@@ -1,4 +1,4 @@
-name: 小米 14 / 7.3.6 多图层同步、温控调频与联合装载
+name: 小米 14 / 7.3.6 N3 刷新模式、多图层同步与联合装载
 on:
   push:
     branches: [port/houji-7.3-kgsl-devfreq]
