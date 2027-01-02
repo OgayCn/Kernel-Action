@@ -7,9 +7,9 @@
  *   - open/release/ioctl/mmap of /dev/metis, /dev/metis_link, /dev/migt,
  *     /dev/xr_fbt and /dev/xr_perf_actuator;
  *   - reads and writes of module parameters (param_attr_show/store), e.g.
- *     /sys/module/metis/parameters/* and /sys/module/migt/parameters/*;
+ *     /sys/module/metis/parameters/ and /sys/module/migt/parameters/;
  *   - open/read/write of the proc files created by metis, migt and
- *     mi_schedule: /proc/migt/**, /proc/package/**, /proc/show_metis_schlat
+ *     mi_schedule under /proc/migt, /proc/package, /proc/show_metis_schlat
  *     and /proc/show_mi_art_mutex_info.
  *
  * Records are kept in a ring buffer in kernel memory and can be read by root
