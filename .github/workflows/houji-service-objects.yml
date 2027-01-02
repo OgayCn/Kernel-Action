@@ -66,6 +66,9 @@ jobs:
           }
           sparse "$T/vendor" https://github.com/ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/securemsm-kernel
           sparse "$T/soc" https://git.codelinaro.org/clo/la/kernel/qcom.git d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi drivers/firmware/qcom/si_core drivers/misc drivers/soc/qcom/mem_buf drivers/dma-buf/heaps
+          git -C "$T/soc" sparse-checkout add drivers/virt/gunyah
+          git -C "$T/soc" checkout --ignore-skip-worktree-bits HEAD -- include/trace/events/gunyah.h drivers/soc/qcom/secure_buffer.c drivers/soc/qcom/trace_secure_buffer.h
+          test -f "$T/soc/drivers/soc/qcom/secure_buffer.c"
       - name: 分别编译三种 SI 配置，共 22 个 ARM64 对象，不链接或加载
         run: |
           set -euo pipefail
@@ -78,6 +81,8 @@ jobs:
         run: python3 -B houji-7.3/ci/service-owner.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/soc"
       - name: 对照编译兼容驱动的直连和代理配置
         run: python3 -B houji-7.3/ci/service-compat.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/vendor" "$RUNNER_TEMP/soc"
+      - name: 仅编译资源管理和内存归属提供方对象，保留未解析的固件接口
+        run: python3 -B houji-7.3/ci/service-rm.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/soc"
       - name: 隔离编译消息池和桥接状态检查，回放分配失败与清理
         run: |
           set -euo pipefail
