@@ -1,0 +1,78 @@
+Subject: [PATCH] drm/sde: read DRAM capability from boot memory nodes
+
+Use the boot cell when available instead of deriving the DRAM name from
+the local UBWC table key. Preserve all GPU and display bank programming.
+Do not infer the memory generation from the board name.
+Reference for DDR labels: ninthcj/SM8650-houji 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1
+(techpacks-mm/src/display-drivers/msm/sde/sde_{hw_util.h,crtc.c}).
+---
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -29,7 +29,7 @@
+ #include <drm/drm_modeset_lock.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_flip_work.h>
+-#include <soc/qcom/of_common.h>
++#include <linux/of.h>
+ #include <linux/version.h>
+ #include <linux/soc/qcom/qcom_sync_file.h>
+ #include <linux/file.h>
+@@ -6756,6 +6756,45 @@
+ 				sde_kms->perf.max_core_clk_rate);
+ }
+ 
++/*
++ * The UBWC bank selector in the legacy catalog is not DRAM metadata.
++ * Look for the bootloader cell on memory nodes, including memory@... .
++ * Do not publish a guess when metadata is absent or inconsistent.
++ */
++static void houji_crtc_add_ddr_version(struct sde_kms_info *info)
++{
++	struct device_node *np;
++	u32 type = 0, value;
++	int len;
++	bool seen = false;
++
++	for_each_node_by_type(np, "memory") {
++		if (!of_device_is_available(np) ||
++		    !of_find_property(np, "ddr_device_type", &len))
++			continue;
++		if (len != sizeof(value) ||
++		    of_property_read_u32(np, "ddr_device_type", &value) ||
++		    (seen && type != value)) {
++			of_node_put(np);
++			return;
++		}
++		type = value;
++		seen = true;
++	}
++
++	switch (type) {
++	case 7:
++		sde_kms_info_add_keystr(info, "DDR version", "DDR4");
++		break;
++	case 8:
++		sde_kms_info_add_keystr(info, "DDR version", "DDR5");
++		break;
++	case 9:
++		sde_kms_info_add_keystr(info, "DDR version", "DDR5X");
++		break;
++	}
++}
++
+ static void sde_crtc_setup_capabilities_blob(struct sde_kms_info *info,
+ 		struct sde_mdss_cfg *catalog)
+ {
+@@ -6784,10 +6823,7 @@
+ 				catalog->mdp[0].ubwc_swizzle);
+ 	}
+ 
+-	if (of_fdt_get_ddrtype() == LP_DDR4_TYPE)
+-		sde_kms_info_add_keystr(info, "DDR version", "DDR4");
+-	else
+-		sde_kms_info_add_keystr(info, "DDR version", "DDR5");
++	houji_crtc_add_ddr_version(info);
+ 
+ 	if (sde_is_custom_client()) {
+ 		/* No support for SMART_DMA_V1 yet */

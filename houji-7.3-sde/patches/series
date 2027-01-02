@@ -26,3 +26,4 @@
 0026-sde-balance-frame-data-mapping-and-notification.patch
 0027-sde-preserve-completed-input-fence-errors.patch
 0028-sde-describe-houji-n3-command-submodes.patch
+0029-sde-read-boot-ddr-version.patch
