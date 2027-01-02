@@ -69,6 +69,7 @@ jobs:
           git -C "$T/soc" sparse-checkout add drivers/virt/gunyah
           git -C "$T/soc" checkout --ignore-skip-worktree-bits HEAD -- include/trace/events/gunyah.h drivers/soc/qcom/secure_buffer.c drivers/soc/qcom/trace_secure_buffer.h
           test -f "$T/soc/drivers/soc/qcom/secure_buffer.c"
+          sparse "$T/pineapple" https://git.codelinaro.org/clo/la/kernel/qcom.git 0b94cea753947904ed0c5919ecc45c930a4544b7 drivers/virt/gunyah arch/arm64/gunyah arch/arm64/include/asm/gunyah arch/arm64/configs/vendor include/linux/gunyah include/soc/qcom include/trace/events
       - name: 分别编译三种 SI 配置，共 22 个 ARM64 对象，不链接或加载
         run: |
           set -euo pipefail
@@ -83,6 +84,8 @@ jobs:
         run: python3 -B houji-7.3/ci/service-compat.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/vendor" "$RUNNER_TEMP/soc"
       - name: 仅编译资源管理和内存归属提供方对象，保留未解析的固件接口
         run: python3 -B houji-7.3/ci/service-rm.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/soc"
+      - name: 独立检查 Pineapple 资源管理、中断、消息队列和门铃接口
+        run: python3 -B houji-7.3/ci/service-pineapple.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/pineapple"
       - name: 隔离编译消息池和桥接状态检查，回放分配失败与清理
         run: |
           set -euo pipefail
