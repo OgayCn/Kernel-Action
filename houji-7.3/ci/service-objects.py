@@ -42,13 +42,20 @@ def adapt(si, soc):
         # The API carries the same 32 result bits through an unsigned pointer.
         edit("si_core.c", "ret = qseecom_process_listener_from_smcinvoke(result,",
              "ret = qseecom_process_listener_from_smcinvoke((uint32_t *)result,")
-        marker = "\n#endif\n\n\t\t\tif (!*result) {\n\t\t\t\tret = update_args(u, oic);"
-        edit("si_core.c", marker,
-             "\n\t\t\t/* Ownership has transferred. Do not retry or publish incomplete output. */"
-             "\n\t\t\tif (ret) {"
-             "\n\t\t\t\tret = -ENODEV;"
-             "\n\t\t\t\tbreak;"
-             "\n\t\t\t}"+marker)
+    # The object result and the transport response are independent. The
+    # inbound callback path above this block keeps its normal dispatch.
+    marker = "\n#endif\n\n\t\t\tif (!*result) {\n\t\t\t\tret = update_args(u, oic);"
+    edit("si_core.c", marker,
+         "\n#endif\n\t\t\t/* Only a final response can carry output. Ownership has transferred. */"
+         "\n\t\t\tif (ret || response_type) {"
+         "\n\t\t\t\tret = -ENODEV;"
+         "\n\t\t\t\tbreak;"
+         "\n\t\t\t}"+marker.removeprefix("\n#endif"))
+    # On transport failure a provider need not populate response_type.
+    edit("qcom_scm_invoke.c", "oic->flags, i, *response_type, ret);",
+         "oic->flags, i, ret ? ~0ULL : *response_type, ret);")
+    edit("qcom_scm_invoke.c", "\t\tmsleep(SCM_EBUSY_WAIT_MS);",
+         "\t\tif (i + 1 < SCM_EBUSY_MAX_RETRY)\n\t\t\tmsleep(SCM_EBUSY_WAIT_MS);")
     # Compile against the two original provider declarations only. Never shadow
     # the ACK SCM header, define substitute functions or claim link support.
     vendor = (soc/"include/linux/firmware/qcom/qcom_scm.h").read_text()

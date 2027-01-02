@@ -24,7 +24,7 @@ prelude = r"""
 #define EINVAL 22
 #define ENODEV 19
 #define EOPNOTSUPP 95
-#define IS_ENABLED(x) 1
+#define IS_ENABLED(x) (x)
 #define pr_err(...)
 #define pr_debug(...)
 #define pr_err_ratelimited(...)
@@ -44,7 +44,8 @@ struct si_object_invoke_ctx {
 struct si_arg { struct si_object *o; };
 struct { int (*qseecom_process_listener_from_smcinvoke)(uint32_t *, u64 *, unsigned *); } qseecom_fun_ops;
 static int observed, updates, released, fetched, uninit, output_puts, input_puts, revived, calls;
-static int status, result_code, output_error, transport_error, inbound;
+static u64 status;
+static int result_code, output_error, transport_error, inbound;
 #define cookie 0
 #define SI_OT_USER 1
 #define SI_OT_ROOT 2
@@ -71,32 +72,48 @@ static int si_object_invoke_ctx_invoke(struct si_object_invoke_ctx *c,
         int *result, u64 *response, unsigned *data)
 {
     assert(++calls <= 2);
+    if (transport_error == calls)
+        return -1;
     *response = (calls == 1 && inbound) ? QTEE_RESULT_INBOUND_REQ_NEEDED : status;
     *result = result_code;
     *data = 0;
-    return transport_error;
+    return 0;
 }
 """
 cases = r"""
+static int finish;
+static int synthetic(uint32_t *result, u64 *response, unsigned int *data)
+{
+    if (finish)
+        *response = 0;
+    return 0;
+}
+
 int main(void)
 {
     struct si_object obj = {0};
     struct si_arg args[2] = {{0}};
     int count = 0;
-    for (int listener = 0; listener <= 1; ++listener)
-    for (status = 0; status <= 2; ++status)
+    const u64 responses[] = {0, 1, 2, 4, UINT32_MAX, 1ULL << 32};
+    for (int listener = 0; listener <= (CONFIG_QSEECOM_PROXY ? 3 : 0); ++listener)
+    for (unsigned n = 0; n < sizeof(responses)/sizeof(*responses); ++n)
     for (result_code = 0; result_code <= 1; ++result_code)
     for (inbound = 0; inbound <= 1; ++inbound)
     for (output_error = 0; output_error >= -1; --output_error) {
-        qseecom_fun_ops.qseecom_process_listener_from_smcinvoke = listener ?
-            __qseecom_process_listener_from_smcinvoke : NULL;
+        status = responses[n];
+        finish = listener == 3;
+        qseecom_fun_ops.qseecom_process_listener_from_smcinvoke = listener >= 2 ?
+            synthetic : listener ? __qseecom_process_listener_from_smcinvoke : NULL;
         struct si_object_invoke_ctx ctx = {0};
         observed = updates = released = fetched = uninit = output_puts = input_puts = revived = calls = 0;
         int result = -1;
         int ret = si_object_do_invoke(&ctx, &obj, 0, args, &result);
-        int update = !status && !result_code;
-        assert(observed == (status ? (listener ? -EOPNOTSUPP : -EAGAIN) : 0));
-        assert(ret == (status ? -ENODEV : (update ? output_error : 0)));
+        int pending = status == 1 || status == 2;
+        int terminal = !status || (pending && finish);
+        int update = terminal && !result_code;
+        assert(observed == (CONFIG_QSEECOM_PROXY && pending && listener < 2 ?
+                            (listener ? -EOPNOTSUPP : -EAGAIN) : 0));
+        assert(ret == (!terminal ? -ENODEV : (update ? output_error : 0)));
         assert(result == result_code && updates == update);
         assert(output_puts == (update && output_error ? 2 : 0));
         assert(released == 1+inbound && fetched == released && calls == released);
@@ -106,26 +123,112 @@ int main(void)
     struct si_object_invoke_ctx ctx = {0};
     int result;
     inbound = calls = revived = input_puts = uninit = updates = released = fetched = 0;
-    transport_error = -1;
+    transport_error = 1;
     assert(si_object_do_invoke(&ctx, &obj, 0, args, &result) == -EAGAIN);
     assert(calls == 1 && input_puts == 1 && revived == 1 && uninit == 1);
     assert(!updates && !released && !fetched);
-    printf("PASS %d synthetic listener/result cases plus initial transport failure\n", count);
+    ctx = (struct si_object_invoke_ctx){0};
+    calls = revived = input_puts = uninit = updates = released = fetched = 0;
+    inbound = 1;
+    transport_error = 2;
+    assert(si_object_do_invoke(&ctx, &obj, 0, args, &result) == -ENODEV);
+    assert(calls == 2 && !input_puts && revived == 1 && uninit == 1);
+    assert(!updates && released == 1 && fetched == 1 && ctx.flags == OIC_FLAG_QTEE);
+    printf("PASS proxy=%d %d synthetic results, initial and callback transport failure\n",
+           CONFIG_QSEECOM_PROXY, count);
 }
 """
 
 
-def main(root):
-    core = (root/"si_proxy/si_core.c").read_text()
-    header = (root/"si_proxy/si_core.h").read_text()
+transport = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint64_t u64;
+#define OIC_FLAG_BUSY 1
+#define pr_err(...)
+struct si_object_invoke_ctx { int flags, context_id; };
+static int attempts, sleeps, busy, final, traces;
+static u64 recorded;
+static void msleep(int delay)
+{
+    assert(delay == 30 && sleeps + 1 == attempts);
+    sleeps++;
+}
+static void trace_si_objcet_do_ctx_invoke_ret(int id, int flags, int i, u64 response, int ret)
+{
+    assert(id == 42 && (flags == 0 || flags == 1));
+    assert(i == busy && ret == (busy == 200 ? -EBUSY : final));
+    traces++;
+    recorded = response;
+}
+static int dispatch(int callback, struct si_object_invoke_ctx *ctx, int *result,
+                    u64 *response, unsigned *data)
+{
+    assert(callback == ctx->flags && sleeps == attempts);
+    if (++attempts <= busy)
+        return -EBUSY;
+    if (!final) {
+        *result = -1;
+        *response = UINT64_C(0x100000002);
+        *data = 51;
+    }
+    return final;
+}
+#define invoke_direct_smc(...) dispatch(0, __VA_ARGS__)
+#define invoke_callback_smc(...) dispatch(1, __VA_ARGS__)
+"""
+
+retry_cases = r"""
+int main(void)
+{
+    int total = 0;
+    for (int cb = 0; cb <= 1; cb++)
+    for (busy = 0; busy <= 200; busy++)
+    for (int failure = 0; failure <= 1; failure++) {
+        struct si_object_invoke_ctx ctx = {cb, 42};
+        int result = 11;
+        u64 response = 75;
+        unsigned data = 10;
+        final = failure ? -EIO : 0;
+        attempts = sleeps = traces = 0;
+        recorded = 0;
+        int rc = si_object_invoke_ctx_invoke(&ctx, &result, &response, &data);
+        assert(rc == (busy == 200 ? -EBUSY : final));
+        assert(attempts == (busy == 200 ? 200 : busy + 1));
+        assert(sleeps == attempts - 1 && traces == 1);
+        assert(recorded == (rc ? UINT64_MAX : UINT64_C(0x100000002)));
+        assert(result == (rc ? 11 : -1) && data == (rc ? 10 : 51));
+        total++;
+    }
+    printf("PASS %d direct and callback retry cases, trace and final sleep\n", total);
+}
+"""
+
+
+def test(root, enabled):
+    directory = root/("si_proxy" if enabled else "si")
+    core = (directory/"si_core.c").read_text()
+    header = (directory/"si_core.h").read_text()
     client = (root/"separate/qseecom.c").read_text()
     proxy = (root/"proxy/qseecom_proxy.c").read_text()
     assert ".qseecom_process_listener_from_smcinvoke = __qseecom_process_listener_from_smcinvoke," in client
     inbound, = [s for s in header.splitlines() if s.startswith("#define QTEE_RESULT_INBOUND_REQ_NEEDED ")]
-    source = inbound+"\n"+prelude+extract(header, "enum qseecom_qceos_cmd_status {")+";\n"
+    source = "#define CONFIG_QSEECOM_PROXY "+str(int(enabled))+"\n"+inbound+"\n"+prelude
+    if enabled:
+        source += extract(header, "enum qseecom_qceos_cmd_status {")+";\n"
     source += extract(client, "static int __qseecom_process_listener_from_smcinvoke(")
-    source += extract(proxy, "int qseecom_process_listener_from_smcinvoke(")
+    if enabled:
+        source += extract(proxy, "int qseecom_process_listener_from_smcinvoke(")
     source += extract(core, "int si_object_do_invoke(")+cases
+    run(source)
+    caller = (directory/"qcom_scm_invoke.c").read_text()
+    constants = "\n".join(s for s in caller.splitlines() if s.startswith("#define SCM_EBUSY_"))
+    run(transport+constants+"\n"+extract(caller, "int si_object_invoke_ctx_invoke(")+retry_cases)
+
+
+def run(source):
     with tempfile.TemporaryDirectory() as temp:
         src = Path(temp)/"result.c"
         binfile = src.with_suffix(".exe")
@@ -136,4 +239,5 @@ def main(root):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    for enabled in (False, True):
+        test(Path(sys.argv[1]), enabled)
