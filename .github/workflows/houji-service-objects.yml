@@ -108,3 +108,8 @@ jobs:
           git -C "$K" apply -R "$C/service-lifetime.patch"
           trap - EXIT
           sha256sum -c "$RUNNER_TEMP/pre-rm.sha256"
+      - name: 验证 Pineapple 内存通知注册和解绑，检查调用两端的真实依赖
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          HOSTCC="gcc -fsanitize=undefined -fno-sanitize-recover=all" python3 -B houji-7.3/ci/service-notify.py "$T/k" "$T/soc" "$T/pineapple"
