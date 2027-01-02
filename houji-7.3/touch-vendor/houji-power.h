@@ -17,12 +17,13 @@ struct houji_rails {
 
 static int houji_rails_get(struct device *dev, struct houji_rails *rails)
 {
-	struct regulator *analog = devm_regulator_get(dev, "avdd");
+	/* Both rails are mandatory. Optional lookup forbids dummy supplies. */
+	struct regulator *analog = devm_regulator_get_optional(dev, "avdd");
 	struct regulator *io;
 
 	if (IS_ERR(analog))
 		return PTR_ERR(analog);
-	io = devm_regulator_get(dev, "iovdd");
+	io = devm_regulator_get_optional(dev, "iovdd");
 	if (IS_ERR(io))
 		return PTR_ERR(io);
 	rails->avdd = analog;

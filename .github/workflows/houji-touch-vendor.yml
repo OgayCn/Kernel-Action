@@ -1,7 +1,7 @@
 name: 小米 14 / 7.3.6 N3 触摸模块编译与虚拟机验证
 on:
   push:
-    branches: [port/houji-7.3-touch-vendor]
+    branches: [port/houji-7.3-touch-vendor, port/houji-7.3-touch-events, port/houji-7.3-touch-follower, port/houji-7.3-touch-frames]
     paths: ['houji-7.3/touch-vendor/**', '.github/workflows/houji-touch-vendor.yml']
 permissions:
   contents: read
@@ -47,19 +47,24 @@ jobs:
           set -euo pipefail; cd "$RUNNER_TEMP/k"; export ARCH=arm64 LLVM=1
           clang --version | head -1; rustc --version; rustc --version | grep -q "$(. "$GITHUB_WORKSPACE/houji-7.3/PINS.env"; echo "$RUST_REVISION")"; bindgen --version; pahole --version
           make -s gki_defconfig
-          scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/houji-7.3/houji.config" >/dev/null
+          board="$GITHUB_WORKSPACE/houji-7.3"
+          # check-config resolves the ACK pin relative to the fragment.
+          test -s "$board/PINS.env"
+          cat "$board/houji.config" "$board/mobile.config" > "$board/system-ci.config"
+          scripts/kconfig/merge_config.sh -m .config "$board/system-ci.config" >/dev/null
           make -s olddefconfig
           make rustavailable
-          python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-config.py" "$GITHUB_WORKSPACE/houji-7.3/houji.config" .config
+          python3 "$board/ci/check-config.py" "$board/system-ci.config" .config
           grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
           sha256sum .config
-          source "$GITHUB_WORKSPACE/houji-7.3/ci/vendor.env"
-          echo "$VENDOR_CONFIG_SHA256  .config" > "$RUNNER_TEMP/config.sha256"
+          # Same configuration as system validation run 53282130927.
+          echo "67123fa9f0c036fb15d85822f30f46009c819fd7cad47764d324f2d83f046216  .config" > "$RUNNER_TEMP/config.sha256"
           sha256sum -c "$RUNNER_TEMP/config.sha256"
       - name: 核对 N3 帧格式、面板及平台驱动的失败路径
         run: |
           set -euo pipefail
           cd houji-7.3/touch-vendor
+          python3 -B test-vm-log.py
           for test in core frame panel power spi connect panel-id session wake ring; do
             gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
               "test-$test.c" -o "$RUNNER_TEMP/test-$test"
@@ -84,8 +89,12 @@ jobs:
           )
           make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
           python3 -B "$H/probe.py" prepare "$T/k" "$T/vendor" "$T/probe"
+          python3 -B "$H/test-points.py" "$T/probe"
           mkdir "$T/peer"
           cp "$H/vm-panel.c" "$T/peer/houji_vm_panel.c"
+          cp "$H/vm-follow.h" "$H/houji-panel.h" "$T/peer/"
+          cp "$H/vm-frame.h" "$T/peer/"
+          python3 -B "$H/vm-frame.py" "$T/probe" "$T/peer"
           {
             echo 'obj-m += houji_vm_panel.o'
             echo "ccflags-y += -I$T/probe/xiaomi -DTOUCH_KNOCK_SUPPORT -DTOUCH_FOD_SUPPORT -DTOUCH_THP_SUPPORT"
@@ -126,7 +135,7 @@ jobs:
           make "${opts[@]}" M="$T/probe" modules_install
           make "${opts[@]}" M="$T/peer" modules_install
           (cd "$T/k" && sha256sum -c "$T/config.sha256")
-      - name: 两种 QEMU 虚拟机检查五处共享内存和设备重新绑定
+      - name: 两种 QEMU 虚拟机检查 DRM 跟随、触点事件、五处共享内存和重新绑定
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP"

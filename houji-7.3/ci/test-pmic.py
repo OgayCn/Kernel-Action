@@ -18,7 +18,62 @@ def cells(*args):
     return struct.pack(f">{len(args)}I", *args)
 
 
+prime = b"/thermal-zones/cpu7-middle-thermal"
+limit = prime+b"/trips/cpu7-passive"
+binding = prime+b"/cooling-maps/map0"
+x4 = b"/cpus/cpu@700"
+ddr = b"/thermal-zones/ddr-thermal"
+ddr_trip = ddr+b"/trips/ddr-passive"
+ddr_map = ddr+b"/cooling-maps/map0"
+
+
+def check_cpu_cooling(t, soc):
+    for cpu, names in enumerate((("",), ("",), *(("top-", "bottom-"),)*5,
+                                 ("top-", "middle-", "bottom-"))):
+        for name in names:
+            zone = f"/thermal-zones/cpu{cpu}-{name}thermal".encode()
+            critical = zone + b"/trips/cpu%d-critical" % cpu
+            assert t[critical][b"type"] == b"critical\0"
+            assert t[critical][b"temperature"] == cells(110000)
+            assert t[critical][b"hysteresis"] == cells(1000)
+            assert t[critical].get(b"status", b"okay\0") == b"okay\0"
+    sensor = soc + b"/thermal-sensor@c229000"
+    assert t[sensor][b"reg"][:8] == cells(0, 0xc229000)
+    assert t[prime][b"thermal-sensors"] == t[sensor][b"phandle"] + cells(2)
+    assert t[prime][b"polling-delay-passive"] == cells(250)
+    assert t[prime][b"polling-delay"] == cells(0)
+    assert t[limit][b"type"] == b"passive\0"
+    assert t[limit][b"temperature"] == cells(90000)
+    assert t[limit][b"hysteresis"] == cells(5000)
+    assert t[binding][b"trip"] == t[limit][b"phandle"]
+    assert t[binding][b"cooling-device"] == t[x4][b"phandle"] + cells(1, 1)
+    assert t[x4][b"#cooling-cells"] == cells(2)
+    assert t[x4][b"compatible"] == b"arm,cortex-x4\0"
+    epss = soc + b"/cpufreq@17d91000"
+    domain = t[epss][b"phandle"] + cells(2)
+    assert {p for p, node in t.items() if node.get(b"qcom,freq-domain") == domain} == {x4}
+    assert t[ddr][b"thermal-sensors"] == t[sensor][b"phandle"] + cells(13)
+    assert t[ddr][b"polling-delay-passive"] == cells(10)
+    assert t[ddr][b"polling-delay"] == cells(0)
+    for name, temp, hyst in ((b"passive", 90000, 5000), (b"hot", 110000, 1000), (b"critical", 115000, 0)):
+        node = t[ddr + b"/trips/ddr-" + name]
+        assert node[b"type"] == name + b"\0" and node[b"temperature"] == cells(temp)
+        assert node[b"hysteresis"] == cells(hyst) and node.get(b"status", b"okay\0") == b"okay\0"
+    assert t[ddr_map][b"trip"] == t[ddr_trip][b"phandle"]
+    shared = [b"/cpus/cpu@%x00" % i for i in (2, 3, 4)]
+    group = t[epss][b"phandle"] + cells(3)
+    assert {p for p, node in t.items() if node.get(b"qcom,freq-domain") == group} == set(shared)
+    assert all(t[p][b"#cooling-cells"] == cells(2) for p in shared)
+    assert t[ddr_map][b"cooling-device"] == b"".join(
+        t[p][b"phandle"] + cells(0xffffffff, 0xffffffff) for p in shared + [x4])
+    for p in (limit, binding, x4, epss, ddr_trip, ddr_map, *shared):
+        while p:
+            assert t[p].get(b"status", b"okay\0") in (b"ok\0", b"okay\0")
+            p = p.rsplit(b"/", 1)[0]
+
+
 def validate(t, bus):
+    check_cpu_cooling(t, bus.rsplit(b"/", 1)[0])
     handles = {a[b"phandle"]: n for n, a in t.items() if b"phandle" in a}
     assert len(handles) == sum(b"phandle" in a for a in t.values())
 
@@ -80,7 +135,24 @@ def test(path):
     t = props(path.read_bytes(), {})
     bus = (b"/soc" if b"/soc" in t else b"/soc@0") + b"/spmi@c400000"
     validate(t, bus)
-    cases = []
+    cases = [(prime, b"thermal-sensors", t[prime][b"thermal-sensors"][:4] + cells(3)),
+             (prime, b"polling-delay-passive", cells(0)),
+             (limit, b"temperature", cells(110000)),
+             (limit, b"hysteresis", cells(0)),
+             (limit, b"type", b"hot\0"),
+             (binding, b"trip", cells(0)),
+             (binding, b"cooling-device", t[x4][b"phandle"] + cells(0, 1)),
+             (binding, b"cooling-device", t[b"/cpus/cpu@600"][b"phandle"] + cells(1, 1)),
+             (b"/cpus/cpu@600", b"qcom,freq-domain", t[x4][b"qcom,freq-domain"]),
+             (x4, b"status", b"disabled\0"),
+             (ddr, b"thermal-sensors", t[prime][b"thermal-sensors"]),
+             (ddr, b"polling-delay-passive", cells(0)),
+             (ddr_trip, b"hysteresis", cells(0)),
+             (ddr_map, b"trip", t[limit][b"phandle"]),
+             (ddr_map, b"cooling-device", t[ddr_map][b"cooling-device"][:-12]),
+             (ddr_map, b"cooling-device", t[ddr_map][b"cooling-device"][12:]),
+             (ddr+b"/trips/ddr-critical", b"type", b"passive\0"),
+             (prime+b"/trips/cpu7-critical", b"temperature", cells(115000))]
     for sid in chips:
         pmic = bus + b"/pmic@%x" % sid
         alarm = pmic + b"/temp-alarm@a00"
@@ -96,7 +168,8 @@ def test(path):
         except AssertionError:
             continue
         raise AssertionError((node, key))
-    print(path.name, "PASS 51 thermal references, 7 PMIC alarms, 16 ADC inputs,", len(cases), "negative cases")
+    print(path.name, "PASS 51 thermal references, 7 PMIC alarms, 16 ADC inputs,",
+          "15 critical CPU trips, prime and DDR frequency limits,", len(cases), "negative cases")
 
 
 if __name__ == "__main__":

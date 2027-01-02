@@ -219,13 +219,31 @@ static void producer(const char *path, const char *heap, int start)
 	_exit(0);
 }
 
-static void transfer(const char *path, const char *heap)
+/* The producer is blocked on the control pipe. Force an idle read without
+ * adding another transaction that would apply its own priority. */
+static void idle_read(int fd)
+{
+	int flags = fcntl(fd, F_GETFL);
+	uint32_t buf[256];
+	struct binder_write_read wr = {
+		.read_size = sizeof(buf), .read_buffer = (uintptr_t)buf,
+	};
+
+	TEST(flags >= 0 && !(flags & O_NONBLOCK));
+	TEST(!fcntl(fd, F_SETFL, flags | O_NONBLOCK));
+	TEST(ioctl(fd, BINDER_WRITE_READ, &wr) == -1 && errno == EAGAIN);
+	TEST(!fcntl(fd, F_SETFL, flags));
+	priority_is(SERVER_NICE);
+}
+
+static void transfer(const char *path, const char *heap, int floor)
 {
 	int pipefd[2], status;
+	int oneway = floor < SERVER_NICE ? floor : SERVER_NICE;
 	void *map;
 	struct stat st;
 	struct flat_binder_object manager = {
-		.hdr.type = BINDER_TYPE_BINDER, .flags = FLAT_BINDER_FLAG_ACCEPTS_FDS | NODE_NICE,
+		.hdr.type = BINDER_TYPE_BINDER, .flags = FLAT_BINDER_FLAG_ACCEPTS_FDS | floor,
 	};
 
 	TEST(pipe2(pipefd, O_CLOEXEC) == 0);
@@ -274,9 +292,12 @@ static void transfer(const char *path, const char *heap)
 		TEST(req.code == code && !!(req.flags & TF_ONE_WAY) == async);
 		TEST(req.data_size == sizeof(ack) && !req.offsets_size);
 		TEST(!memcmp(&ack, (void *)req.data.ptr.buffer, sizeof(ack)));
-		priority_is(async ? SERVER_NICE : NODE_NICE);
+		priority_is(async ? oneway : floor);
 		command(binder, BC_FREE_BUFFER, &req.data.ptr.buffer, sizeof(req.data.ptr.buffer));
-		if (!async) {
+		priority_is(async ? oneway : floor);
+		if (async) {
+			idle_read(binder);
+		} else {
 			ack = 45;
 			command(binder, BC_REPLY, &reply, sizeof(reply));
 			priority_is(SERVER_NICE);
@@ -286,13 +307,14 @@ static void transfer(const char *path, const char *heap)
 	TEST(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	TEST(munmap(map, MAP_LEN) == 0 && close(binder) == 0);
 	alarm(0);
-	printf("BINDER NICE %s sync=3 reply=9 oneway=9 floor=11 restored=9\n", path);
+	printf("BINDER NICE %s sync=3 reply=9 oneway=%d free=%d idle=9 floor=%d restored=9\n",
+	       path, oneway, oneway, floor);
 	printf("BINDER CLAMP %s receiver=128:768 sender=512:896,640:960,64:512\n", path);
 	printf("BINDER PASS %s %s\n", path, heap);
 	fflush(stdout);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	struct utsname uts;
 	const char model[] = "linux,dummy-virt";
@@ -302,8 +324,10 @@ int main(void)
 	TEST(fd >= 0 && read(fd, buf, sizeof(buf)) == sizeof(model) && !memcmp(buf, model, sizeof(model)));
 	TEST(close(fd) == 0 && getpid() != 1 && uname(&uts) == 0);
 	TEST(!strncmp(uts.release, "7.3.6-android18-houji-", strlen("7.3.6-android18-houji-")));
-	transfer("/dev/binder", "/dev/dma_heap/qcom,system");
-	transfer("/dev/hwbinder", "/dev/dma_heap/qcom,system-uncached");
-	transfer("/dev/vndbinder", "/dev/dma_heap/qcom,display");
+	TEST(argc == 1 || (argc == 2 && !strcmp(argv[1], "--raise-floor")));
+	int floor = argc == 1 ? NODE_NICE : 5;
+	transfer("/dev/binder", "/dev/dma_heap/qcom,system", floor);
+	transfer("/dev/hwbinder", "/dev/dma_heap/qcom,system-uncached", floor);
+	transfer("/dev/vndbinder", "/dev/dma_heap/qcom,display", floor);
 	return 0;
 }

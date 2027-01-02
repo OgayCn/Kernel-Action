@@ -24,20 +24,29 @@ no_discard || stop "discard after rescan"
 echo "WP-TEST: discard disabled before IO and after rescan"
 P=/sys/module/ufshcd_core/parameters
 if [ "$(cat $P/houji_overlay)" = Y ]; then
-    /bin/busybox mkdir -p /tmp /mnt; mount -t tmpfs tmpfs /tmp
+    /bin/busybox mkdir -p /tmp /mnt; mount -t tmpfs tmpfs /tmp || stop "tmpfs failed"
     drop() { sync; echo 3 >/proc/sys/vm/drop_caches; }
     rd() { dd if=/dev/sda bs=4096 skip=$1 count=$2 2>/dev/null; }
     [ "$(cat /sys/block/sda/ro)" = 0 ] && echo "WP-TEST: disk looks writable"
-    # 空白区间：原有随机数据必须读成全零
-    rd 8192 1024 | tr -d '\000' | head -c 1 | grep -q . && echo "WP-TEST: range had data"
-    echo 0:8192:4096 >$P/houji_blank; drop
-    [ "$(rd 8192 4096 | tr -d '\000' | wc -c)" = 0 ] && echo "WP-TEST: blank range hidden"
+    # Check full reads before comparing binary data. A newline is nonzero too.
+    sample() {
+        rd "$1" "$2" >/tmp/sample || stop "sample read failed"
+        [ "$(wc -c </tmp/sample)" -eq "$(($2 * 4096))" ] || stop "sample short read"
+        cmp -n "$(($2 * 4096))" /tmp/sample /dev/zero >/dev/null
+    }
+    sample 8192 1024
+    [ "$?" = 1 ] || stop "expected nonzero sample"
+    echo "WP-TEST: range had data"
+    echo 0:8192:4096 >$P/houji_blank || stop "blank request failed"
+    drop
+    sample 8192 4096 || stop "expected zero sample"
+    echo "WP-TEST: blank range hidden"
     # 写入 100..355 块后，跨边界读取必须是“旧+新+旧”
     rd 60 40 >/tmp/a; dd if=/dev/urandom of=/tmp/new bs=4096 count=256 2>/dev/null; rd 356 40 >/tmp/c; cat /tmp/a /tmp/new /tmp/c >/tmp/want
     dd if=/tmp/new of=/dev/sda bs=4096 seek=100 conv=notrunc,fsync 2>/dev/null; drop
     rd 60 336 | cmp - /tmp/want && echo "WP-TEST: mixed read correct"
     dd if=/tmp/new of=/dev/sda bs=4096 seek=8200 count=16 conv=notrunc,fsync 2>/dev/null; drop
-    rd 8200 16 | cmp -n 65536 - /tmp/new && [ "$(rd 8192 8 | tr -d '\000' | wc -c)" = 0 ] && echo "WP-TEST: write inside blank range"
+    rd 8200 16 | cmp -n 65536 - /tmp/new && sample 8192 8 && echo "WP-TEST: write inside blank range"
     # 完整文件系统：格式化、写入、卸载、重新挂载
     mke2fs -b 4096 /dev/sda >/dev/null 2>&1; drop; mount -t ext4 /dev/sda /mnt && cp /tmp/new /mnt/f && umount /mnt; drop
     mount -t ext4 /dev/sda /mnt && cmp /mnt/f /tmp/new && echo "WP-TEST: filesystem survives remount"; umount /mnt

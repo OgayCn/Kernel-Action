@@ -42,6 +42,8 @@ HOSTCC=clang python3 "$here/tests/test-workers.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-vbif.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-power.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-crtc.py" "$s"
+HOSTCC=clang python3 "$here/tests/test-ddr-version.py" "$s"
+HOSTCC=clang python3 "$here/tests/test-followers.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-frame-data.py" "$s"
 HOSTCC=clang python3 "$here/tests/test-prime.py" "$s" "$k"
 HOSTCC=clang python3 "$here/tests/test-prime-vmap.py" "$s" "$k"
@@ -105,6 +107,12 @@ python3 -E "$here/dts/check-combined.py" "$q" "$w"
 python3 -E "$here/dts/check-combined.py" "$q" "$w" --rgb
 python3 -E "$here/../houji-7.3/kgsl/tests/test-cooling.py" "$q/$board-kgsl-sde-rgb.dtb"
 python3 -E "$ci/test-pmic.py" "$q/$board"-{kgsl,sde,sde-rgb,kgsl-sde,kgsl-sde-rgb}.dtb "$w"/{kgsl,kgsl-sde,kgsl-sde-rgb}.dtb
+if [[ $install_mode == --board-ci ]]; then
+  for feature in CPU_FREQ_THERMAL THERMAL_DEFAULT_GOV_STEP_WISE QCOM_TSENS; do
+    grep -qx "CONFIG_${feature}=y" "$k/.config"
+  done
+  python3 -E "$ci/test-prime.py" "$k" "$q/$board-kgsl-sde-rgb.dtb"
+fi
 python3 -E "$here/tests/test-profile.py" "$q"
 cp "$q/$board"-{kgsl-sde,kgsl-sde-rgb}.dtb "$out/"
 cp "$q/$board-sde.dtb" "$out/$board-sde-stock.dtb"

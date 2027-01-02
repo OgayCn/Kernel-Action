@@ -98,3 +98,5 @@
 0100-ASoC-q6apm-require-fresh-state.patch
 0101-ASoC-q6prm-match-clock-replies.patch
 0102-scsi-ufs-houji-check-mcq-window.patch
+0103-remoteproc-houji-android-dsp-votes.patch
+0104-input-houji-require-real-supplies.patch

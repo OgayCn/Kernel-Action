@@ -9,10 +9,14 @@
 #define container_of(p,t,f) ((t *)((char *)(p) - offsetof(t,f)))
 #define GFP_KERNEL 0
 #define SPI_CONTROLLER_HALF_DUPLEX 1
-#define PSU_REGULATOR 1
+#define SPI_CONTROLLER_NO_RX 2
+#define SPI_CONTROLLER_NO_TX 4
+#define SPI_MODE_0 0
+#define PSU_REGULATOR 0
+static int dt_spi_mode;
 struct device { struct device *parent; int of_node; void *data; };
 struct controller { int flags; };
-struct spi_device { struct device dev; struct controller *controller; int bits_per_word, max_speed_hz; };
+struct spi_device { struct device dev; struct controller *controller; int bits_per_word, max_speed_hz; unsigned int mode; };
 struct platform_device { struct device dev; };
 struct spi_transfer { int state; };
 struct syna_hw_pct_data { int pinctrl, pinctrl_state_active; };
@@ -109,6 +113,7 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw, struct device *d)
 		return -517;
 	hw->bdata_rst.reset_gpiod = hw->bdata_attn.irq_gpiod = 1;
 	hw->bdata_pwr.psu = PSU_REGULATOR;
+	hw->bdata_io.spi_mode = dt_spi_mode;
 	return 0;
 }
 static int gpiod_is_active_low(int n) { return n && !fault(); }
@@ -176,9 +181,24 @@ int main(void)
 	owner = &spi.dev;
 	assert(syna_spi_probe(&spi) == -ENODEV);
 	owner->of_node = 1;
-	ctl.flags = SPI_CONTROLLER_HALF_DUPLEX;
-	assert(syna_spi_probe(&spi) == -EOPNOTSUPP);
+	for (int flags = 1; flags < 8; flags++) {
+		ctl.flags = flags;
+		assert(syna_spi_probe(&spi) == -EOPNOTSUPP && !houji_spi_claimed);
+	}
 	ctl.flags = 0;
+	for (int bit = 0; bit < 32; bit++) {
+		spi.mode = 1U << bit;
+		assert(syna_spi_probe(&spi) == -EINVAL && !houji_spi_claimed);
+	}
+	spi.mode = 0;
+	spi.max_speed_hz--;
+	assert(syna_spi_probe(&spi) == -EINVAL && !houji_spi_claimed);
+	spi.max_speed_hz++;
+	for (dt_spi_mode = 3; dt_spi_mode; dt_spi_mode--) {
+		assert(syna_spi_probe(&spi) == -EINVAL && !spi.bits_per_word);
+		release();
+	}
+	puts("PASS 7 controller flag combinations, 32 SPI mode bits, clock and 3 vendor modes");
 	for (int i = 1; i <= 12; i++) {
 		step = 0;
 		fail = i;

@@ -739,14 +739,13 @@ edit 904 1 1
 end
 file xiaomi/xiaomi_touch_device.c
 base 699c1561e5d1c03ec6db79f977af4ea00d37ca5fec6d0213e5b5b18d5be65bcf
-result 0d37d4f5e0f7c8d234c4bff127e5424c964d80e44075e5fe5dd24b56682968de
+result a4c3698767321dca4fa6c3359dd0f40b49eeed724e0e326f4f638242cd662bcd
 edit 65 1 2
 +#include "houji-session.h"
-+static unsigned long finger_report_point_bitmap;
++static unsigned long finger_report_point_bitmap[MAX_TOUCH_PANEL_COUNT];
 edit 72 1 1
 +	report_point_mmap_base = vmalloc_user(PAGE_SIZE);
-edit 77 1 1
-+	finger_report_point_bitmap = 0;
+edit 77 1 0
 edit 92 2 1
 +	vfree(report_point_mmap_base);
 edit 98 1 1
@@ -793,9 +792,12 @@ edit 150 0 5
 edit 151 1 2
 +	if (ret) {
 +		report_point_mmap_addr_release();
+edit 157 0 1
++	finger_report_point_bitmap[touch_id] = 0;
 edit 158 1 0
 edit 174 2 0
-edit 177 0 2
+edit 177 0 3
++	finger_report_point_bitmap[touch_id] = 0;
 +	input_unregister_device(input_dev);
 +	mutex_destroy(&ts_report_mutex[touch_id]);
 edit 267 1 0
@@ -804,20 +806,24 @@ edit 273 0 3
 +	if ((u32)report_point->finger.prop[FINGER_SLOT] >= MAX_TOUCH_ID)
 +		return NULL;
 edit 282 1 1
-+		__set_bit(report_point->finger.prop[FINGER_SLOT], &finger_report_point_bitmap);
++		__set_bit(report_point->finger.prop[FINGER_SLOT], &finger_report_point_bitmap[touch_id]);
 edit 286 1 1
-+		__clear_bit(report_point->finger.prop[FINGER_SLOT], &finger_report_point_bitmap);
++		__clear_bit(report_point->finger.prop[FINGER_SLOT], &finger_report_point_bitmap[touch_id]);
+edit 288 1 1
++	if (!finger_report_point_bitmap[touch_id]) {
 edit 339 0 2
 +	if (event_count > PAGE_SIZE / sizeof(*event))
 +		return -EINVAL;
-edit 342 4 7
+edit 342 4 9
 +		hal_report_piont_t point;
 +
 +		memcpy(&point, &event[index], sizeof(point));
 +		if (point.input_style == INPUT_STYLE_FINGER) {
-+			input_dev = report_finger_event(touch_id, &point);
++			/* A dropped slot must not suppress an earlier contact sync. */
++			input_dev = report_finger_event(touch_id, &point) ?: input_dev;
 +		} else if (point.input_style == INPUT_STYLE_STYLUS) {
-+			stylus_input_dev = report_stylus_event(touch_id, &point);
++			stylus_input_dev = report_stylus_event(touch_id, &point) ?:
++				stylus_input_dev;
 edit 347 1 1
 +			LOG_ERROR("input style %d is invalid", point.input_style);
 end
