@@ -176,6 +176,14 @@ def stage(k, soc, out):
             text = text.replace("gh_error_remap(", "gunyah_error_remap(").replace("GH_ERROR_", "GUNYAH_ERROR_")
         if name == "gh_msgq.c":
             text = text.replace('#include "hcall_msgq.h"', '')
+            # The receive hypercall has no flag argument. Blocking and
+            # one-shot behavior are handled by the public caller.
+            assert text.count("rx_flags") == 2
+            text = text.replace("size_t *recv_size, u64 rx_flags)", "size_t *recv_size)")
+            text = text.replace("recv_size, flags);", "recv_size);")
+            text = text.replace("\t/* Discard the driver specific flags, and keep only HVC specifics */\n"
+                                "\trx_flags &= GH_MSGQ_HVC_FLAGS_MASK;\n\n", "")
+            assert "rx_flags" not in text and "tx_flags &= GH_MSGQ_HVC_FLAGS_MASK;" in text
             text = text.replace("\nstruct gh_msgq_cap_table *gh_msgq_alloc_entry(", "\nstatic struct gh_msgq_cap_table *gh_msgq_alloc_entry(")
             text = text.replace("struct gh_hcall_msgq_recv_resp resp = {};", "size_t received = 0;\n\tbool ready = false;")
             text = text.replace("struct gh_hcall_msgq_send_resp resp = {};", "bool ready = false;")
