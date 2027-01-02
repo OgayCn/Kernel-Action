@@ -7,8 +7,11 @@ import subprocess
 import sys
 
 load = runpy.run_path(str(Path(__file__).with_name("check-config.py")))["load"]
+# PAS_TEE defaults to m on ARCH_QCOM and matches OP-TEE, not QCOMTEE.
+# The static pool is a hidden default under TEE_DMABUF_HEAPS and HAS_IOMEM.
 wanted = {"TEE": "m", "QCOMTEE": "m", "QCOM_TZMEM_MODE_GENERIC": "n",
-          "QCOM_TZMEM_MODE_SHMBRIDGE": "y", "TEE_DMABUF_HEAPS": "y"}
+          "QCOM_TZMEM_MODE_SHMBRIDGE": "y", "TEE_DMABUF_HEAPS": "y",
+          "OPTEE_STATIC_PROTMEM_POOL": "y", "QCOM_PAS_TEE": "m"}
 needed = {"qcom_scm_qtee_invoke_smc", "qcom_scm_qtee_callback_response",
           "qcom_tzmem_shm_bridge_create", "qcom_tzmem_shm_bridge_delete", "tee_device_register"}
 
@@ -27,7 +30,9 @@ def config(before, after):
     require(delta == wanted, "review effective configuration changes")
     for k in ("QCOM_SCM", "QCOM_TZMEM", "RUST", "ANDROID_BINDER_IPC_RUST", "MODULES", "MODVERSIONS"):
         require(after["CONFIG_"+k] == "y", k)
-    require(after["CONFIG_QCOM_QSEECOM"] == "n", "QSEECOM changed")
+    require(after["CONFIG_QCOM_QSEECOM"] == "n" and after.get("CONFIG_OPTEE", "n") == "n",
+            "unexpected secondary driver")
+    require(after["CONFIG_QCOM_PAS"] == "y", "PAS core changed")
 
 
 def symbols(exports, imports):
@@ -46,11 +51,16 @@ def inspect():
         _, name, provider, *_ = row.split()
         require(name not in exports, "duplicate "+name)
         exports[name] = provider
-    for name in ("tee", "qcomtee/qcomtee"):
-        mod = "drivers/tee/"+name+".ko"
+    for mod in ("drivers/tee/tee.ko", "drivers/firmware/qcom/qcom_pas_tee.ko",
+                "drivers/tee/qcomtee/qcomtee.ko"):
         record = subprocess.check_output(["modinfo", mod], text=True)
         require("7.3.6-android18-houji" in record, "kernel release")
-        if name == "tee":
+        if mod == "drivers/tee/tee.ko":
+            continue
+        if mod.endswith("/qcom_pas_tee.ko"):
+            raw = subprocess.check_output(["llvm-nm", "--undefined-only", mod], text=True)
+            require("tee_client_open_context" in raw and "tee_client_invoke_func" in raw, "PAS imports")
+            print("PASS separate PAS TEE client built. This client matches OP-TEE only.")
             continue
         aliases = subprocess.check_output(["modinfo", "-F", "alias", mod], text=True).splitlines()
         require("platform:qcomtee" in aliases, "missing platform alias")
