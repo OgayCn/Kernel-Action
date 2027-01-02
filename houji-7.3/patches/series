@@ -94,3 +94,6 @@
 0096-certs-exclude-alignment-from-X509-list.patch
 0097-scsi-sd-disable-discard-on-protected-houji-UFS.patch
 0098-dma-buf-houji-dedicated-display-cma.patch
+0099-pinctrl-houji-lpass-votes.patch
+0100-ASoC-q6apm-require-fresh-state.patch
+0101-ASoC-q6prm-match-clock-replies.patch

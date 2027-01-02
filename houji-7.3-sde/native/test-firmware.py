@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 joint = runpy.run_path(str(Path(__file__).with_name("test-closure.py")))
-SIZES = {"ci-sqe": 85364, "ci-gmu": 78588, "ci-zap": 12088}
+SIZES = {"ci-sqe": 85364, "ci-gmu": 78588, "ci-zap": 12088, "ci-late": 8193}
 
 
 def fixture():
@@ -45,13 +45,17 @@ def main():
              "proc": None, "sys": None, "dev": None, "dev/console": (5, 1), "dev/null": (1, 3),
              "supply": None, "fixture.erofs": fixture(), "test_firmware.ko": args.module.read_bytes()}
     rd = joint["common"]["archive"](files, executables=("init",))
-    markers = ["FW_OK before 0"]
-    for name, size in SIZES.items():
+    markers = ["FW_OK before 0", "FW_OK delayed mount 4"]
+    for name in ("ci-late", "ci-no-async", "ci-late", "ci-sqe", "ci-gmu", "ci-zap"):
+        if name == "ci-no-async":
+            markers.append("FW_OK ci-no-async 0")
+            continue
+        size = SIZES[name]
         if name == "ci-zap":
             markers.append("FW_OK ci-absent 0")
         markers.extend([f"FW_COPY {name} {size}/{size}", f"FW_OK {name} {size}"])
     markers.append("FW_OK done")
-    joint["run"](args, "firmware fallback, EROFS sendfile, byte comparison and missing file",
+    joint["run"](args, "firmware fallback, async delayed EROFS mount, cancellation, retry and byte comparison",
                  rd, markers, entry="/init", observed_prefix="FW_")
     print(*markers, sep="\n")
 

@@ -81,3 +81,12 @@ def audit(board, index):
             continue
         raise AssertionError("accepted ambiguous or missing clock path")
     print("PASS N3 ADSP GPR APM PRM LPASS clock votes, negative cases", len(cases)+2, flush=True)
+
+
+if __name__ == "__main__":
+    import sys
+    modules, *boards = map(Path, sys.argv[1:])
+    index, = modules.glob("lib/modules/*/modules.alias")
+    assert len(boards) == 2
+    for dtb in boards:
+        audit(dtb, index)

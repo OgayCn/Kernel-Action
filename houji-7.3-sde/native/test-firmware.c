@@ -26,6 +26,7 @@
 } } while (0)
 #define FORCE "/proc/sys/kernel/firmware_config/force_sysfs_fallback"
 #define TRIGGER "/sys/class/misc/test_firmware/trigger_request"
+#define ASYNC "/sys/class/misc/test_firmware/trigger_async_request"
 
 static int file(const char *path, int flags)
 {
@@ -55,12 +56,13 @@ static void check_value(const char *path, const char *value, size_t n)
 	close(fd);
 }
 
-static void request(const char *name, int missing)
+static void request(const char *name, int missing, int async)
 {
-	int fd = file(TRIGGER, O_WRONLY);
+	int fd = file(async ? ASYNC : TRIGGER, O_WRONLY);
 	ssize_t rc = write(fd, name, strlen(name));
+	// lib/test_firmware.c maps a NULL async callback to ENOMEM.
 	if (missing)
-		CHECK(rc == -1 && errno == ENOENT);
+		CHECK(rc == -1 && errno == (async ? ENOMEM : ENOENT));
 	else
 		CHECK(rc == (ssize_t)strlen(name));
 	close(fd);
@@ -109,14 +111,16 @@ static void compare(int input, size_t size)
 	close(result);
 }
 
-static void transfer(int sock, const char *name, size_t size)
+enum mode { SYNC_LOAD, ASYNC_LOAD, ASYNC_BEFORE_MOUNT };
+
+static void transfer(int sock, const char *name, size_t size, enum mode mode)
 {
 	char path[160];
 	int source = -1, status;
 	pid_t child = fork();
 	CHECK(child >= 0);
 	if (!child) {
-		request(name, !size);
+		request(name, !size, mode != SYNC_LOAD);
 		_exit(0);
 	}
 	expect_add(sock, name);
@@ -125,6 +129,17 @@ static void transfer(int sock, const char *name, size_t size)
 	snprintf(path, sizeof(path), "/sys/class/firmware/%s/data", name);
 	int data = file(path, O_WRONLY);
 	snprintf(path, sizeof(path), "/supply/%s", name);
+	if (mode == ASYNC_BEFORE_MOUNT) {
+		// Four Android-style retry intervals. No remote processor or real firmware.
+		for (int i = 0; i < 4; i++) {
+			CHECK(access(path, F_OK) == -1 && errno == ENOENT);
+			CHECK(waitpid(child, &status, WNOHANG) == 0);
+			CHECK(!usleep(100000));
+		}
+		CHECK(!mount("/dev/loop0", "/supply", "erofs",
+			     MS_RDONLY | MS_NOEXEC | MS_NODEV | MS_NOSUID, NULL));
+		dprintf(1, "FW_OK delayed mount 4\n");
+	}
 	if (!size) {
 		CHECK(access(path, F_OK) == -1 && errno == ENOENT);
 		put(loading, "-1");
@@ -158,25 +173,28 @@ int main(void)
 	int loop = file("/dev/loop0", O_RDONLY);
 	int image = file("/fixture.erofs", O_RDONLY);
 	CHECK(ioctl(loop, LOOP_SET_FD, image) == 0);
-	CHECK(!mount("/dev/loop0", "/supply", "erofs",
-		     MS_RDONLY | MS_NOEXEC | MS_NODEV | MS_NOSUID, NULL));
 	int mod = file("/test_firmware.ko", O_RDONLY);
 	CHECK(!syscall(SYS_finit_module, mod, "", 0));
 	close(mod);
 	check_value(FORCE, "0\n", 2);
 	check_value("/proc/sys/kernel/firmware_config/ignore_sysfs_fallback", "0\n", 2);
 	set("/sys/class/firmware/timeout", "10");
-	request("ci-sqe", 1);
+	request("ci-sqe", 1, 0);
+	compare(-1, 0);
+	request("ci-late", 1, 1);
 	compare(-1, 0);
 	dprintf(1, "FW_OK before 0\n");
 	int sock = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
 	struct sockaddr_nl addr = { .nl_family = AF_NETLINK, .nl_groups = 1 };
 	CHECK(sock >= 0 && !bind(sock, (struct sockaddr *)&addr, sizeof(addr)));
 	set(FORCE, "1");
-	transfer(sock, "ci-sqe", 85364);
-	transfer(sock, "ci-gmu", 78588);
-	transfer(sock, "ci-absent", 0);
-	transfer(sock, "ci-zap", 12088);
+	transfer(sock, "ci-late", 8193, ASYNC_BEFORE_MOUNT);
+	transfer(sock, "ci-no-async", 0, ASYNC_LOAD);
+	transfer(sock, "ci-late", 8193, ASYNC_LOAD);
+	transfer(sock, "ci-sqe", 85364, SYNC_LOAD);
+	transfer(sock, "ci-gmu", 78588, SYNC_LOAD);
+	transfer(sock, "ci-absent", 0, SYNC_LOAD);
+	transfer(sock, "ci-zap", 12088, SYNC_LOAD);
 	set(FORCE, "0");
 	CHECK(!umount("/supply"));
 	CHECK(ioctl(loop, LOOP_CLR_FD, 0) == 0);

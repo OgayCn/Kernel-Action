@@ -14,6 +14,12 @@ python3 -B "$here/ci/test-touch-lifetime.py" .
 python3 -B "$here/ci/test-touch-report.py" .
 python3 -B "$here/ci/test-touch-snapshots.py" .
 python3 -B "$here/ci/test-fastrpc.py" .
+git diff --check -- drivers/pinctrl/qcom/pinctrl-lpass-lpi.{c,h} drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c \
+    sound/soc/qcom/qdsp6/{q6apm,q6prm}.c
+for test in lpass-votes apm-ready prm-reply; do
+    HOSTCC='gcc -fsanitize=undefined -fno-sanitize-recover=all' \
+        python3 -B "$here/vendor-integration/test-$test.py" .
+done
 cp "$here"/dts/* arch/arm64/boot/dts/qcom/
 echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8650-xiaomi-houji.dtb sm8650-xiaomi-houji-kgsl.dtb' >> arch/arm64/boot/dts/qcom/Makefile
 echo "已套用 $(wc -l < "$here/patches/series") 个补丁"

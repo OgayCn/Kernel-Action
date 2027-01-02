@@ -128,6 +128,15 @@ python3 -B houji-7.3-sde/native/test-observe.py --kernel in/Image \
 
 `test-firmware.py` 创建只读压缩 EROFS，内含 85,364、78,588 和 12,088 字节的不同合成数据，覆盖 SQE、GMU 和 ZAP 的文件大小。客体先检查系统启用回退前的查找失败，再启用正常的 sysfs 回退。每次请求都要求收到内核的 firmware add 事件。参照 [Android 17 LoadFirmware](https://android.googlesource.com/platform/system/core/+/545d2487e38192a2ce25040897ced877cf6b4f53/init/firmware_handler.cpp#68)，一次 sendfile 写入 data 后提交。测试要求返回完整长度，随后从内核测试设备读回逐字节比对。在两次成功请求之间插入缺失文件，确认取消后没有残留数据、下一次仍能成功。
 
+### 异步固件请求
+
+仅在 QEMU 里通过 Google 内核的 test_firmware 测试接口提交异步请求。先在未启用
+用户态回退时验证失败并检查无残留数据。开启回退后，收到内核事件才开始计时，
+在四次 100 毫秒间隔内检查文件尚不存在且子进程仍在等待，之后挂载只读 EROFS。
+供给 8,193 字节合成文件并逐字节回读。再取消一项缺失文件请求，验证同名成功
+样本可再次装入。测试驱动把空异步结果映射为 ENOMEM，此处不据此诊断内存不足。
+原来的同步测试仍然执行。未运行手机固件、原厂 ueventd 或远端 DSP。
+
 这里仅验证内核的供给路径。能否收到真实 KGSL 请求，还要看原厂启动顺序、ueventd、挂载点、访问权限和 GPU 的实际绑定结果。
 
 ### 原厂挂载表的选择

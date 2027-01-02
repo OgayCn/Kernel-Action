@@ -19,6 +19,8 @@ base=(--kernel "$inputs/Image" --ramdisk "$inputs/initramfs.cpio.gz")
 apps=(--starter "$tmp/start" --volume "$tmp/volume")
 files=("${base[@]}" "${apps[@]}" --module-tree "$tmp/modules")
 if [ "$mode" = listed ]; then
+  python3 -B "$here/../../houji-7.3/vendor-integration/lpass-clocks.py" "$tmp/modules" \
+    "$inputs/ci-only/native-rgb.dtb" "$inputs/sm8650-xiaomi-houji-sde.dtb"
   aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s \
     "$here/test-binder.c" -o "$tmp/binder"
   python3 -B "$here/test-binder.py" "${base[@]}" --client "$tmp/binder"
