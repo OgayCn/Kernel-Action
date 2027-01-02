@@ -15,6 +15,7 @@ PARTS = {
     "proxy": ["qseecom_proxy"],
     "si": ["si_core", "si_core_async", "si_core_helpers", "qcom_scm_invoke", "xts/mem-object"],
 }
+PARTS["si_proxy"] = PARTS["si"].copy()
 CONFIG = "67123fa9f0c036fb15d85822f30f46009c819fd7cad47764d324f2d83f046216"
 
 
@@ -51,7 +52,8 @@ def adapt(si, soc):
 
 def stage(vendor, soc, out):
     xts = vendor/VENDOR/"smcinvoke/si_core_xts"
-    roots = {"xts": xts, "separate": xts, "proxy": soc/"drivers/misc", "si": soc/CORE}
+    roots = {"xts": xts, "separate": xts, "proxy": soc/"drivers/misc",
+             "si": soc/CORE, "si_proxy": soc/CORE}
     out.mkdir()
     for key, root in roots.items():
         dest = out/key
@@ -72,7 +74,7 @@ def stage(vendor, soc, out):
         if key in ("xts", "separate"):
             includes += [str(vendor/VENDOR/d) for d in (".", "linux", "include/linux", "include/uapi",
                                                        "include/uapi/linux", "include")]
-        elif key == "si":
+        elif key in ("si", "si_proxy"):
             includes.append("$(src)/xts")
         includes += [str(soc/"include"), str(soc/"include/uapi")]
         flags = ["-I"+p for p in includes]
@@ -82,12 +84,13 @@ def stage(vendor, soc, out):
                   "-DCONFIG_QCOM_MEM_BUF_DEV_MODULE=1"]
         if key in ("xts", "separate"):
             flags += ["-DCONFIG_QCOM_SMCINVOKE=1", "-DCONFIG_QSEECOM_COMPAT=1"]
-        if key in ("separate", "proxy"):
+        if key in ("separate", "proxy", "si_proxy"):
             flags += ["-DCONFIG_QSEECOM_PROXY_MODULE=1"]
         (dest/"Kbuild").write_text("ccflags-y += "+" ".join(flags)+"\nobj-m += "+key+"_probe.o\n"+
                                   key+"_probe-y := "+" ".join(n+".o" for n in PARTS[key])+"\n",
                                   encoding="ascii", newline="\n")
-    adapt(out/"si", soc)
+    for key in ("si", "si_proxy"):
+        adapt(out/key, soc)
 
 
 def compile_objects(k, out):
@@ -139,7 +142,11 @@ def compile_objects(k, out):
     assert exports["xts"] == client | shared and exports["separate"] == client
     assert exports["proxy"] == shared | {registration}
     assert registration in imports["separate"] and registration not in imports["xts"]
-    for layout in (("si", "xts"), ("si", "separate", "proxy")):
+    listener = "qseecom_process_listener_from_smcinvoke"
+    assert listener not in imports["si"] and listener in imports["si_proxy"]
+    assert exports["si"] == exports["si_proxy"]
+    print("PASS proxy-aware SI imports the listener. This checks linkage names only.")
+    for layout in (("si", "xts"), ("si_proxy", "separate", "proxy")):
         assert sum(len(exports[n]) for n in layout) == len(set.union(*(exports[n] for n in layout)))
         needed = set.union(*(imports[n]-defined[n] for n in layout))
         needed -= set.union(*(exports[n] for n in layout)) | {"__this_module"}
