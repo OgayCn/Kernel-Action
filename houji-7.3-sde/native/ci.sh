@@ -29,8 +29,15 @@ if [ "$mode" = listed ]; then
     --dtb "$inputs/ci-only/native-rgb.dtb" --client "$tmp/listed"
   python3 -B "$here/test-drivers.py" "${base[@]}" --module-tree "$tmp/modules" \
     --dtb "$inputs/ci-only/native-rgb.dtb" --client "$tmp/listed"
+  extra=()
+  if grep -qx 'CONFIG_RMNET=m' "$inputs/kernel.config"; then
+    grep -qx 'CONFIG_QCOM_IPA=m' "$inputs/kernel.config"
+    aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s \
+      "$here/test-rmnet.c" -o "$tmp/rmnet"
+    extra=(--rmnet "$tmp/rmnet")
+  fi
   python3 -B "$here/test-phases.py" "${base[@]}" --module-tree "$tmp/modules" \
-    --dtb "$inputs/ci-only/native-rgb.dtb" --client "$tmp/listed"
+    --dtb "$inputs/ci-only/native-rgb.dtb" --client "$tmp/listed" "${extra[@]}"
   exit 0
 fi
 python3 -B "$here/test-fragment.py" "${files[@]}"

@@ -59,7 +59,7 @@ def canonical(path):
     return Path(path).stem.replace("-", "_")
 
 
-def tree(build, modules, dtb):
+def tree(build, modules, dtb, *, mobile=False):
     rel = (build/"release.txt").read_text().strip()
     root = modules/"lib/modules"/rel
     deps = check["index"](root, full=True)
@@ -67,13 +67,24 @@ def tree(build, modules, dtb):
         raise ValueError("review new soft dependencies")
     aliases = [tuple(line.split()[1:]) for line in (root/"modules.alias").read_text().splitlines()
                if line.startswith("alias ")]
-    matches = select(compatible(read_tree(dtb)[0]), aliases)
+    nodes = read_tree(dtb)[0]
+    matches = select(compatible(nodes), aliases)
+    if mobile:
+        for path in ("/soc/ipa@3f40000", "/soc/remoteproc@4080000"):
+            if nodes[path].get("status") != b"disabled\0":
+                raise ValueError("mobile fixture must not enable " + path)
+        if nodes["/soc/ipa@3f40000"]["compatible"] != b"qcom,sm8650-ipa\0qcom,sm8550-ipa\0":
+            raise ValueError("review IPA binding")
+        extra = {("of:N*T*Cqcom,sm8550-ipa", "ipa"), ("rtnl-link-rmnet", "rmnet")}
+        if not extra.issubset(aliases):
+            raise ValueError("missing mobile aliases")
+        matches.update(extra)
     roots = {name for key, name in matches}
     chosen = check["selected"](deps, roots)
     by_name = {canonical(path): path for path in chosen}
     if len(chosen) != len(by_name):
         raise ValueError("ambiguous module name")
-    if len(chosen) != 49:
+    if len(chosen) != (51 if mobile else 49):
         raise ValueError("review N3 dependency count change")
     exports = {}
     for line in (build/"Module.symvers").read_bytes().splitlines():
@@ -106,7 +117,7 @@ def tree(build, modules, dtb):
     files[BASE+"/modules.alias"] = "".join(f"alias {k} {v}\n" for k,v in aliases if v in by_name).encode()
     files[BASE+"/modules.softdep"] = files[BASE+"/modules.blocklist"] = b""
     haptic = check["selected"](deps, ["qcom_hv_haptics"])
-    print(f"PASS N3 {len(OF)} OF drivers + {len(BUS)} bus matches, {len(chosen)} modules with dependencies")
+    print(f"PASS N3 {len(OF)} OF drivers + {len(BUS)} bus matches, mobile fixture={mobile}, {len(chosen)} modules with dependencies")
     return files, sorted(by_name), sorted(map(canonical, haptic))
 
 

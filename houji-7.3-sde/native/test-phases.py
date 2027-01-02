@@ -27,11 +27,11 @@ SHARED = {"btbcm", "btqca", "hci_uart", "bluetooth", "nfc"}
 EARLY = {"zram", "zsmalloc"}
 
 
-def prepare(build, modules, dtb):
+def prepare(build, modules, dtb, *, mobile=False):
     rel = (build/"release.txt").read_text().strip()
     root = modules/"lib/modules"/rel
     files = stage["modules"](build, root)
-    board, devices, _ = drivers["tree"](build, modules, dtb)
+    board, devices, _ = drivers["tree"](build, modules, dtb, mobile=mobile)
     config = set((build/"kernel.config").read_text().splitlines())
     if not {"CONFIG_RFKILL=y", "CONFIG_CRYPTO_LIB_ARC4=y", "CONFIG_TIPC_DIAG=m"} <= config:
         raise ValueError("review system driver configuration")
@@ -160,6 +160,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("kernel", "ramdisk", "module-tree", "client", "dtb"):
         p.add_argument("--"+key, type=Path, required=True)
+    p.add_argument("--rmnet", type=Path)
     p.add_argument("--qemu", type=Path, default=shutil.which("qemu-system-aarch64"))
     args = p.parse_args()
     if not args.qemu:
@@ -191,6 +192,24 @@ def main():
         joint["run"](args, "AOSP17 early/system/board "+case, raw, markers+["END_PHASES"],
                      entry="/init", observed_prefix="LIVE=")
     print("PASS exact module_load events and live modules: 2 -> 59 -> 103, failure stays at 2")
+    if args.rmnet:
+        extra, _, same, expanded = prepare(args.kernel.parent, args.module_tree, args.dtb, mobile=True)
+        if same != system or expanded != all_names | {"rmnet", "ipa"} or len(expanded) != 105:
+            raise ValueError("unexpected mobile dependency change")
+        files.update(extra)  # includes clean system list after the negative test
+        files["rmnet-test"] = joint["fragment"]["arm64_static"](args.rmnet.read_bytes())
+        files["init"] = INIT.replace("PARALLEL", "no").replace("run board --drivers", """run board --drivers
+[ -d /sys/bus/platform/drivers/ipa ] || exit 1
+/rmnet-test
+/rmnet-test
+[ ! -e /sys/class/net/ci_parent ] && [ ! -e /sys/class/net/ci_mux1 ] && [ ! -e /sys/class/net/ci_mux2 ] || exit 1""")
+        markers = phase("early", EARLY, 0) + phase("system", system, len(EARLY))
+        markers += phase("board", expanded, len(system))
+        markers += ["MOBILE mux=2 reuse=1 cleanup=ok"] * 2 + ["END_PHASES"]
+        raw = common["archive"](files, executables=("init","houji/bin/busybox","fixture-listed","rmnet-test"))
+        for cpu in ("max", "cortex-a76"):
+            joint["run"](args, f"AOSP17 {cpu} 2 -> 59 -> 105, IPA registered, RMNET mux x2", raw,
+                         markers, entry="/init", observed_prefix="LIVE=", cpu=cpu)
 
 
 if __name__ == "__main__":
