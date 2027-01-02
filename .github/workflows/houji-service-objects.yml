@@ -82,4 +82,4 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B houji-7.3/ci/test-service-pool.py
-          python3 -B houji-7.3/ci/service-pool.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/soc"
+          python3 -B houji-7.3/ci/service-pool.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/soc" "$RUNNER_TEMP/vendor"

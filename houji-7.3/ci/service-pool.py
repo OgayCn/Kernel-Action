@@ -65,10 +65,14 @@ def inspect(k, soc, mode):
         assert {s.removeprefix("__export_symbol_") for s in pool if s.startswith("__export_symbol_")} == {
             "qtee_shmbridge_allocate_shm", "qtee_shmbridge_free_shm"}
         assert ("__export_symbol_qcom_tzmem_shm_bridge_create" in tz) == mode
+        if mode:
+            print("POOL_EXTERNAL", *sorted(n for n, kind in pool.items() if kind == "U" and n != "__this_module"))
+            print("POOL_EXPORTS", *sorted(n.removeprefix("__export_symbol_") for n in pool
+                                           if n.startswith("__export_symbol_")))
         print("PASS message pool object and TZMEM query, SHMBRIDGE config", mode, flush=True)
 
 
-def build(k, soc):
+def build(k, soc, vendor):
     # Only the temporary source checkout used by the object workflow is editable.
     assert k == (Path(os.environ["RUNNER_TEMP"])/"k").resolve() and os.environ["GITHUB_ACTIONS"] == "true"
     cfg = k/".config"
@@ -89,6 +93,7 @@ def build(k, soc):
                  if new.get(key, "n") != baseline.get(key, "n")}
         assert delta == {"CONFIG_QCOM_TZMEM_MODE_GENERIC": "n", "CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE": "y"}, delta
         inspect(k, soc, True)
+        runpy.run_path(str(here/"service-n3.py"))["build"](k, vendor, soc)
     finally:
         cfg.write_bytes(original)
         for name, data in saved.items():

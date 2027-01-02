@@ -137,11 +137,34 @@ int main(void)
 """
 
 
-def test(path, proxy):
+def test(path, proxy, *, n3=False):
     src = path.read_text()
     extract = helpers["extract"]
     body = "".join(extract(src, head) for head in ("static void smci_stop_workers(",
         "static int smcinvoke_create_kthreads(", "static void smcinvoke_destroy_kthreads(",
         "static int smcinvoke_probe("))
     remove = extract(src, "static void smcinvoke_remove(").replace("\n#endif\n{", "\n{")
-    helpers["run"](f"#define CONFIG_QSEECOM_PROXY {int(proxy)}\n"+pre+body+remove+tests)
+    head, cases = pre, tests
+    if n3:
+        head = head.replace("static int invoke_cmd, legacy_smc_call;", """
+static int scm, active;
+#define EOPNOTSUPP 95
+#define EPROBE_DEFER 517
+#define qcom_scm_is_available() scm
+#define qcom_tzmem_bridge_active() active
+""")
+        cases = cases.replace("for (legacy = 0; legacy <= 1; legacy++)", """
+    for (legacy = 0; legacy <= 1; legacy++)
+    for (scm = 0; scm <= 1; scm++)
+    for (active = 0; active <= 1; active++) {
+        if (!legacy && scm && active) continue;
+        ordinal = 0;
+        int rc = smcinvoke_probe(&dev);
+        assert(rc == (legacy || scm ? -EOPNOTSUPP : -EPROBE_DEFER));
+        assert(ordinal == 1 && !threads && !region && !cls && !cdev && !device && !smcinvoke_pdev);
+    }
+    puts("PASS N3 seven unsupported or deferred probes before worker creation");
+    legacy = 0;
+    scm = active = 1;
+""").replace(" && invoke_cmd == (legacy ? 12 : 13)", "").replace("PASS compat proxy=", "PASS N3 proxy=")
+    helpers["run"](f"#define CONFIG_QSEECOM_PROXY {int(proxy)}\n"+head+body+remove+cases)
