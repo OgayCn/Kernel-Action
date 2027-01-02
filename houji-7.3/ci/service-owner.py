@@ -38,11 +38,18 @@ def stage(soc, out):
                               encoding="ascii", newline="\n")
 
 
-def build(k, soc):
-    assert sha256((k/".config").read_bytes()).hexdigest() == base["CONFIG"]
+def build(k, soc, *, guarded=False, caller=None):
+    initial = sha256((k/".config").read_bytes()).hexdigest()
+    if not guarded:
+        assert initial == base["CONFIG"]
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder)
         stage(soc, out)
+        tag = "OWNER"
+        if guarded:
+            tag = "HELD"
+            guard = runpy.run_path(str(Path(__file__).with_name("service-guard.py")))
+            guard["owner"](out)
         goals = [n+".o" for n in parts]
         subprocess.run(["make", "-s", "-k", "-j2", "ARCH=arm64", "LLVM=1", "M="+str(out), *goals],
                        cwd=k, check=True)
@@ -60,14 +67,18 @@ def build(k, soc):
                     defined.add(name)
                 if name.startswith("__export_symbol_"):
                     exports.add(name.removeprefix("__export_symbol_"))
-            print("OWNER_IMPORTS", goal, *sorted(uses), flush=True)
+            print(tag+"_IMPORTS", goal, *sorted(uses), flush=True)
             imports.update(uses)
         need = imports-defined-{"__this_module"}
         assert clients <= exports and required <= need and not list(out.rglob("*.ko"))
-        print("OWNER_EXPORTS", *sorted(exports))
-        print("OWNER_EXTERNAL", *sorted(need))
-        print("PASS ownership objects require real RM and assignment providers, no link or device test.")
-    assert sha256((k/".config").read_bytes()).hexdigest() == base["CONFIG"]
+        print(tag+"_EXPORTS", *sorted(exports))
+        print(tag+"_EXTERNAL", *sorted(need))
+        if guarded:
+            assert guard["api"] <= exports
+            caller(out)
+        else:
+            print("PASS ownership objects require real RM and assignment providers, no link or device test.")
+    assert sha256((k/".config").read_bytes()).hexdigest() == initial
 
 
 if __name__ == "__main__":

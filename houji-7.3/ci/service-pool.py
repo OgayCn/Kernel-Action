@@ -96,6 +96,8 @@ def build(k, soc, vendor):
         caller = runpy.run_path(str(here/"service-n3.py"))["build"]
         caller(k, vendor, soc)
         caller(k, vendor, soc, binding=True)
+        runpy.run_path(str(here/"service-owner.py"))["build"](
+            k, soc, guarded=True, caller=lambda dest: caller(k, vendor, soc, binding=True, owner=dest))
     finally:
         cfg.write_bytes(original)
         for name, data in saved.items():

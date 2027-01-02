@@ -109,12 +109,17 @@ def stage(vendor, soc, out):
     return dest
 
 
-def build(k, vendor, soc, *, binding=False):
+def build(k, vendor, soc, *, binding=False, owner=None):
     with tempfile.TemporaryDirectory() as folder:
         dest = stage(vendor, soc, Path(folder))
         tag = "BOUND" if binding else "N3"
         if binding:
             runpy.run_path(str(here/"service-binding.py"))["stage"](dest)
+        if owner:
+            assert binding
+            tag = "GUARDED"
+            guard = runpy.run_path(str(here/"service-guard.py"))
+            guard["caller"](dest)
         goals = [part+".o" for part in compat["parts"]]
         subprocess.run(["make", "-s", "-k", "-j2", "ARCH=arm64", "LLVM=1", "M="+str(dest), *goals],
                        cwd=k, check=True)
@@ -144,7 +149,9 @@ def build(k, vendor, soc, *, binding=False):
             assert not need & {"qtee_shmbridge_register", "qtee_shmbridge_deregister"}
             assert {"qcom_tzmem_shm_bridge_create", "qcom_scm_shm_bridge_delete",
                     "mem_buf_dma_buf_copy_vmperm", "mem_buf_dma_buf_exclusive_owner"} <= need
-            runpy.run_path(str(here/"test-service-binding.py"))["test"](dest/"smcinvoke.c")
+            if owner:
+                assert guard["api"] <= need
+            runpy.run_path(str(here/"test-service-binding.py"))["test"](dest/"smcinvoke.c", owner)
         else:
             runpy.run_path(str(here/"test-service-n3.py"))["test"](dest/"smcinvoke.c")
             runpy.run_path(str(here/"test-service-mapping.py"))["test"](dest/"smcinvoke.c")

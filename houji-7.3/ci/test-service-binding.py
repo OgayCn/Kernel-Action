@@ -175,7 +175,7 @@ int main(void)
 """
 
 
-def test(file):
+def test(file, owner=None):
     src = file.read_text()
     stub = mapping["pre"].split("static int qtee_shmbridge_register(")[0]
     stub = stub.replace("u64 p_addr, p_addr_len, shmbridge_handle;", "u64 p_addr, p_addr_len; struct n3_binding *binding;")
@@ -185,4 +185,7 @@ def test(file):
     for sig in ("static int smci_check_range(", "static int smcinvoke_create_bridge(",
                 "static int32_t smcinvoke_map_mem_region_locked("):
         body += h["extract"](src, sig)
-    h["run"](stub+pre+body+cases)
+    setup, main = pre, cases
+    if owner:
+        stub, setup, main = runpy.run_path(str(here/"test-service-guard.py"))["augment"](stub, pre, cases, owner)
+    h["run"](stub+setup+body+main)
