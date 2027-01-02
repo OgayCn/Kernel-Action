@@ -2,7 +2,7 @@ name: 小米 14 / 7.3.6 服务依赖编译检查
 on:
   push:
     branches: [port/houji-7.3-service-build]
-    paths: ['houji-7.3/ci/*service-*.py', 'houji-7.3/ci/service-pool.c', '.github/workflows/houji-service-objects.yml']
+    paths: ['houji-7.3/ci/*service-*.py', 'houji-7.3/ci/service-pool.c', 'houji-7.3/ci/service-binding.h', '.github/workflows/houji-service-objects.yml']
 permissions:
   contents: read
 jobs:

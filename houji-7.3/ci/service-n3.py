@@ -109,9 +109,12 @@ def stage(vendor, soc, out):
     return dest
 
 
-def build(k, vendor, soc):
+def build(k, vendor, soc, *, binding=False):
     with tempfile.TemporaryDirectory() as folder:
         dest = stage(vendor, soc, Path(folder))
+        tag = "BOUND" if binding else "N3"
+        if binding:
+            runpy.run_path(str(here/"service-binding.py"))["stage"](dest)
         goals = [part+".o" for part in compat["parts"]]
         subprocess.run(["make", "-s", "-k", "-j2", "ARCH=arm64", "LLVM=1", "M="+str(dest), *goals],
                        cwd=k, check=True)
@@ -129,7 +132,7 @@ def build(k, vendor, soc):
                     defined.add(name)
                 if name.startswith("__export_symbol_"):
                     exports.add(name.removeprefix("__export_symbol_"))
-            print("N3_IMPORTS", goal, *sorted(uses), flush=True)
+            print(tag+"_IMPORTS", goal, *sorted(uses), flush=True)
             imports.update(uses)
         need = imports-defined-{"__this_module"}
         assert exports == compat["api"] and not list(dest.rglob("*.ko"))
@@ -137,9 +140,15 @@ def build(k, vendor, soc):
                            "qtee_shmbridge_flush_shm_buf", "qtee_shmbridge_inv_shm_buf"})
         assert {"qcom_scm_qtee_invoke_smc", "qcom_scm_qtee_callback_response", "qcom_scm_is_available",
                 "qcom_tzmem_bridge_active", compat["registration"]} <= need
-        runpy.run_path(str(here/"test-service-n3.py"))["test"](dest/"smcinvoke.c")
-        runpy.run_path(str(here/"test-service-mapping.py"))["test"](dest/"smcinvoke.c")
-        runpy.run_path(str(here/"test-service-workers.py"))["test"](dest/"smcinvoke.c", True, n3=True)
-        print("N3_EXPORTS", *sorted(exports))
-        print("N3_EXTERNAL", *sorted(need))
-        print("PASS non-legacy N3 caller only, no listener, link or device test.")
+        if binding:
+            assert not need & {"qtee_shmbridge_register", "qtee_shmbridge_deregister"}
+            assert {"qcom_tzmem_shm_bridge_create", "qcom_scm_shm_bridge_delete",
+                    "mem_buf_dma_buf_copy_vmperm", "mem_buf_dma_buf_exclusive_owner"} <= need
+            runpy.run_path(str(here/"test-service-binding.py"))["test"](dest/"smcinvoke.c")
+        else:
+            runpy.run_path(str(here/"test-service-n3.py"))["test"](dest/"smcinvoke.c")
+            runpy.run_path(str(here/"test-service-mapping.py"))["test"](dest/"smcinvoke.c")
+            runpy.run_path(str(here/"test-service-workers.py"))["test"](dest/"smcinvoke.c", True, n3=True)
+        print(tag+"_EXPORTS", *sorted(exports))
+        print(tag+"_EXTERNAL", *sorted(need))
+        print("PASS non-legacy", tag, "caller only, no listener, link or device test.")

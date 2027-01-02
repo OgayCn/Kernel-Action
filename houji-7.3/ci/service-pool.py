@@ -93,7 +93,9 @@ def build(k, soc, vendor):
                  if new.get(key, "n") != baseline.get(key, "n")}
         assert delta == {"CONFIG_QCOM_TZMEM_MODE_GENERIC": "n", "CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE": "y"}, delta
         inspect(k, soc, True)
-        runpy.run_path(str(here/"service-n3.py"))["build"](k, vendor, soc)
+        caller = runpy.run_path(str(here/"service-n3.py"))["build"]
+        caller(k, vendor, soc)
+        caller(k, vendor, soc, binding=True)
     finally:
         cfg.write_bytes(original)
         for name, data in saved.items():
