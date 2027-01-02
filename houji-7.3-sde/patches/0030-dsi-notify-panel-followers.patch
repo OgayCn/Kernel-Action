@@ -1,0 +1,151 @@
+Subject: [PATCH] drm/dsi: publish completed display transitions to panel followers
+
+Keep the DSI display device owned by the platform driver as the panel's
+registered endpoint. A follower may take a device reference and the MIPI
+transfer descriptor is not a separate, initialized platform device.
+Drive 7.3 DRM state through the public panel helpers. DSI still owns the
+panel commands and backlight. Do not blank on an operating mode switch.
+---
+diff --git a/msm/dsi/dsi_panel.h b/msm/dsi/dsi_panel.h
+--- a/msm/dsi/dsi_panel.h
++++ b/msm/dsi/dsi_panel.h
+@@ -343,6 +343,7 @@
+ 				int topology_override,
+ 				bool trusted_vm_env);
+ 
++void houji_panel_followers_off(struct dsi_panel *panel);
+ void dsi_panel_put(struct dsi_panel *panel);
+ 
+ int dsi_panel_drv_init(struct dsi_panel *panel, struct mipi_dsi_host *host);
+diff --git a/msm/dsi/dsi_panel.c b/msm/dsi/dsi_panel.c
+--- a/msm/dsi/dsi_panel.c
++++ b/msm/dsi/dsi_panel.c
+@@ -4137,7 +4137,7 @@
+ 	}
+ }
+ 
+-/* The vendor driver never calls through drm_panel, it only needs one to notify */
++/* Hardware stays under DSI control. DRM only tracks states for followers. */
+ static const struct drm_panel_funcs dsi_drm_panel_funcs = { };
+ 
+ struct dsi_panel *dsi_panel_get(struct device *parent,
+@@ -4264,7 +4264,9 @@
+ 	}
+ 
+ 	panel->power_mode = SDE_MODE_DPMS_OFF;
+-	panel->drm_panel.dev = &panel->mipi_device.dev;
++	/* Keep the initialized DSI display device and its firmware node.
++	 * The embedded transfer object is not a registered device.
++	 */
+ 	panel->mipi_device.dev.of_node = of_node;
+ 
+ 	drm_panel_add(&panel->drm_panel);
+@@ -4278,9 +4280,24 @@
+ 	return ERR_PTR(rc);
+ }
+ 
++/*
++ * The bridge serializes transitions. During teardown the display has
++ * stopped accepting commits. No second power sequence or backlight.
++ */
++void houji_panel_followers_off(struct dsi_panel *panel)
++{
++	struct drm_panel *p = &panel->drm_panel;
++
++	if (p->enabled)
++		drm_panel_disable(p);
++	if (p->prepared)
++		drm_panel_unprepare(p);
++}
++
+ void dsi_panel_put(struct dsi_panel *panel)
+ {
+ 	drm_panel_remove(&panel->drm_panel);
++	houji_panel_followers_off(panel);
+ 
+ 	/* free resources allocated for ESD check */
+ 	dsi_panel_esd_config_deinit(&panel->esd_config);
+diff --git a/msm/dsi/dsi_display.c b/msm/dsi/dsi_display.c
+--- a/msm/dsi/dsi_display.c
++++ b/msm/dsi/dsi_display.c
+@@ -8803,6 +8803,32 @@
+ 	}
+ }
+ 
++/* DSI owns the commands. Only publish a completed enable transaction. */
++static void houji_panel_followers_ready(struct dsi_display *display)
++{
++	struct drm_panel *p = &display->panel->drm_panel;
++
++	if (!display->trusted_vm_env && display->panel->panel_initialized &&
++	    !p->prepared)
++		drm_panel_prepare(p);
++}
++
++static void houji_panel_followers_commit(struct dsi_display *display, int rc)
++{
++	struct drm_panel *p = &display->panel->drm_panel;
++
++	if (!display->trusted_vm_env && !rc && display->panel->panel_initialized &&
++	    p->prepared && !p->enabled)
++		drm_panel_enable(p);
++}
++
++static void houji_panel_followers_stop(struct dsi_display *display)
++{
++	/* A panel operating mode switch keeps the display powered. */
++	if (!display->poms_pending && !display->trusted_vm_env)
++		houji_panel_followers_off(display->panel);
++}
++
+ int dsi_display_enable(struct dsi_display *display)
+ {
+ 	int rc = 0;
+@@ -8862,6 +8888,7 @@
+ 				DSI_INFO("[%s] DSI display read panel build id failed\n", display->name);
+ 		}
+ #endif
++		houji_panel_followers_ready(display);
+ 		return 0;
+ 	}
+ 
+@@ -8965,9 +8992,12 @@
+ 		goto error_disable_panel;
+ 	}
+ 
++	if (!rc)
++		houji_panel_followers_ready(display);
+ 	goto error;
+ 
+ error_disable_panel:
++	houji_panel_followers_off(display->panel);
+ 	(void)dsi_panel_disable(display->panel);
+ error:
+ 	mutex_unlock(&display->display_lock);
+@@ -9019,6 +9049,8 @@
+ 				display->name, rc);
+ 	}
+ 
++	houji_panel_followers_commit(display, rc);
++
+ 	/* remove the clk vote for CMD mode panels */
+ 	if (display->config.panel_mode == DSI_OP_CMD_MODE)
+ 		dsi_display_clk_ctrl(display->dsi_clk_handle,
+@@ -9101,6 +9133,8 @@
+ 
+ 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY);
+ 	mutex_lock(&display->display_lock);
++
++	houji_panel_followers_stop(display);
+ 
+ 	/* cancel delayed work */
+ 	if (display->poms_pending &&
+@@ -9282,6 +9316,8 @@
+ 		DSI_ERR("[%s] display wake up failed, rc=%d\n",
+ 		       display->name, rc);
+ 	if (!display->poms_pending && !is_skip_op_required(display)) {
++		/* Also covers an aborted bridge enable without ->disable. */
++		houji_panel_followers_stop(display);
+ 		rc = dsi_panel_unprepare(display->panel);
+ 		if (rc)
+ 			DSI_ERR("[%s] panel unprepare failed, rc=%d\n",

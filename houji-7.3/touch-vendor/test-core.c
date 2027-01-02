@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+typedef unsigned long long u64;
 #define HOUJI_CORE_TEST
 #define EPROBE_DEFER 517
 #define DL_FLAG_AUTOREMOVE_CONSUMER 0x04
@@ -14,6 +15,8 @@ struct platform_device { struct device dev; };
 static struct platform_device core;
 static struct device consumer;
 static struct device_node spi, panel = { 1 }, provider = { 2 };
+static struct device_node timing = { 3 };
+static int sde;
 static unsigned int bad, links;
 static int refs, nodes, locked;
 
@@ -31,11 +34,22 @@ static int property(const char *key)
 }
 static int of_count_phandle_with_args(struct device_node *n, const char *key, const char *unused)
 {
+	if (n == &panel) {
+		assert(sde && !strcmp(key, "qcom,dsi-default-panel") && !unused);
+		return sde == 2 ? 2 : 1;
+	}
 	assert(n == &spi && !unused);
 	return bad == 1U + property(key) ? 2 : 1;
 }
 static struct device_node *of_parse_phandle(struct device_node *n, const char *key, int index)
 {
+	if (n == &panel) {
+		assert(sde && !strcmp(key, "qcom,dsi-default-panel") && !index && nodes == 1);
+		if (sde == 3)
+			return NULL;
+		nodes++;
+		return &timing;
+	}
 	assert(n == &spi && index == 0);
 	int i = property(key);
 	if (bad == 3U + i)
@@ -43,13 +57,31 @@ static struct device_node *of_parse_phandle(struct device_node *n, const char *k
 	nodes++;
 	return i == 1 ? &panel : &provider;
 }
-static bool of_device_is_available(struct device_node *n) { return bad != 5 + n->id; }
+static bool of_device_is_available(struct device_node *n)
+{
+	return n == &timing ? sde != 4 : bad != 5 + n->id;
+}
+static int of_property_count_u32_elems(struct device_node *n, const char *key)
+{
+	assert(n == &timing && !strcmp(key, "mi,panel-id"));
+	return sde == 5 ? 1 : 2;
+}
+static int of_property_read_u64(struct device_node *n, const char *key, u64 *id)
+{
+	assert(n == &timing && !strcmp(key, "mi,panel-id"));
+	*id = sde == 7 ? 0x420d00 : 0x4e3300420d00ULL;
+	return sde == 6 ? -EINVAL : 0;
+}
 static bool of_device_is_compatible(struct device_node *n, const char *key)
 {
+	if (n == &panel && !strcmp(key, "qcom,dsi-display"))
+		return sde != 0;
+	if (n == &panel && sde)
+		return false;
 	assert(!strcmp(key, n == &panel ? "xiaomi,n3-42-0d-0a" : "xiaomi,houji-touch-core"));
 	return bad != 7 + n->id;
 }
-static void of_node_put(struct device_node *n) { assert(n && nodes-- == 1); }
+static void of_node_put(struct device_node *n) { assert(n && nodes-- == (n == &timing ? 2 : 1)); }
 static struct platform_device *of_find_device_by_node(struct device_node *n)
 {
 	assert(n == &provider && nodes == 1);
@@ -116,6 +148,12 @@ int main(void)
 		assert(!refs && !nodes && !locked && !links);
 	}
 	bad = 0;
+	for (sde = 1; sde <= 7; sde++) {
+		assert(houji_touch_core_link(&consumer, &spi) == (sde == 1 ? 0 : -ENODEV));
+		assert(!refs && !nodes && !locked && links == (sde == 1));
+		links = 0;
+	}
+	sde = 0;
 	for (int i = 1; i <= 6; i++) {
 		for (error = -517; error < 0; error++) {
 			fail = i;

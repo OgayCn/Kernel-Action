@@ -127,6 +127,8 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: failure()
         with: { name: build-log, path: '${{ runner.temp }}/k/build.log', retention-days: 7, if-no-files-found: ignore }
+      - name: 同一内核链接触摸驱动并核对 SDE 跟随接口（不发布触摸模块）
+        run: bash houji-7.3/ci/check-touch-link.sh "$RUNNER_TEMP/k" "$GITHUB_WORKSPACE/out"
       - name: 在临时 ARM64 虚拟机验证固件回退和 EROFS 传输
         run: |
           set -euo pipefail

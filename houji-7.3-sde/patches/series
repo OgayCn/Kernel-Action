@@ -27,3 +27,4 @@
 0027-sde-preserve-completed-input-fence-errors.patch
 0028-sde-describe-houji-n3-command-submodes.patch
 0029-sde-read-boot-ddr-version.patch
+0030-dsi-notify-panel-followers.patch
