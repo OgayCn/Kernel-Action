@@ -30,6 +30,9 @@ cases = {
     "heap_block": dict(heap="unknown"), "no_heap": dict(heap="unknown"),
     "rm_misc": {}, "rm_aux": {}, "rm_bound": {}, "rm_parent": {}, "rm_wrong_bus": {},
     "rm_driver": {}, "rm_major": {}, "rm_minor": {}, "rm_extra": {}, "rm_pipe": {}, "rm_legacy": {},
+    "svc_dt": {}, "svc_complete": {}, "svc_wrong_driver": {}, "svc_wrong_bus": {},
+    "svc_wrong_dt": {}, "svc_duplicate": {}, "svc_class": {}, "svc_pipe": {},
+    "svc_extra": {}, "svc_zero": {}, "svc_wrong_class": {},
     "normal": dict(counters="matching"),
     "card0": dict(counters="matching"), "extended": dict(counters="matching"),
     "wrapped": dict(counters="matching"),
@@ -116,6 +119,50 @@ for case_id in CASES; do
         malformed) exec_path=/other/observe.sh ;;
     esac
     echo "BEGIN $case_id"
+    case "$case_id" in
+        svc_*)
+            bus=$PWD/sys/bus/platform
+            dt=$PWD/sys/firmware/devicetree/base
+            p=$PWD/sys/devices/virtual/smcinvoke/smcinvoke
+            mkdir -p "$bus/devices" "$bus/other" "$p" sys/class/smcinvoke
+            if [ "$case_id" != svc_dt ]; then
+                dest=$p
+                [ "$case_id" != svc_wrong_class ] || dest=$bus/other
+                ln -s "$dest" sys/class/smcinvoke/smcinvoke
+                case "$case_id" in
+                    svc_pipe) mkfifo "$p/dev" ;;
+                    svc_extra) printf '223:1\nNEVER_COPY\n' > "$p/dev" ;;
+                    svc_zero) echo 0:1 > "$p/dev" ;;
+                    *) echo 223:1 > "$p/dev" ;;
+                esac
+            fi
+            for d in qcom_secure_buffer mem-buf smcinvoke; do
+                [ "$case_id" != svc_class ] || continue
+                case "$d" in
+                    qcom_secure_buffer) name=$dt/soc/qcom,secure-buffer ;;
+                    mem-buf) name=$dt/soc/qcom,mem-buf ;;
+                    smcinvoke) name=$dt/firmware/qcom_smcinvoke ;;
+                esac
+                dir=$bus/drivers/$d
+                mkdir -p "$name" "$dir"
+                [ "$case_id" != svc_dt ] || continue
+                for id in 0 1; do
+                    [ "$id" = 0 ] || [ "$case_id" = svc_duplicate ] || continue
+                    dev=$PWD/sys/devices/$d.$id
+                    mkdir -p "$dev"
+                    ln -s "$dev" "$dir/$d.$id"
+                    dest=$dir
+                    [ "$case_id" != svc_wrong_driver ] || dest=$bus/other
+                    ln -s "$dest" "$dev/driver"
+                    dest=$name
+                    [ "$case_id" != svc_wrong_dt ] || dest=$bus/other
+                    ln -s "$dest" "$dev/of_node"
+                    dest=$dev
+                    [ "$case_id" != svc_wrong_bus ] || dest=$bus/other
+                    ln -s "$dest" "$bus/devices/$d.$id"
+                done
+            done ;;
+    esac
     case "$case_id" in
         rm_*)
             p=$PWD/sys/devices/virtual/misc/gunyah
@@ -217,7 +264,16 @@ def verify(log):
             state = "registered aux=present client=unknown"
         if case == "rm_bound":
             state = "registered aux=present client=attached"
-        expected = f"HOUJI-OBSERVE: {first}\nHOUJI-OBSERVE: rm={state}\nHOUJI-OBSERVE: counters={want['counters']}\n"
+        platform, cls = "unknown", "unknown"
+        if case.startswith("svc_"):
+            if case != "svc_class":
+                platform = "node" if case in ("svc_dt", "svc_wrong_driver", "svc_wrong_bus",
+                                              "svc_wrong_dt", "svc_duplicate") else "attached"
+            if case not in ("svc_dt", "svc_pipe", "svc_extra", "svc_zero", "svc_wrong_class"):
+                cls = "registered"
+        line = f"buffer={platform} owner={platform} invoke={platform} invoke_class={cls}"
+        expected = (f"HOUJI-OBSERVE: {first}\nHOUJI-OBSERVE: rm={state}\n"
+                    f"HOUJI-OBSERVE: {line}\nHOUJI-OBSERVE: counters={want['counters']}\n")
         block = f"BEGIN {case}\n{expected}END {case} 0\n"
         if log.count(block) != 1:
             got = log.split(f"BEGIN {case}\n")[-1].split("END ")[0]

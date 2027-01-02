@@ -74,6 +74,7 @@ python3 -B houji-7.3-sde/native/test-sample-progress.py --kernel in/Image \
 - 早期模式 `graphics-ready.sh --before-init` 只在临时 devtmpfs 检查显示、堆、GPU 和 GMU 注册。不会访问 vendor、复制固件、设置全局搜索路径、打开显卡或启动图形服务。下一步需由原厂 init、ueventd 和首个正常客户端完成冷枚举与按需固件加载。晚期模式的固件试验单独保留，两种模式不可在同次启动串联。
 - `observe.sh` 和 `touch-passive.sh` 仅输出固定枚举，无法读取记为 unknown。没有打开输入设备、采集触点、请求手势或操作屏幕。显示计数的独立变化不能证明画面正确。
 - `rm=registered` 要求 Gunyah 的 misc 类链接与虚拟设备一致且设备号格式正确。`aux=present` 还要核对 7.3.6 的 `gunyah_rsc_mgr.gh_rm_core.0` 在父目录和辅助总线指向同一设备。`client=attached` 只说明当时驱动链接与反向链接相符，不能证明探测已完成或服务可用。早期识别到虚拟机管理程序也不足以推断这三项。观察不打开设备，不输出设备号、路径或虚拟机信息。
+- `buffer`、`owner`、`invoke` 分别检查 N3 的 secure-buffer、mem-buf、smcinvoke。`node` 只表示看见设备树目录，`attached` 要求唯一的平台设备同时匹配该节点、驱动和总线链接。`invoke_class=registered` 单独检查字符设备类链接和设备号格式。这些状态可能发生在探测途中，均不能证明服务可用。路径不同或读取受限也会导致 `unknown`。
 
 ```sh
 mkdir -p modules

@@ -83,6 +83,29 @@ if [ -d "$parent" ] && [ "$sys/class/misc/gunyah" -ef "$parent" ]; then
 fi
 printf 'HOUJI-OBSERVE: rm=%s aux=%s client=%s\n' "$rm_state" "$aux" "$client"
 
+# A DT entry may be disabled, unpopulated or still waiting for a driver.
+# An independent class device can exist while a platform probe is incomplete.
+platform_status() {
+    [ -d "$1" ] || { printf unknown; return; }
+    found=0
+    for dev in "$drivers/$2"/*; do
+        [ -d "$dev" ] && [ "$dev/of_node" -ef "$1" ] &&
+            [ "$dev/driver" -ef "$drivers/$2" ] &&
+            [ "$sys/bus/platform/devices/${dev##*/}" -ef "$dev" ] || continue
+        found=$((found + 1))
+    done
+    if [ "$found" -eq 1 ]; then printf attached; else printf node; fi
+}
+smci=$sys/devices/virtual/smcinvoke/smcinvoke
+class=unknown
+if [ -d "$smci" ] && [ "$sys/class/smcinvoke/smcinvoke" -ef "$smci" ]; then
+    class=$(attribute "$smci/dev" dev) || class=unknown
+fi
+printf 'HOUJI-OBSERVE: buffer=%s owner=%s invoke=%s invoke_class=%s\n' \
+    "$(platform_status "$soc/qcom,secure-buffer" qcom_secure_buffer)" \
+    "$(platform_status "$soc/qcom,mem-buf" mem-buf)" \
+    "$(platform_status "$sys/firmware/devicetree/base/firmware/qcom_smcinvoke" smcinvoke)" "$class"
+
 # Consume only one invocation. Do not emit the two input rows, route, device
 # numbers, timestamps or absolute counters. Mirror check-progress.py v1.
 observe_progress() {

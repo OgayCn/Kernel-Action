@@ -260,6 +260,7 @@ def main():
     run(args, "joined handoff", joint(args, files, "normal"),
         ["HOUJI-NATIVE: preparing", "HOUJI-NATIVE: protected", "HOUJI-NATIVE: display-registered", "HOUJI-NATIVE: gpu-registered",
          "HOUJI-NATIVE: HOUJI-OBSERVE: rm=unknown aux=unknown client=unknown",
+         "HOUJI-NATIVE: HOUJI-OBSERVE: buffer=unknown owner=unknown invoke=unknown invoke_class=unknown",
          "HOUJI-NATIVE: HOUJI-OBSERVE: counters=unknown", "HOUJI-NATIVE: ready", "HOUJI-NATIVE: handoff",
          "FRESH_DEV_MASKS_OK", "FRESH_DEV_MODULES_OK", "STUB_INIT_OK"], disk="normal")
     run(args, "joined failure report", joint(args, files, "gpu"),
