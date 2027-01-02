@@ -4,6 +4,7 @@
 from pathlib import Path
 from hashlib import sha256
 import argparse
+import re
 import subprocess as sp
 
 VENDOR = "techpacks-conn/src/securemsm-kernel"
@@ -13,6 +14,37 @@ PARTS = {
     "si": ["si_core", "si_core_async", "si_core_helpers", "qcom_scm_invoke", "xts/mem-object"],
 }
 CONFIG = "67123fa9f0c036fb15d85822f30f46009c819fd7cad47764d324f2d83f046216"
+
+
+def adapt(si, soc):
+    def edit(file, old, new, count=1):
+        path = si/file
+        data = path.read_text()
+        if data.count(old) != count:
+            raise ValueError(file+": source drift")
+        path.write_text(data.replace(old, new), encoding="utf8", newline="\n")
+
+    shared = []
+    for unit, signature in [
+        ("si_core.c", "ssize_t release_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf);"),
+        ("si_core_async.c", "struct si_object *erase_si_object(u32 idx);"),
+    ]:
+        edit(unit, signature+"\n", "")
+        shared.append(signature)
+    edit("si_core.h", "struct qtee_callback;\n", "struct qtee_callback;\n\n"+"\n".join(shared)+"\n")
+    edit("si_core_async.c", "\nvoid prepare_objects(", "\nstatic void prepare_objects(")
+    edit("xts/mem-object.c", "\nint op_supported(", "\nstatic int op_supported(", 2)
+    edit("si_core.c", "MODULE_IMPORT_NS(DMA_BUF);", 'MODULE_IMPORT_NS("DMA_BUF");')
+    # Compile against the two original provider declarations only. Never shadow
+    # the ACK SCM header, define substitute functions or claim link support.
+    vendor = (soc/"include/linux/firmware/qcom/qcom_scm.h").read_text()
+    decls = []
+    for name in ("qcom_scm_invoke_smc", "qcom_scm_invoke_callback_response"):
+        decl, = re.findall(r"^extern int "+name+r"\([^;{}]+\);", vendor, re.M)
+        decls.append(decl)
+        print("Requires external provider:", name, flush=True)
+    include = "#include <linux/firmware/qcom/qcom_scm.h>"
+    edit("qcom_scm_invoke.c", include, include+"\n\n"+"\n".join(decls))
 
 
 def stage(vendor, soc, out):
@@ -49,6 +81,7 @@ def stage(vendor, soc, out):
         (dest/"Kbuild").write_text("ccflags-y += "+" ".join(flags)+"\nobj-m += "+key+"_probe.o\n"+
                                   key+"_probe-y := "+" ".join(n+".o" for n in PARTS[key])+"\n",
                                   encoding="ascii", newline="\n")
+    adapt(out/"si", soc)
 
 
 def compile_objects(k, out):
