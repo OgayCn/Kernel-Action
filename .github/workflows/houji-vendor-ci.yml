@@ -109,6 +109,9 @@ jobs:
           git -C "$T/k" apply --whitespace=error "$N/apm-ready.patch"
           git -C "$T/k" diff --check -- sound/soc/qcom/qdsp6/q6apm.c
           python3 -B "$N/test-apm-ready.py" "$T/k"
+          git -C "$T/k" apply --whitespace=error "$N/prm-reply.patch"
+          git -C "$T/k" diff --check -- sound/soc/qcom/qdsp6/q6prm.c
+          python3 -B "$N/test-prm-reply.py" "$T/k"
           git -C "$T/vendor" apply --whitespace=error "$N/bt-power.patch"
           python3 -B "$N/test-radio.py" "$T/k" "$T/vendor"
           git -C "$T/vendor" apply --whitespace=error "$N/bt-stream.patch"
@@ -140,7 +143,7 @@ jobs:
           make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" \
             drivers/pinctrl/qcom/pinctrl-msm.o drivers/pinctrl/qcom/pinctrl-lpass-lpi.o \
             drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.o sound/soc/qcom/qdsp6/q6apm.o \
-            drivers/slimbus/stream.o \
+            sound/soc/qcom/qdsp6/q6prm.o drivers/slimbus/stream.o \
             drivers/slimbus/qcom-ngd-ctrl.o drivers/dma/qcom/bam_dma.o
           llvm-nm --defined-only "$T/k/drivers/slimbus/stream.o" > "$T/stream-exports"
           grep -w slim_stream_unprepare_disconnect_port "$T/stream-exports"

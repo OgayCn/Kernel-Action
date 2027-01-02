@@ -1,0 +1,194 @@
+Subject: [PATCH] ASoC: q6prm: match LPASS resource responses to each transaction
+
+Base: Google android18-7.3-lts eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7
+License: GPL-2.0-only
+
+Separate the response for a timed out clock operation from its successor.
+Follow the token layout in the SM8650 reference audio_prm.c. Require the
+resource and reversed endpoint pair in addition to the operation. Keep the
+five-second timeout and report failed releases to the kernel log.
+
+diff --git a/sound/soc/qcom/qdsp6/q6prm.c b/sound/soc/qcom/qdsp6/q6prm.c
+--- a/sound/soc/qcom/qdsp6/q6prm.c
++++ b/sound/soc/qcom/qdsp6/q6prm.c
+@@ -2,7 +2,10 @@
+ // Copyright (c) 2021, Linaro Limited
+ 
+ #include <linux/slab.h>
+-#include <linux/wait.h>
++#include <linux/atomic.h>
++#include <linux/cleanup.h>
++#include <linux/completion.h>
++#include <linux/unaligned.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -19,8 +22,12 @@
+ struct q6prm {
+ 	struct device *dev;
+ 	gpr_device_t *gdev;
+-	wait_queue_head_t wait;
+-	struct gpr_ibasic_rsp_result_t result;
++	struct completion done;
++	spinlock_t rx_lock;
++	struct gpr_hdr request;
++	u32 response, resource;
++	bool pending;
++	int result;
+ 	struct mutex lock;
+ };
+ 
+@@ -55,10 +62,45 @@
+ 	struct audio_hw_clk_rel_cfg clock_id;
+ } __packed;
+ 
+-static int q6prm_send_cmd_sync(struct q6prm *prm, struct gpr_pkt *pkt, uint32_t rsp_opcode)
+-{
+-	return audioreach_send_cmd_sync(prm->dev, prm->gdev, &prm->result, &prm->lock,
+-					NULL, &prm->wait, pkt, rsp_opcode);
++/* The SM8650 vendor PRM leaves the low twelve bits for the client. */
++static atomic_t prm_sequence = ATOMIC_INIT(0);
++
++static int q6prm_send_cmd_sync(struct q6prm *prm, struct gpr_pkt *pkt,
++			       u32 rsp_opcode, u32 resource)
++{
++	unsigned long flags;
++	u32 seq;
++	int ret;
++
++	guard(mutex)(&prm->lock);
++	do {
++		seq = (u32)atomic_inc_return(&prm_sequence) << 12;
++	} while (!seq);
++	pkt->hdr.token = seq | (pkt->hdr.token & 0xfff);
++
++	spin_lock_irqsave(&prm->rx_lock, flags);
++	reinit_completion(&prm->done);
++	prm->request = pkt->hdr;
++	prm->resource = resource;
++	prm->response = rsp_opcode;
++	prm->pending = true;
++	prm->result = -ETIMEDOUT;
++	spin_unlock_irqrestore(&prm->rx_lock, flags);
++
++	ret = gpr_send_pkt(prm->gdev, pkt);
++	if (ret >= 0 && !wait_for_completion_timeout(&prm->done, 5 * HZ))
++		ret = -ETIMEDOUT;
++
++	spin_lock_irqsave(&prm->rx_lock, flags);
++	prm->pending = false;
++	if (ret >= 0)
++		ret = prm->result;
++	spin_unlock_irqrestore(&prm->rx_lock, flags);
++
++	if (ret)
++		dev_err_ratelimited(prm->dev, "PRM %#x resource %#x failed: %d\n",
++				    pkt->hdr.opcode, resource, ret);
++	return ret;
+ }
+ 
+ static int q6prm_set_hw_core_req(struct device *dev, uint32_t hw_block_id, bool enable)
+@@ -97,7 +139,7 @@
+ 	else
+ 		req->hw_clk_id = hw_block_id;
+ 
+-	return q6prm_send_cmd_sync(prm, pkt, rsp_opcode);
++	return q6prm_send_cmd_sync(prm, pkt, rsp_opcode, param_data->param_id);
+ }
+ 
+ int q6prm_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+@@ -143,7 +185,8 @@
+ 	req->clock_id.clock_attri = clk_attr;
+ 	req->clock_id.clock_root = clk_root;
+ 
+-	return q6prm_send_cmd_sync(prm, pkt, PRM_CMD_RSP_REQUEST_HW_RSC);
++	return q6prm_send_cmd_sync(prm, pkt, PRM_CMD_RSP_REQUEST_HW_RSC,
++				    param_data->param_id);
+ }
+ 
+ static int q6prm_release_lpass_clock(struct device *dev, int clk_id, int clk_attr, int clk_root,
+@@ -172,7 +215,8 @@
+ 	rel->num_clk_id = 1;
+ 	rel->clock_id.clock_id = clk_id;
+ 
+-	return q6prm_send_cmd_sync(prm, pkt, PRM_CMD_RSP_RELEASE_HW_RSC);
++	return q6prm_send_cmd_sync(prm, pkt, PRM_CMD_RSP_RELEASE_HW_RSC,
++				    param_data->param_id);
+ }
+ 
+ int q6prm_set_lpass_clock(struct device *dev, int clk_id, int clk_attr, int clk_root,
+@@ -185,28 +229,46 @@
+ }
+ EXPORT_SYMBOL_GPL(q6prm_set_lpass_clock);
+ 
++static void q6prm_reply(struct q6prm *prm, const struct gpr_resp_pkt *data)
++{
++	const struct gpr_hdr *req = &prm->request;
++	const struct gpr_hdr *hdr = &data->hdr;
++	unsigned long flags;
++	u32 id, status;
++
++	if (data->payload_size < (int)(2 * sizeof(u32)) || !data->payload)
++		return;
++	id = get_unaligned_le32(data->payload);
++	status = get_unaligned_le32((const u8 *)data->payload + sizeof(u32));
++
++	spin_lock_irqsave(&prm->rx_lock, flags);
++	if (!prm->pending || hdr->token != req->token ||
++	    hdr->src_domain != req->dest_domain || hdr->dest_domain != req->src_domain ||
++	    hdr->src_port != req->dest_port || hdr->dest_port != req->src_port)
++		goto out;
++
++	if (hdr->opcode == GPR_BASIC_RSP_RESULT) {
++		/* A basic error terminates the command. Acknowledgement is not a vote. */
++		if (!status || id != req->opcode)
++			goto out;
++	} else if (hdr->opcode != prm->response || id != prm->resource) {
++		goto out;
++	}
++
++	prm->pending = false;
++	prm->result = status ? -EINVAL : 0;
++	complete(&prm->done);
++out:
++	spin_unlock_irqrestore(&prm->rx_lock, flags);
++}
++
+ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ {
+ 	gpr_device_t *gdev = priv;
+ 	struct q6prm *prm = dev_get_drvdata(&gdev->dev);
+-	const struct gpr_ibasic_rsp_result_t *result;
+-	const struct gpr_hdr *hdr = &data->hdr;
+-
+-	if (!prm)
+-		return 0;
+-
+-	switch (hdr->opcode) {
+-	case PRM_CMD_RSP_REQUEST_HW_RSC:
+-	case PRM_CMD_RSP_RELEASE_HW_RSC:
+-		result = data->payload;
+-		prm->result.opcode = hdr->opcode;
+-		prm->result.status = result->status;
+-		wake_up(&prm->wait);
+-		break;
+-	default:
+-		break;
+-	}
+-
++
++	if (prm)
++		q6prm_reply(prm, data);
+ 	return 0;
+ }
+ 
+@@ -222,7 +284,8 @@
+ 	cc->dev = dev;
+ 	cc->gdev = gdev;
+ 	mutex_init(&cc->lock);
+-	init_waitqueue_head(&cc->wait);
++	spin_lock_init(&cc->rx_lock);
++	init_completion(&cc->done);
+ 	dev_set_drvdata(dev, cc);
+ 
+ 	if (!q6apm_is_adsp_ready())
