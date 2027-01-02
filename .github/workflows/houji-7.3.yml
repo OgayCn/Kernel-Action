@@ -143,6 +143,20 @@ jobs:
           aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s \
             "$H/test-firmware.c" -o "$T/client"
           python3 -B "$H/test-firmware.py" --kernel out/Image --module "$T/signed/test_firmware.ko" --client "$T/client"
+      - name: 在虚拟机检查 ADSP 和 CDSP 的独立启动引用
+        run: |
+          set -euo pipefail
+          T=$(mktemp -d)
+          trap 'rm -rf "$T"' EXIT
+          K="$RUNNER_TEMP/k"
+          H=houji-7.3/dsp
+          cmp "$K/drivers/remoteproc/houji_dsp_boot.h" "$H/houji_dsp_boot.h"
+          cp "$H"/{houji_dsp_test.c,houji_dsp_boot.h} "$T/"
+          printf '%s\n' 'obj-m := houji_dsp_test.o' > "$T/Makefile"
+          make -s -C "$K" ARCH=arm64 LLVM=1 M="$T" modules
+          bash houji-7.3/ci/install-test-module.sh "$K" "$T" houji_dsp_test "$T/signed/houji_dsp_test.ko"
+          aarch64-linux-gnu-gcc -static -std=gnu11 -O2 -Wall -Wextra -Werror -s "$H/test-boot.c" -o "$T/client"
+          python3 -B "$H/test-boot.py" --kernel out/Image --module "$T/signed/houji_dsp_test.ko" --client "$T/client"
       - name: 在临时 ARM64 虚拟机加载 AudioReach 拓扑并重新注册声卡
         run: |
           set -euo pipefail
