@@ -55,7 +55,7 @@ def verify(log, combined=False):
     assert re.findall(r"HOUJI-VM: (.+)", log) == ["round 1 complete", "round 2 complete", "PASS"]
     expected = 3 if combined else 2
     assert re.findall(r"HOUJI-CAPS: (.+)", log) == [
-        f"round {n} verified {expected} bindings {expected} removals {expected} groups of 21 {expected} ring tests"
+        f"round {n} verified {expected} bindings {expected} removals {expected} groups of 21 {expected} ring tests {expected} point tests"
         for n in (1, 2)]
     lookup = [f"{m} loaded zsmalloc and zram" for m in ("automatic", "explicit")] if combined else []
     assert re.findall(r"HOUJI-LOOKUP: (.+)", log) == lookup

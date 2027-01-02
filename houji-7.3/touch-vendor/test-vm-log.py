@@ -22,7 +22,7 @@ def markers(combined):
             out.append(f"HOUJI-LOOKUP: {mode} loaded zsmalloc and zram")
     n = 3 if combined else 2
     for i in (1, 2):
-        out.append(f"HOUJI-CAPS: round {i} verified {n} bindings {n} removals {n} groups of 21 {n} ring tests")
+        out.append(f"HOUJI-CAPS: round {i} verified {n} bindings {n} removals {n} groups of 21 {n} ring tests {n} point tests")
         out.append(f"HOUJI-VM: round {i} complete")
     out.append("HOUJI-VM: PASS")
     return out
@@ -43,7 +43,7 @@ def main():
             reject(log + "\n" + message, combined)
         expected = 3 if combined else 2
         reject(log.replace("groups of 21", "groups of 16", 1), combined)
-        for key in ("bindings", "removals", "groups", "ring tests"):
+        for key in ("bindings", "removals", "groups", "ring tests", "point tests"):
             reject(log.replace(f"{expected} {key}", f"0 {key}", 1), combined)
         for bad in ("WARNING:", "Call trace:", "HOUJI-VM: FAIL", "Unknown symbol x"):
             reject(log + "\n" + bad, combined)

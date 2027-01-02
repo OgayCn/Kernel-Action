@@ -75,7 +75,7 @@ static void module(const char *name, int load)
 #ifndef GUEST_LOADER_TEST
 #define ATTR_ROOT "/sys/class/touch/touch_dev"
 static unsigned int bound_checks, removal_checks, group_checks;
-static unsigned int queue_checks;
+static unsigned int queue_checks, point_checks;
 
 /* Keep successful runs under the default /dev/kmsg burst limit. */
 static void report_checks(int round)
@@ -88,8 +88,10 @@ static void report_checks(int round)
 
 	CHECK(bound_checks == expected && removal_checks == expected);
 	CHECK(group_checks == expected && queue_checks == expected);
-	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals %u groups of 21 %u ring tests\n",
-		      round, bound_checks, removal_checks, group_checks, queue_checks) > 0);
+	CHECK(point_checks == expected);
+	CHECK(dprintf(logfd, "<5>HOUJI-CAPS: round %d verified %u bindings %u removals %u groups of 21 %u ring tests %u point tests\n",
+		      round, bound_checks, removal_checks, group_checks, queue_checks, point_checks) > 0);
+	point_checks = 0;
 	bound_checks = removal_checks = group_checks = queue_checks = 0;
 }
 
@@ -190,12 +192,12 @@ static void check_attributes(int present)
 	group_checks++;
 }
 
-static void check_nodes(int present)
+static int check_nodes(int present)
 {
 	static const char *const paths[] = {
 		TOUCH, KNOCK, "/proc/tp_fw_version", "/proc/tp_lockdown_info",
 	};
-	int matches = 0;
+	int matches = 0, evdev = -1;
 	DIR *dir;
 
 	check_attributes(present);
@@ -204,7 +206,7 @@ static void check_nodes(int present)
 	dir = opendir("/dev/input");
 	if (!dir) {
 		CHECK(!present && errno == ENOENT);
-		return;
+		return -1;
 	}
 	for (;;) {
 		char name[128] = {0};
@@ -226,12 +228,15 @@ static void check_nodes(int present)
 		if (!strcmp(name, "synaptics_tcm_touch")) {
 			CHECK(present && ++matches == 1);
 			input_caps(fd, item->d_name);
+			evdev = fd;
+			continue;
 		}
 		CHECK(!close(fd));
 	}
 	CHECK(!closedir(dir) && matches == present);
 	if (present)
 		bound_checks++;
+	return evdev;
 }
 
 static const size_t sizes[] = {10, 25, 45, 1, 1};
@@ -257,6 +262,8 @@ struct view {
 	int touch, knock, watcher, resolution;
 	unsigned char *page[5];
 };
+
+#include "vm-points.h"
 
 #define FRAME_INDEX _IO('T', 4)
 #define NEXT_RAW _IOR('T', 5, int)
@@ -357,7 +364,9 @@ static void acquire(struct view *v, int mark)
 	unsigned short geometry[4];
 	int flags = PROT_READ | PROT_WRITE;
 
-	check_nodes(1);
+	int evdev = check_nodes(1);
+
+	CHECK(evdev >= 0);
 	check_status();
 	/* Leave this descriptor unread so seq_file has no cached bytes. */
 	v->resolution = open(ATTR_ROOT "/resolution_factor", O_RDONLY | O_CLOEXEC);
@@ -387,6 +396,7 @@ static void acquire(struct view *v, int mark)
 		CHECK(tail != MAP_FAILED && tail[4095] == mark + i);
 		CHECK(!munmap(tail, 4096));
 	}
+	point_test(v, evdev, mark);
 	queue_test(v);
 	v->watcher = epoll_create1(EPOLL_CLOEXEC);
 	CHECK(v->watcher >= 0);
