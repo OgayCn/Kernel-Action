@@ -11,6 +11,8 @@ VENDOR = "techpacks-conn/src/securemsm-kernel"
 CORE = "drivers/firmware/qcom/si_core"
 PARTS = {
     "xts": ["smci", "smci_kernel", "qseecom"],
+    "separate": ["smci", "smci_kernel", "qseecom"],
+    "proxy": ["qseecom_proxy"],
     "si": ["si_core", "si_core_async", "si_core_helpers", "qcom_scm_invoke", "xts/mem-object"],
 }
 CONFIG = "67123fa9f0c036fb15d85822f30f46009c819fd7cad47764d324f2d83f046216"
@@ -48,12 +50,14 @@ def adapt(si, soc):
 
 
 def stage(vendor, soc, out):
-    roots = {"xts": vendor/VENDOR/"smcinvoke/si_core_xts", "si": soc/CORE}
+    xts = vendor/VENDOR/"smcinvoke/si_core_xts"
+    roots = {"xts": xts, "separate": xts, "proxy": soc/"drivers/misc", "si": soc/CORE}
     out.mkdir()
     for key, root in roots.items():
         dest = out/key
         dest.mkdir()
-        for filename in [root/(name+".c") for name in PARTS[key]] + sorted(root.rglob("*.h")):
+        headers = [] if key == "proxy" else sorted(root.rglob("*.h"))
+        for filename in [root/(name+".c") for name in PARTS[key]] + headers:
             assert filename.is_file() and not filename.is_symlink()
             path = dest/filename.relative_to(root)
             path.parent.mkdir(exist_ok=True, parents=True)
@@ -65,10 +69,10 @@ def stage(vendor, soc, out):
                 raw = raw.replace(old, b".")
             path.write_bytes(raw)
         includes = ["$(src)"]
-        if key == "xts":
+        if key in ("xts", "separate"):
             includes += [str(vendor/VENDOR/d) for d in (".", "linux", "include/linux", "include/uapi",
                                                        "include/uapi/linux", "include")]
-        else:
+        elif key == "si":
             includes.append("$(src)/xts")
         includes += [str(soc/"include"), str(soc/"include/uapi")]
         flags = ["-I"+p for p in includes]
@@ -76,8 +80,10 @@ def stage(vendor, soc, out):
         # Do not mistake a header's disabled-provider fallback for a working API.
         flags += ["-DCONFIG_QCOM_SI_CORE_MODULE=1", "-DCONFIG_QTEE_SHM_BRIDGE=1",
                   "-DCONFIG_QCOM_MEM_BUF_DEV_MODULE=1"]
-        if key == "xts":
+        if key in ("xts", "separate"):
             flags += ["-DCONFIG_QCOM_SMCINVOKE=1", "-DCONFIG_QSEECOM_COMPAT=1"]
+        if key in ("separate", "proxy"):
+            flags += ["-DCONFIG_QSEECOM_PROXY_MODULE=1"]
         (dest/"Kbuild").write_text("ccflags-y += "+" ".join(flags)+"\nobj-m += "+key+"_probe.o\n"+
                                   key+"_probe-y := "+" ".join(n+".o" for n in PARTS[key])+"\n",
                                   encoding="ascii", newline="\n")
@@ -88,7 +94,9 @@ def compile_objects(k, out):
     config = k/".config"
     assert sha256(config.read_bytes()).hexdigest() == CONFIG
     failed = []
+    exports, imports, defined = {}, {}, {}
     for key, parts in PARTS.items():
+        exports[key], imports[key], defined[key] = set(), set(), set()
         dest = out/key
         goals = [n+".o" for n in parts]
         ret = sp.run(["make", "-s", "-k", "-j2", "-C", str(k), "ARCH=arm64", "LLVM=1",
@@ -107,10 +115,36 @@ def compile_objects(k, out):
             names = sp.check_output(["llvm-nm", "-u", str(obj)], text=True)
             deps = sorted({line.split()[-1] for line in names.splitlines() if line.strip()})
             print("IMPORTS", key, goal, " ".join(deps), flush=True)
+            imports[key].update(deps)
+            symbols = sp.check_output(["llvm-nm", "--defined-only", "--format=posix", str(obj)], text=True)
+            for line in symbols.splitlines():
+                name, kind, *_ = line.split()
+                if kind.isupper():
+                    defined[key].add(name)
+                if name.startswith("__export_symbol_"):
+                    symbol = name.removeprefix("__export_symbol_")
+                    assert symbol not in exports[key]
+                    exports[key].add(symbol)
+        print("EXPORTS", key, *sorted(exports[key]), flush=True)
+        print("EXTERNAL", key, *sorted(imports[key]-defined[key]-{"__this_module"}), flush=True)
     assert sha256(config.read_bytes()).hexdigest() == CONFIG and not list(out.rglob("*.ko"))
     print("No modpost, module packaging, loading, firmware or device access.", flush=True)
     if failed:
         raise SystemExit("object build failed: "+", ".join(failed))
+    # The direct and separate layouts are mutually exclusive.
+    shared = {"qseecom_start_app", "qseecom_send_command", "qseecom_shutdown_app",
+              "qseecom_process_listener_from_smcinvoke"}
+    client = {"firmware_request_from_smcinvoke", "get_client_env_object"}
+    registration = "provide_qseecom_kernel_fun_ops"
+    assert exports["xts"] == client | shared and exports["separate"] == client
+    assert exports["proxy"] == shared | {registration}
+    assert registration in imports["separate"] and registration not in imports["xts"]
+    for layout in (("si", "xts"), ("si", "separate", "proxy")):
+        assert sum(len(exports[n]) for n in layout) == len(set.union(*(exports[n] for n in layout)))
+        needed = set.union(*(imports[n]-defined[n] for n in layout))
+        needed -= set.union(*(exports[n] for n in layout)) | {"__this_module"}
+        print("LAYOUT", layout[1], *sorted(needed), flush=True)
+    print("PASS two mutually exclusive symbol layouts. External imports still need ACK providers.")
 
 
 if __name__ == "__main__":
