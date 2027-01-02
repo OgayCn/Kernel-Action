@@ -48,15 +48,22 @@ def main():
     files = {"init": INIT, "bin": None, "bin/busybox": common["busybox"](args.ramdisk),
              "fixture-binder": joint["fragment"]["arm64_static"](args.client.read_bytes()),
              "dev": None, "dev/null": (1, 3), "dev/console": (5, 1), "sys": None, "proc": None}
+    for floor in (11, 5):
+        test_floor(args, files, floor)
+
+
+def test_floor(args, files, floor):
+    files["init"] = INIT if floor == 11 else INIT.replace("/fixture-binder\n", "/fixture-binder --raise-floor\n")
     raw = common["archive"](files, executables=("init","bin/busybox","fixture-binder"))
+    oneway = min(floor, 9)
     markers = []
     for dev, heap in (("binder", "system"), ("hwbinder", "system-uncached"), ("vndbinder", "display")):
-        markers.append(f"BINDER NICE /dev/{dev} sync=3 reply=9 oneway=9 floor=11 restored=9")
+        markers.append(f"BINDER NICE /dev/{dev} sync=3 reply=9 oneway={oneway} free={oneway} idle=9 floor={floor} restored=9")
         markers.append(f"BINDER CLAMP /dev/{dev} receiver=128:768 sender=512:896,640:960,64:512")
         markers.append(f"BINDER PASS /dev/{dev} /dev/dma_heap/qcom,{heap}")
     markers.append("END_BINDER")
     for cpu in ("max", "cortex-a76"):
-        joint["run"](args, f"{cpu} binderfs FD transfer, sync, oneway, node priority and task clamps",
+        joint["run"](args, f"{cpu} binderfs FD transfer, sync, oneway, free, idle, node nice {floor} and task clamps",
                      raw, markers, entry="/init", observed_prefix="BINDER ", display_pool=True, cpu=cpu)
 
 
