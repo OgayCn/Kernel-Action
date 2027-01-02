@@ -1,0 +1,218 @@
+--- a/drivers/virt/gunyah/rsc_mgr.c
++++ b/drivers/virt/gunyah/rsc_mgr.c
+@@ -805,7 +805,6 @@
+ 		return -EINVAL;
+ 	rm->rx_ghrsc.irq = ret;
+ 
+-	of_node_put(rm_np);
+ 	return 0;
+ }
+ 
+@@ -836,6 +835,69 @@
+ 	return ret;
+ }
+ 
++/* There is one RM instance. Keep IRQ state private to this translation
++ * unit so the exported RM interface and object layout are unchanged.
++ */
++static struct {
++	bool tx_live, rx_live;
++	bool tx_wake, rx_wake;
++	bool pm_registered;
++} rm_state;
++
++static void gunyah_rm_stop_irqs(struct gunyah_rm *rm)
++{
++	if (rm_state.rx_live) {
++		if (rm_state.rx_wake)
++			disable_irq_wake(rm->rx_ghrsc.irq);
++		free_irq(rm->rx_ghrsc.irq, rm);
++		rm_state.rx_live = false;
++		rm_state.rx_wake = false;
++	}
++	if (rm_state.tx_live) {
++		if (rm_state.tx_wake)
++			disable_irq_wake(rm->tx_ghrsc.irq);
++		free_irq(rm->tx_ghrsc.irq, rm);
++		rm_state.tx_live = false;
++		rm_state.tx_wake = false;
++	}
++}
++
++static int gunyah_rm_start_irqs(struct gunyah_rm *rm)
++{
++	int ret;
++
++	if (rm_state.tx_live || rm_state.rx_live)
++		return -EBUSY;
++
++	reinit_completion(&rm->send_ready);
++	ret = request_threaded_irq(rm->tx_ghrsc.irq, NULL, gunyah_rm_tx,
++				   IRQF_ONESHOT, "gunyah_rm_tx", rm);
++	if (ret)
++		return ret;
++	rm_state.tx_live = true;
++	rm_state.tx_wake = !enable_irq_wake(rm->tx_ghrsc.irq);
++	complete(&rm->send_ready);
++
++	ret = request_threaded_irq(rm->rx_ghrsc.irq, NULL, gunyah_rm_rx,
++				   IRQF_ONESHOT, "gunyah_rm_rx", rm);
++	if (ret) {
++		gunyah_rm_stop_irqs(rm);
++		return ret;
++	}
++	rm_state.rx_live = true;
++	rm_state.rx_wake = !enable_irq_wake(rm->rx_ghrsc.irq);
++	return 0;
++}
++
++static void gunyah_rm_stop(struct gunyah_rm *rm)
++{
++	if (rm_state.pm_registered) {
++		unregister_pm_notifier(&rm->pm_nb);
++		rm_state.pm_registered = false;
++	}
++	gunyah_rm_stop_irqs(rm);
++}
++
+ static int gunyah_rm_hibernation_restore(struct notifier_block *nb,
+ 					 unsigned long action, void *data)
+ {
+@@ -848,15 +910,18 @@
+ 
+ 	switch (action) {
+ 	case PM_HIBERNATION_PREPARE:
+-		/* Cleanup stale data from pre-hibernation */
+-		free_irq(rm->tx_ghrsc.irq, rm);
++		/* A previous restore may have failed before either request. */
++		if (!rm_state.tx_live || !rm_state.rx_live)
++			return NOTIFY_BAD;
++		gunyah_rm_stop_irqs(rm);
+ 		irq_dispose_mapping(rm->tx_ghrsc.irq);
+-		free_irq(rm->rx_ghrsc.irq, rm);
+ 		irq_dispose_mapping(rm->rx_ghrsc.irq);
+ 		gunyah_unmap_addrspace_info_area();
+ 		gunyah_rm_set_vcpu_capid(rm, GUNYAH_CAPID_INVAL);
+ 		break;
+ 	case PM_POST_HIBERNATION:
++		if (rm_state.tx_live || rm_state.rx_live)
++			return NOTIFY_DONE;
+ 		/* Fetch the latest RM info from addrspace info area */
+ 		ret = gunyah_map_addrspace_info_area();
+ 		if (ret) {
+@@ -869,23 +934,9 @@
+ 			goto err;
+ 		}
+ 
+-		enable_irq_wake(rm->tx_ghrsc.irq);
+-		ret = request_threaded_irq(rm->tx_ghrsc.irq, NULL,
+-				gunyah_rm_tx, IRQF_ONESHOT,
+-				"gunyah_rm_tx", rm);
++		ret = gunyah_rm_start_irqs(rm);
+ 		if (ret)
+ 			goto err;
+-		/* assume RM is ready to receive messages from us */
+-		complete(&rm->send_ready);
+-
+-		enable_irq_wake(rm->rx_ghrsc.irq);
+-		ret = request_threaded_irq(rm->rx_ghrsc.irq, NULL,
+-				gunyah_rm_rx, IRQF_ONESHOT,
+-				"gunyah_rm_rx", rm);
+-		if (ret) {
+-			free_irq(rm->tx_ghrsc.irq, rm);
+-			goto err;
+-		}
+ 
+ 		/* re-query GUNYAH_VMID_ROOT_VM resources after both IRQs are live */
+ 		if (!gunyah_rm_get_hyp_resources(rm, GUNYAH_VMID_ROOT_VM, &res)) {
+@@ -913,7 +964,7 @@
+ 
+ static int __init gunyah_rm_init(void)
+ {
+-	struct device_node *parent_irq_node;
++	struct device_node *parent_irq_node __free(device_node) = NULL;
+ 	struct gunyah_rm *rm __free(kfree) = NULL;
+ 	struct gunyah_rm_hyp_resources *res = NULL;
+ 	int ret;
+@@ -927,11 +978,11 @@
+ 
+ 	of_node_get(of_root);
+ 	parent_irq_node = of_irq_find_parent(of_root);
++	of_node_put(of_root);
+ 	if (!parent_irq_node) {
+ 		pr_err("Failed to find interrupt parent of resource manager\n");
+ 		return -ENODEV;
+ 	}
+-	of_node_put(of_root);
+ 
+ 	rm->parent_fwnode = of_fwnode_handle(parent_irq_node);
+ 	if (!rm->parent_fwnode) {
+@@ -952,25 +1003,15 @@
+ 		ret = register_pm_notifier(&rm->pm_nb);
+ 		if (ret)
+ 			pr_err("Failed to register pm notifier\n");
++		else
++			rm_state.pm_registered = true;
+ 	}
+ 	if (ret)
+ 		return ret;
+ 
+-	enable_irq_wake(rm->tx_ghrsc.irq);
+-	ret = request_threaded_irq(rm->tx_ghrsc.irq, NULL,
+-					 gunyah_rm_tx, IRQF_ONESHOT,
+-					 "gunyah_rm_tx", rm);
++	ret = gunyah_rm_start_irqs(rm);
+ 	if (ret)
+-		return ret;
+-	/* assume RM is ready to receive messages from us */
+-	complete(&rm->send_ready);
+-
+-	enable_irq_wake(rm->rx_ghrsc.irq);
+-	ret = request_threaded_irq(rm->rx_ghrsc.irq, NULL,
+-					 gunyah_rm_rx, IRQF_ONESHOT,
+-					 "gunyah_rm_rx", rm);
+-	if (ret)
+-		goto free_tx_irq;
++		goto stop;
+ 
+ 	rm->miscdev.name = "gunyah";
+ 	rm->miscdev.minor = MISC_DYNAMIC_MINOR;
+@@ -995,7 +1036,7 @@
+ 	ret = misc_register(&rm->miscdev);
+ 	if (ret) {
+ 		pr_err("Failed to register gunyah misc device\n");
+-		goto free_rx_irq;
++		goto stop;
+ 	}
+ 
+ 	ret = gunyah_adev_init(rm, "gh_rm_core");
+@@ -1012,14 +1053,13 @@
+ 	if (ret)
+ 		pr_err("Failed to setup RM log\n");
+ 
++	retain_and_null_ptr(parent_irq_node);
+ 	__rm = no_free_ptr(rm);
+ 	return 0;
+ deregister_misc:
+ 	misc_deregister(&rm->miscdev);
+-free_rx_irq:
+-	free_irq(rm->rx_ghrsc.irq, rm);
+-free_tx_irq:
+-	free_irq(rm->tx_ghrsc.irq, rm);
++stop:
++	gunyah_rm_stop(rm);
+ 	return ret;
+ }
+ module_init(gunyah_rm_init);
+@@ -1037,8 +1077,9 @@
+ 	gunyah_cma_mem_exit();
+ 	auxiliary_device_delete(&rm->adev);
+ 	misc_deregister(&rm->miscdev);
+-	free_irq(rm->rx_ghrsc.irq, rm);
+-	free_irq(rm->tx_ghrsc.irq, rm);
++	gunyah_rm_stop(rm);
++	fwnode_handle_put(rm->parent_fwnode);
++	auxiliary_device_uninit(&rm->adev);
+ }
+ module_exit(gunyah_rm_exit);
+ 

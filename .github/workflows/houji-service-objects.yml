@@ -2,7 +2,7 @@ name: 小米 14 / 7.3.6 服务依赖编译检查
 on:
   push:
     branches: [port/houji-7.3-service-build]
-    paths: ['houji-7.3/ci/*service-*.py', 'houji-7.3/ci/service-pool.c', 'houji-7.3/ci/service-binding.h', '.github/workflows/houji-service-objects.yml']
+    paths: ['houji-7.3/ci/*service-*.py', 'houji-7.3/ci/service-lifetime.patch', 'houji-7.3/ci/service-pool.c', 'houji-7.3/ci/service-binding.h', '.github/workflows/houji-service-objects.yml']
 permissions:
   contents: read
 jobs:
@@ -91,3 +91,20 @@ jobs:
           set -euo pipefail
           python3 -B houji-7.3/ci/test-service-pool.py
           python3 -B houji-7.3/ci/service-pool.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/soc" "$RUNNER_TEMP/vendor"
+      - name: 检查 7.3.6 原生 RM 的设备树、中断和休眠清理，编译后还原
+        run: |
+          set -euo pipefail
+          K="$RUNNER_TEMP/k"
+          C="$GITHUB_WORKSPACE/houji-7.3/ci"
+          name=drivers/virt/gunyah/rsc_mgr
+          git -C "$K" diff --exit-code HEAD -- "$name.c"
+          sha256sum "$K/$name.c" "$K/.config" > "$RUNNER_TEMP/pre-rm.sha256"
+          git -C "$K" apply --whitespace=error-all "$C/service-lifetime.patch"
+          trap 'git -C "$K" apply -R "$C/service-lifetime.patch"' EXIT
+          git -C "$K" diff --check -- "$name.c"
+          HOSTCC="gcc -fsanitize=undefined -fno-sanitize-recover=all" python3 -B "$C/test-service-lifetime.py" "$K"
+          make -s -C "$K" ARCH=arm64 LLVM=1 -j2 "$name.o"
+          test -s "$K/$name.o"
+          git -C "$K" apply -R "$C/service-lifetime.patch"
+          trap - EXIT
+          sha256sum -c "$RUNNER_TEMP/pre-rm.sha256"
