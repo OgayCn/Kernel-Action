@@ -55,7 +55,12 @@ struct cpufreq_cooling_device {
 };
 struct thermal_cooling_device;
 struct ops { int (*get_cur_state)(struct thermal_cooling_device *, unsigned long *); };
-struct thermal_cooling_device { struct cpufreq_cooling_device *devdata; struct ops *ops; };
+struct thermal_instance;
+struct thermal_cooling_device {
+    struct cpufreq_cooling_device *devdata;
+    struct ops *ops;
+    struct thermal_instance *thermal_instances[2];
+};
 struct thermal_instance {
     struct thermal_cooling_device *cdev;
     unsigned long lower, upper, target;
@@ -72,6 +77,15 @@ static int freq_qos_update_request(unsigned int *request, unsigned int freq)
 """
 for name in ("cpufreq_get_cur_state", "get_state_freq", "cpufreq_set_cur_state", "get_target_state"):
     source += function(governor if name == "get_target_state" else freq, name)+"\n"
+source += r"""
+#define thermal_cdev_set_cur_state(c,s) assert(cpufreq_set_cur_state((c),(s)) == 0)
+#define trace_cdev_update(c,s) ((void)0)
+#define list_for_each_entry(item,head,node) \
+    for (int j = 0; j < 2 && ((item) = (*(head))[j]); j++)
+"""
+update, = re.findall(r"^void __thermal_cdev_update\(.*?^}", (driver / "thermal_helpers.c").read_text(),
+                      re.M | re.S)
+source += update+"\n"
 for key, value in {"TRIP": trip[b"temperature"], "HYST": trip[b"hysteresis"],
                    "LOW": cooling[4:8], "HIGH": cooling[8:]}.items():
     source += "#define %s %d\n" % (key, int.from_bytes(value, "big"))
@@ -84,7 +98,7 @@ static void replay(int mode)
     struct cpufreq_policy policy = {mode == 1, mode == 1 ? ascending : descending};
     struct cpufreq_cooling_device device = {&policy, mode == 2 ? ascending : NULL, 3, 0, 400};
     struct ops ops = {cpufreq_get_cur_state};
-    struct thermal_cooling_device cdev = {&device, &ops};
+    struct thermal_cooling_device cdev = {&device, &ops, {NULL, NULL}};
     struct thermal_instance instance = {&cdev, LOW, HIGH, THERMAL_NO_TARGET, false};
     int samples[] = {89999, 90000, 95000, 95000, 85000, 84999, 86000, 90000, 80000};
     unsigned long expected[] = {0, 1, 1, 1, 1, 0, 0, 1, 0};
@@ -119,12 +133,34 @@ static void replay(int mode)
         if (!target)
             break;
     }
+    /* A second zone can ask the same policy for deeper cooling. Exercise
+     * the kernel's aggregation in both orders, including independent release.
+     */
+    struct thermal_instance ddr = {&cdev, 0, device.max_level, THERMAL_NO_TARGET, true};
+    cdev.thermal_instances[0] = &instance;
+    cdev.thermal_instances[1] = &ddr;
+    for (int order = 0; order < 2; order++) {
+        instance.target = get_target_state(&instance, THERMAL_TREND_RAISING, true);
+        __thermal_cdev_update(&cdev);
+        assert(device.cpufreq_state == 1);
+        for (unsigned expected_state = 2; expected_state <= 4; expected_state++) {
+            ddr.target = get_target_state(&ddr, THERMAL_TREND_RAISING, true);
+            __thermal_cdev_update(&cdev);
+            assert(device.cpufreq_state == min(3U, expected_state));
+        }
+        for (int i = 0; i < 2; i++) {
+            struct thermal_instance *zone = cdev.thermal_instances[order ^ i];
+            zone->target = get_target_state(zone, THERMAL_TREND_DROPPING, false);
+            __thermal_cdev_update(&cdev);
+            assert(device.cpufreq_state == (i ? 0UL : (order ? 1UL : 3UL)));
+        }
+    }
 }
 int main(void)
 {
     for (int mode = 0; mode < 3; mode++)
         replay(mode);
-    puts("PASS prime step-wise, 3 synthetic tables, hysteresis, QoS failures and explicit retries");
+    puts("PASS prime + DDR, 3 synthetic tables, hysteresis, QoS failures, explicit retries and shared ceiling");
 }
 """
 with tempfile.TemporaryDirectory() as temp:
