@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* The sensor is always cool. No threshold crossing or real clock operation. */
+/* Synthetic sensor inputs only. No register, clock or firmware operations. */
 #include <linux/thermal.h>
+
+static int samples[8];
+static unsigned int measurements;
 
 static int sensor_temp(struct thermal_zone_device *tz, int *temp)
 {
-	*temp = 25000;
-	return 0;
-}
+	int *value = thermal_zone_device_priv(tz);
 
-static int zero_state(struct thermal_cooling_device *cd, unsigned long state)
-{
-	return state ? -EINVAL : 0;
+	*temp = READ_ONCE(*value);
+	return 0;
 }
 
 static const struct thermal_zone_device_ops sensor_ops = {
@@ -19,7 +19,7 @@ static const struct thermal_zone_device_ops sensor_ops = {
 static const struct thermal_cooling_device_ops cooler_ops = {
 	.get_max_state = kgsl_cooling_get_max_state,
 	.get_cur_state = kgsl_cooling_get_cur_state,
-	.set_cur_state = zero_state,
+	.set_cur_state = kgsl_cooling_set_cur_state,
 };
 
 struct trip_list {
@@ -57,6 +57,62 @@ static int check_binding(struct thermal_zone_device *zone,
 	return matches == active ? 0 : -EINVAL;
 }
 
+static int measure(struct thermal_zone_device **zones, int id, int value, int level)
+{
+	struct kgsl_pwrctrl *p = &gpu.pwrctrl;
+	unsigned int expected = max_t(u32, level, READ_ONCE(p->pmqos_max_pwrlevel));
+
+	if (value < 25000 || value > 102000)
+		return -ERANGE;
+	WRITE_ONCE(samples[id], value);
+	thermal_zone_device_update(zones[id], THERMAL_EVENT_UNSPECIFIED);
+	kthread_flush_worker(p->cooling_worker);
+	/* Before asking for full load, verify that the worker itself throttled. */
+	if (READ_ONCE(p->thermal_pwrlevel) != level || p->active_pwrlevel < expected ||
+	    !step(100, 100, expected)) {
+		pr_err("HOUJI_COOL fail sensor=%d sample=%d want=%d limit=%u level=%u\n",
+		       id, value, level, p->thermal_pwrlevel, p->active_pwrlevel);
+		return -EINVAL;
+	}
+	measurements++;
+	return 0;
+}
+
+static int exercise_zones(struct thermal_zone_device **zones, struct thermal_cooling_device *cd)
+{
+	struct dev_pm_qos_request *cap = &gpu.pwrscale.devfreqptr->user_max_freq_req;
+	int i;
+
+	if (cd->ops->set_cur_state(cd, ARRAY_SIZE(rates)) != -EINVAL)
+		return -EINVAL;
+	/* Cross the passive threshold on each independent input. */
+	for (i = 0; i < ARRAY_SIZE(samples); i++)
+		if (measure(zones, i, 94999, 0) || measure(zones, i, 95000, 1) ||
+		    measure(zones, i, 94500, 1) || measure(zones, i, 93999, 0) ||
+		    measure(zones, i, 25000, 0))
+			return -EINVAL;
+
+	/* A second zone must not release the first zone's vote. */
+	if (measure(zones, 0, 96000, 1) || measure(zones, 7, 96000, 2) ||
+	    measure(zones, 7, 25000, 1) || measure(zones, 0, 25000, 0))
+		return -EINVAL;
+	for (i = 1; i <= 7; i++)
+		if (measure(zones, 3, 94000 + i * 1000, i))
+			return -EINVAL;
+	if (measure(zones, 3, 102000, 7) || measure(zones, 3, 25000, 0))
+		return -EINVAL;
+	/* Exercise release in both orders while the governor requests full load. */
+	if (dev_pm_qos_update_request(cap, 499999) < 0 || !step(100, 100, 4) ||
+	    measure(zones, 2, 96000, 1) || measure(zones, 2, 25000, 0) ||
+	    !step(100, 100, 4) || measure(zones, 6, 96000, 1) ||
+	    dev_pm_qos_update_request(cap, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE) < 0 ||
+	    !step(100, 100, 1) || measure(zones, 6, 25000, 0))
+		return -EINVAL;
+	pr_info("HOUJI_COOL PASS step_wise samples=%u zones=8 overlap saturation recovery qos\n",
+		measurements);
+	return 0;
+}
+
 static int check_zones(void)
 {
 	struct device_node *sensor, *inactive, *cooler;
@@ -73,9 +129,17 @@ static int check_zones(void)
 	dev = root_device_register("houji-df-sensor-test");
 	if (IS_ERR(dev))
 		goto put;
+	gpu.state = KGSL_STATE_ACTIVE;
+	kthread_init_work(&gpu.pwrctrl.cooling_work, kgsl_set_thermal_constraint);
+	gpu.pwrctrl.cooling_worker = kthread_run_worker(0, "houji_df_thermal");
+	if (IS_ERR(gpu.pwrctrl.cooling_worker)) {
+		root_device_unregister(dev);
+		goto put;
+	}
 	dev->of_node = sensor;
 	for (i = 0; i < ARRAY_SIZE(zones); i++) {
-		zones[i] = devm_thermal_of_zone_register(dev, i + 1, NULL, &sensor_ops);
+		samples[i] = 25000;
+		zones[i] = devm_thermal_of_zone_register(dev, i + 1, &samples[i], &sensor_ops);
 		if (IS_ERR(zones[i]))
 			goto unregister;
 		count++;
@@ -88,6 +152,8 @@ static int check_zones(void)
 		for (i = 0; i < count; i++)
 			if (check_binding(zones[i], cd, pass))
 				break;
+		if (pass && i == count && exercise_zones(zones, cd))
+			i = 0;
 		thermal_cooling_device_unregister(cd);
 		if (i != count)
 			goto unregister;
@@ -96,6 +162,8 @@ static int check_zones(void)
 unregister:
 	while (count)
 		devm_thermal_of_zone_unregister(dev, zones[--count]);
+	kthread_destroy_worker(gpu.pwrctrl.cooling_worker);
+	gpu.pwrctrl.cooling_worker = NULL;
 	dev->of_node = NULL;
 	root_device_unregister(dev);
 put:

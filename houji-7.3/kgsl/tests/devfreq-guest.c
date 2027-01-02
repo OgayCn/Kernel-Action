@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* No KGSL binding, clocks, registers, firmware, voltage or bus operations. */
 #include <linux/devfreq-governor.h>
+#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_opp.h>
@@ -8,13 +9,15 @@
 #include <linux/thermal.h>
 
 enum { KGSL_CONSTRAINT_PWRLEVEL = 1, KGSL_CONSTRAINT_PWR_MAX, KGSL_CONSTRAINT_PWR_MIN };
-enum { GPU_PWRLEVEL_OP_THERMAL, INVALID_DCVS_IDX };
+enum { GPU_PWRLEVEL_OP_THERMAL, INVALID_DCVS_IDX, KGSL_STATE_ACTIVE };
 struct kgsl_pwr_constraint { u32 type, sub_type; };
 struct kgsl_pwrctrl {
 	struct { u32 gpu_freq; } pwrlevels[8];
 	unsigned int num_pwrlevels, active_pwrlevel, min_pwrlevel, max_pwrlevel;
 	u32 pmqos_max_pwrlevel, thermal_pwrlevel, rt_pwrlevel_hint;
 	struct notifier_block nb_max;
+	struct kthread_worker *cooling_worker;
+	struct kthread_work cooling_work;
 	struct kgsl_pwr_constraint constraint;
 };
 struct kgsl_device;
@@ -30,6 +33,7 @@ struct kgsl_device {
 	} pwrscale;
 	struct kgsl_pwrctrl pwrctrl;
 	struct mutex mutex;
+	int state;
 	bool host_based_dcvs;
 	const struct fake_ops *ftbl;
 };
@@ -63,7 +67,6 @@ static void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *g, unsigned int lev
 }
 
 #include "targets.inc"
-#include "cooling-guest.h"
 
 static int sample(struct device *dev, struct devfreq_dev_status *s)
 {
@@ -96,6 +99,8 @@ static bool step(unsigned long load, unsigned long interval, int index)
 	return !err && df->previous_freq == rates[index] &&
 		gpu.pwrctrl.active_pwrlevel == index && !unexpected;
 }
+
+#include "cooling-guest.h"
 
 #define CHECK(cond) do { if (!(cond)) { \
 	pr_err("HOUJI_DF fail line=%d level=%u cap=%u\n", __LINE__, \
@@ -193,4 +198,5 @@ out:
 static void __exit done(void) {}
 module_init(replay);
 module_exit(done);
+MODULE_DESCRIPTION("Houji virt-only KGSL devfreq and thermal callback tests");
 MODULE_LICENSE("GPL");

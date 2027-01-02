@@ -208,7 +208,7 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
             fail = (r"Kernel panic|Internal error:|BUG:|WARNING:|Oops:|Call trace:|Unknown symbol|"
                     r"disagrees about version|module verification failed|already registered|"
                     r"duplicate filename|failed to load regulatory.db|PARTITION fail|CFI failure|"
-                    r"HOUJI_DF fail|failed to update frequency from PM QoS|Couldn't update frequency transition")
+                    r"HOUJI_(?:DF|COOL) fail|failed to update frequency from PM QoS|Couldn't update frequency transition")
             expected = [f"{key} live={len(value)}" for key, value in seen.items()]
             if mode == "empty":
                 expected.append(f"graphics live={len(seen['board'] | late)}")
@@ -219,7 +219,9 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
             expected.append("PASS")
             marker = "HOUJI_DF PASS simple_ondemand opp=8 qos thermal early"
             zones = "HOUJI_COOL PASS zones=8 inactive=0 active=8 trips=24"
+            steps = "HOUJI_COOL PASS step_wise samples=57 zones=8 overlap saturation recovery qos"
             if (p.returncode or re.search(fail, log) or "reboot: Power down" not in log
+                    or log.count(steps) != (2 if mode == "empty" else 0)
                     or log.count(zones) != (2 if mode == "empty" else 0)
                     or log.count(marker) != (2 if mode == "empty" else 0)
                     or re.findall(r"PARTITION (.+)", log) != expected):
@@ -228,7 +230,8 @@ def main(kernel, installed, init, audio_dir, touch_dir, *graphics):
                 raise RuntimeError(cpu + " module replay")
             if mode == "empty":
                 print(cpu, marker, "x2 (synthetic counters, no GPU)", flush=True)
-                print(cpu, zones, "x2 (synthetic 25 C sensor)", flush=True)
+                print(cpu, zones, "x2 (synthetic sensors)", flush=True)
+                print(cpu, steps, "x2 (simulated power levels)", flush=True)
             print(cpu, "read-only EROFS", "alias" if alias else "direct", mode, expected, flush=True)
 
 
