@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * houji_iface_probe - passive logger at the scheduler userspace interface on
- * the v846 6.1 baseline (v2).
+ * the v846 6.1 baseline (v3).
  *
  * Observed interfaces (arguments, return values and call flow are untouched):
  *   - open/release/ioctl/mmap of /dev/metis, /dev/metis_link, /dev/migt,
@@ -12,12 +12,15 @@
  *     mi_schedule under /proc/migt, /proc/package, /proc/show_metis_schlat
  *     and /proc/show_mi_art_mutex_info.
  *
- * Records are kept in a ring buffer in kernel memory and can be read by root
- * from /proc/houji_iface. Nothing is written to the filesystem.
+ * Records are kept in per-group ring buffers in kernel memory. Root can read
+ * /proc/houji_iface (peek, non-destructive) or /proc/houji_iface_drain
+ * (returns pending records and clears them atomically). Nothing is written
+ * to the filesystem from kernel space; a userspace root script can persist
+ * the drain output under /data.
  *
- * Device node callbacks are resolved when the owning module becomes live
- * (metis, migt, os_cpu_perf_actuator). The generic procfs and module
- * parameter probes are built-in symbols and are registered at late_initcall.
+ * Every call is counted per kind (cumulative since boot). High-rate
+ * xr_fbt_ioctl calls are counted exactly but only every HOUJI_XR_FBT_SAMPLE-th
+ * call is stored in the ring buffer.
  */
 #include <linux/dcache.h>
 #include <linux/fs.h>
@@ -26,6 +29,7 @@
 #include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/proc_fs.h>
 #include <linux/ptrace.h>
@@ -37,9 +41,14 @@
 #include <linux/types.h>
 #include <linux/uaccess.h>
 
-#define HOUJI_LOG_MAX 8192
+#define HOUJI_LOG_METIS 1024
+#define HOUJI_LOG_MIGT 4096
+#define HOUJI_LOG_XR 1024
+#define HOUJI_LOG_PARAM 1024
+#define HOUJI_LOG_PROC 1024
 #define HOUJI_DETAIL_LEN 48
 #define HOUJI_VALUE_LEN 32
+#define HOUJI_XR_FBT_SAMPLE 32
 
 enum houji_iface_kind {
 	HOUJI_IF_METIS_OPEN,
@@ -77,6 +86,45 @@ static const char * const houji_kind_names[HOUJI_IF_KIND_NR] = {
 	"perf_actuator_open", "perf_actuator_release", "perf_actuator_ioctl",
 	"param_show", "param_store",
 	"proc_open", "proc_read", "proc_write",
+};
+
+enum houji_group {
+	HOUJI_GRP_METIS,
+	HOUJI_GRP_MIGT,
+	HOUJI_GRP_XR,
+	HOUJI_GRP_PARAM,
+	HOUJI_GRP_PROC,
+	HOUJI_GRP_NR,
+};
+
+static const char * const houji_group_names[HOUJI_GRP_NR] = {
+	"metis", "migt", "xr", "param", "proc",
+};
+
+static const u8 houji_kind_groups[HOUJI_IF_KIND_NR] = {
+	[HOUJI_IF_METIS_OPEN] = HOUJI_GRP_METIS,
+	[HOUJI_IF_METIS_RELEASE] = HOUJI_GRP_METIS,
+	[HOUJI_IF_METIS_IOCTL] = HOUJI_GRP_METIS,
+	[HOUJI_IF_METIS_MMAP] = HOUJI_GRP_METIS,
+	[HOUJI_IF_LINK_OPEN] = HOUJI_GRP_METIS,
+	[HOUJI_IF_LINK_RELEASE] = HOUJI_GRP_METIS,
+	[HOUJI_IF_LINK_IOCTL] = HOUJI_GRP_METIS,
+	[HOUJI_IF_LINK_MMAP] = HOUJI_GRP_METIS,
+	[HOUJI_IF_MIGT_OPEN] = HOUJI_GRP_MIGT,
+	[HOUJI_IF_MIGT_RELEASE] = HOUJI_GRP_MIGT,
+	[HOUJI_IF_MIGT_IOCTL] = HOUJI_GRP_MIGT,
+	[HOUJI_IF_MIGT_MMAP] = HOUJI_GRP_MIGT,
+	[HOUJI_IF_XR_FBT_OPEN] = HOUJI_GRP_XR,
+	[HOUJI_IF_XR_FBT_RELEASE] = HOUJI_GRP_XR,
+	[HOUJI_IF_XR_FBT_IOCTL] = HOUJI_GRP_XR,
+	[HOUJI_IF_ACTUATOR_OPEN] = HOUJI_GRP_XR,
+	[HOUJI_IF_ACTUATOR_RELEASE] = HOUJI_GRP_XR,
+	[HOUJI_IF_ACTUATOR_IOCTL] = HOUJI_GRP_XR,
+	[HOUJI_IF_PARAM_SHOW] = HOUJI_GRP_PARAM,
+	[HOUJI_IF_PARAM_STORE] = HOUJI_GRP_PARAM,
+	[HOUJI_IF_PROC_OPEN] = HOUJI_GRP_PROC,
+	[HOUJI_IF_PROC_READ] = HOUJI_GRP_PROC,
+	[HOUJI_IF_PROC_WRITE] = HOUJI_GRP_PROC,
 };
 
 /* per-call data for the device file-operation probes */
@@ -122,11 +170,32 @@ struct houji_log_entry {
 	char value[HOUJI_VALUE_LEN];
 };
 
-static struct houji_log_entry houji_log[HOUJI_LOG_MAX];
-static struct houji_log_entry houji_snapshot[HOUJI_LOG_MAX];
+struct houji_ring {
+	struct houji_log_entry *buf;
+	u32 cap;
+	u64 total;
+	u64 overwritten;
+};
+
+static struct houji_log_entry houji_ring_metis[HOUJI_LOG_METIS];
+static struct houji_log_entry houji_ring_migt[HOUJI_LOG_MIGT];
+static struct houji_log_entry houji_ring_xr[HOUJI_LOG_XR];
+static struct houji_log_entry houji_ring_param[HOUJI_LOG_PARAM];
+static struct houji_log_entry houji_ring_proc[HOUJI_LOG_PROC];
+
+static struct houji_ring houji_rings[HOUJI_GRP_NR] = {
+	[HOUJI_GRP_METIS] = { .buf = houji_ring_metis, .cap = HOUJI_LOG_METIS },
+	[HOUJI_GRP_MIGT] = { .buf = houji_ring_migt, .cap = HOUJI_LOG_MIGT },
+	[HOUJI_GRP_XR] = { .buf = houji_ring_xr, .cap = HOUJI_LOG_XR },
+	[HOUJI_GRP_PARAM] = { .buf = houji_ring_param, .cap = HOUJI_LOG_PARAM },
+	[HOUJI_GRP_PROC] = { .buf = houji_ring_proc, .cap = HOUJI_LOG_PROC },
+};
+
 static DEFINE_SPINLOCK(houji_log_lock);
-static u64 houji_log_total;
-static u64 houji_log_overwritten;
+static DEFINE_MUTEX(houji_read_lock);
+static u64 houji_kind_counts[HOUJI_IF_KIND_NR];
+static u64 houji_event_seq;
+static bool houji_dumping;
 
 static u32 houji_registered_count;
 static u32 houji_register_errors;
@@ -148,29 +217,57 @@ static void houji_store_str(char *dst, size_t dstlen, const char *src)
 	houji_store_bytes(dst, dstlen, src, src ? strlen(src) : 0);
 }
 
+/* Replace spaces/control characters so each log line stays space-separated. */
+static void houji_store_comm(char *dst, const char *src)
+{
+	size_t i;
+
+	for (i = 0; i < TASK_COMM_LEN - 1; i++) {
+		unsigned char c = (unsigned char)src[i];
+
+		if (!c)
+			break;
+		dst[i] = (c > 0x20 && c < 0x7f) ? (char)c : '_';
+	}
+	dst[i] = '\0';
+}
+
 static void houji_log_record(u8 kind, u64 entry_ns, u64 arg, s64 ret, u32 cmd,
 			     const char *detail, const char *value)
 {
 	unsigned long flags;
+	struct houji_ring *r;
 	struct houji_log_entry *e;
-	u64 seq;
+	u64 now, total, count;
 
+	now = ktime_get_ns();
 	spin_lock_irqsave(&houji_log_lock, flags);
-	seq = houji_log_total++;
-	e = &houji_log[seq % HOUJI_LOG_MAX];
-	if (seq >= HOUJI_LOG_MAX)
-		houji_log_overwritten++;
-	e->ts_ns = ktime_get_ns();
-	e->dur_ns = e->ts_ns - entry_ns;
-	e->seq = seq;
+	count = ++houji_kind_counts[kind];
+	if (houji_dumping) {
+		spin_unlock_irqrestore(&houji_log_lock, flags);
+		return;
+	}
+	if (kind == HOUJI_IF_XR_FBT_IOCTL &&
+	    (count % HOUJI_XR_FBT_SAMPLE) != 0) {
+		spin_unlock_irqrestore(&houji_log_lock, flags);
+		return;
+	}
+	r = &houji_rings[houji_kind_groups[kind]];
+	total = r->total;
+	e = &r->buf[total % r->cap];
+	r->total = total + 1;
+	if (r->total > r->cap)
+		r->overwritten++;
+	e->ts_ns = now;
+	e->dur_ns = now - entry_ns;
+	e->seq = ++houji_event_seq;
 	e->arg = arg;
 	e->ret = ret;
 	e->cmd = cmd;
 	e->tgid = current->tgid;
 	e->pid = current->pid;
 	e->kind = kind;
-	memcpy(e->comm, current->comm, TASK_COMM_LEN);
-	e->comm[TASK_COMM_LEN - 1] = '\0';
+	houji_store_comm(e->comm, current->comm);
 	houji_store_str(e->detail, sizeof(e->detail), detail);
 	houji_store_str(e->value, sizeof(e->value), value);
 	spin_unlock_irqrestore(&houji_log_lock, flags);
@@ -521,7 +618,7 @@ static struct notifier_block houji_module_nb = {
 	.priority = 0,
 };
 
-/* ---- /proc/houji_iface ---- */
+/* ---- /proc/houji_iface and /proc/houji_iface_drain ---- */
 
 static u32 houji_nmissed_total(void)
 {
@@ -537,23 +634,66 @@ static u32 houji_nmissed_total(void)
 	return missed;
 }
 
+static void houji_dump_group(struct seq_file *m, unsigned int g)
+{
+	struct houji_ring *r = &houji_rings[g];
+	struct houji_log_entry chunk[8];
+	unsigned long flags;
+	u64 total, overwritten, n, j;
+
+	spin_lock_irqsave(&houji_log_lock, flags);
+	total = r->total;
+	overwritten = r->overwritten;
+	spin_unlock_irqrestore(&houji_log_lock, flags);
+
+	n = min_t(u64, total, r->cap);
+	seq_printf(m, "# group %s cap=%u events=%llu overwritten=%llu\n",
+		   houji_group_names[g], r->cap, total, overwritten);
+
+	for (j = 0; j < n; ) {
+		u64 cnt = min_t(u64, ARRAY_SIZE(chunk), n - j);
+		u64 k;
+
+		spin_lock_irqsave(&houji_log_lock, flags);
+		for (k = 0; k < cnt; k++) {
+			u64 idx = total - n + j + k;
+
+			chunk[k] = r->buf[idx % r->cap];
+		}
+		spin_unlock_irqrestore(&houji_log_lock, flags);
+
+		for (k = 0; k < cnt; k++) {
+			const struct houji_log_entry *e = &chunk[k];
+
+			seq_printf(m,
+				   "%s %llu %llu %llu %d %d %s 0x%08x 0x%llx %lld %s %s\n",
+				   houji_kind_names[e->kind], (u64)e->ts_ns,
+				   (u64)e->dur_ns, (u64)e->seq, e->pid,
+				   e->tgid, e->comm, e->cmd, (u64)e->arg,
+				   (s64)e->ret,
+				   e->detail[0] ? e->detail : "-",
+				   e->value[0] ? e->value : "-");
+		}
+		j += cnt;
+	}
+}
+
 static int houji_iface_show(struct seq_file *m, void *v)
 {
+	bool drain = m->private != NULL;
 	unsigned long flags;
-	u64 total, overwritten, n, i;
+	unsigned int g, i;
 	u32 registered, missed;
 	int errors;
 	u64 registered_ns;
+	u64 counts[HOUJI_IF_KIND_NR];
+
+	mutex_lock(&houji_read_lock);
 
 	spin_lock_irqsave(&houji_log_lock, flags);
-	total = houji_log_total;
-	overwritten = houji_log_overwritten;
-	n = min_t(u64, total, HOUJI_LOG_MAX);
-	for (i = 0; i < n; i++) {
-		u64 seq = total - n + i;
-
-		houji_snapshot[i] = houji_log[seq % HOUJI_LOG_MAX];
-	}
+	if (drain)
+		houji_dumping = true;
+	memcpy(counts, houji_kind_counts, sizeof(counts));
 	spin_unlock_irqrestore(&houji_log_lock, flags);
 
 	registered = READ_ONCE(houji_registered_count);
@@ -562,48 +702,58 @@ static int houji_iface_show(struct seq_file *m, void *v)
 	missed = houji_nmissed_total();
 
 	seq_printf(m,
-		   "# houji_iface_probe v2 registered=%u total=%zu errors=%d reg_ns=%llu events=%llu overwritten=%llu ring=%d nmissed=%u\n",
+		   "# houji_iface_probe v3 registered=%u total=%zu errors=%d reg_ns=%llu nmissed=%u mode=%s\n",
 		   registered,
 		   ARRAY_SIZE(houji_dev_probes) + ARRAY_SIZE(houji_proc_probes) +
 			   ARRAY_SIZE(houji_param_probes),
-		   errors, (u64)registered_ns, (u64)total, (u64)overwritten,
-		   HOUJI_LOG_MAX, missed);
-	seq_puts(m, "# probes:");
-	for (i = 0; i < ARRAY_SIZE(houji_dev_probes); i++) {
-		if (houji_dev_probes[i].registered)
-			seq_printf(m, " %s",
-				   houji_dev_probes[i].rp.kp.symbol_name);
-	}
-	for (i = 0; i < ARRAY_SIZE(houji_proc_probes); i++) {
-		if (houji_proc_probes[i].registered)
-			seq_printf(m, " %s",
-				   houji_proc_probes[i].rp.kp.symbol_name);
-	}
-	for (i = 0; i < ARRAY_SIZE(houji_param_probes); i++) {
-		if (houji_param_probes[i].registered)
-			seq_printf(m, " %s",
-				   houji_param_probes[i].rp.kp.symbol_name);
-	}
-	seq_puts(m,
-		 "\n# kind ts_ns dur_ns seq pid tgid comm cmd arg ret detail value\n");
+		   errors, (u64)registered_ns, missed,
+		   drain ? "drain" : "peek");
 
-	for (i = 0; i < n; i++) {
-		const struct houji_log_entry *e = &houji_snapshot[i];
+	for (i = 0; i < HOUJI_IF_KIND_NR; i++)
+		seq_printf(m, "# counter %s %llu\n", houji_kind_names[i],
+			   counts[i]);
 
-		seq_printf(m,
-			   "%s %llu %llu %llu %d %d %s 0x%08x 0x%llx %lld %s %s\n",
-			   houji_kind_names[e->kind], (u64)e->ts_ns,
-			   (u64)e->dur_ns, (u64)e->seq, e->pid, e->tgid,
-			   e->comm, e->cmd, (u64)e->arg, (s64)e->ret,
-			   e->detail[0] ? e->detail : "-",
-			   e->value[0] ? e->value : "-");
+	for (g = 0; g < HOUJI_GRP_NR; g++)
+		houji_dump_group(m, g);
+
+	if (drain) {
+		spin_lock_irqsave(&houji_log_lock, flags);
+		houji_dumping = false;
+		spin_unlock_irqrestore(&houji_log_lock, flags);
 	}
+
+	mutex_unlock(&houji_read_lock);
 	return 0;
 }
 
 static int houji_iface_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, houji_iface_show, NULL);
+}
+
+static int houji_iface_drain_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, houji_iface_show, (void *)1);
+}
+
+/*
+ * The drain file is cleared only when the reader closes it, so a seq_file
+ * buffer growth (which re-runs show()) cannot lose records. Readers must
+ * read to EOF before closing. Events arriving between the last read() and
+ * close() are discarded together with the drained records.
+ */
+static int houji_iface_drain_release(struct inode *inode, struct file *file)
+{
+	unsigned long flags;
+	unsigned int g;
+
+	spin_lock_irqsave(&houji_log_lock, flags);
+	for (g = 0; g < HOUJI_GRP_NR; g++) {
+		houji_rings[g].total = 0;
+		houji_rings[g].overwritten = 0;
+	}
+	spin_unlock_irqrestore(&houji_log_lock, flags);
+	return single_release(inode, file);
 }
 
 static const struct proc_ops houji_proc_ops = {
@@ -613,12 +763,23 @@ static const struct proc_ops houji_proc_ops = {
 	.proc_release = single_release,
 };
 
+static const struct proc_ops houji_drain_proc_ops = {
+	.proc_open = houji_iface_drain_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = houji_iface_drain_release,
+};
+
 static int __init houji_iface_probe_init(void)
 {
 	unsigned int i;
 
+
 	if (!proc_create("houji_iface", 0600, NULL, &houji_proc_ops))
 		pr_warn("houji_iface_probe: cannot create /proc/houji_iface\n");
+	if (!proc_create("houji_iface_drain", 0600, NULL,
+			 &houji_drain_proc_ops))
+		pr_warn("houji_iface_probe: cannot create /proc/houji_iface_drain\n");
 
 	for (i = 0; i < ARRAY_SIZE(houji_proc_probes); i++) {
 		struct houji_proc_probe *p = &houji_proc_probes[i];
@@ -636,7 +797,7 @@ static int __init houji_iface_probe_init(void)
 	if (register_module_notifier(&houji_module_nb))
 		pr_warn("houji_iface_probe: cannot register module notifier\n");
 
-	pr_info("houji_iface_probe: v2 init, %u probes registered\n",
+	pr_info("houji_iface_probe: v3 init, %u probes registered\n",
 		houji_registered_count);
 	return 0;
 }
