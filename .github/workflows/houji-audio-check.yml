@@ -1,0 +1,35 @@
+name: 小米 14 / 7.3.6 PRM 主机回放
+on:
+  push:
+    branches: [port/houji-7.3-audio-check]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - name: 固定单个 Google 源文件
+        run: |
+          set -euo pipefail
+          source houji-7.3/PINS.env
+          mkdir -p "$RUNNER_TEMP/k/sound/soc/qcom/qdsp6"
+          cd "$RUNNER_TEMP/k"
+          f=sound/soc/qcom/qdsp6/q6prm.c
+          git init -q
+          blob=bcc73127d54db1b29e34f18f8ab0648e53610e6a
+          url=https://android.googlesource.com/kernel/common
+          if git fetch -q --no-tags --depth=1 "$url" "$blob"; then
+            git cat-file blob "$blob" > "$f"
+          else
+            curl -fsSL --retry 3 "$url/+/$KERNEL_COMMIT/$f?format=TEXT" | base64 -d > "$f"
+          fi
+          echo "063359543c049fd7863346204106073cd3eaa0a576fa869383772d19e080565  $f" | sha256sum -c -
+          git apply --whitespace=error "$GITHUB_WORKSPACE/houji-7.3/vendor-integration/prm-reply.patch"
+      - name: 核对原始回放和相同输入的分离调度版本
+        run: |
+          set -euo pipefail
+          export UBSAN_OPTIONS=print_stacktrace=1
+          python3 -B houji-7.3/vendor-integration/compare-prm.py "$RUNNER_TEMP/k" "$RUNNER_TEMP"
