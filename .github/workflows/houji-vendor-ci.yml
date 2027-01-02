@@ -1,4 +1,4 @@
-name: 小米 14 / 7.3.6 GPU 和 PMIC 温区、调频与联合装载
+name: 小米 14 / 7.3.6 多图层同步、温控调频与联合装载
 on:
   push:
     branches: [port/houji-7.3-kgsl-devfreq]
@@ -237,6 +237,9 @@ jobs:
           CC="ccache clang" bash "$GITHUB_WORKSPACE/houji-7.3/kgsl/build.sh" . "$T/joint-kgsl"
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/kgsl/tests/devfreq-guest.py" "$T/kgsl" "$T/df-test"
           make -s M="$T/df-test" modules
+          # Give depmod real matching built-in metadata without installing
+          # this synthetic module into either guest partition.
+          cp -a --reflink=auto "$T/guest-only" "$T/df-only"
           make -s M="$T/df-test" INSTALL_MOD_PATH="$T/df-only" INSTALL_MOD_STRIP=1 modules_install
           make -s M="$T/kgsl" KERNEL_SRC="$T/k" CONFIG_ARCH_PINEAPPLE=y \
             INSTALL_MOD_PATH="$T/joint-guest" INSTALL_MOD_STRIP=1 modules_install

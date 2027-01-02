@@ -1,0 +1,145 @@
+Subject: [PATCH] drm/msm: keep producer errors across SDE input waits and retries
+
+Read completion status even on the already-signaled path. Use only completed
+errors, never a pending producer's provisional error. Retain the first error
+in the CRTC's plane traversal, while continuing to wait for the other planes
+within the original deadline. Let the existing opt-in error handler decide
+how to respond. A retryable interruption does not invalidate the layer.
+
+Use software waits when the hardware list is full. No change to the UAPI,
+the deadline, the default error policy or the hardware fence configuration.
+---
+diff --git a/msm/sde/sde_fence.c b/msm/sde/sde_fence.c
+--- a/msm/sde/sde_fence.c
++++ b/msm/sde/sde_fence.c
+@@ -791,17 +791,21 @@
+ signed long sde_sync_wait(void *fnc, long timeout_ms, int *error_status)
+ {
+ 	struct dma_fence *fence = fnc;
+-	int rc, status = 0;
++	long rc;
++	int status;
+ 
+ 	if (!fence)
+ 		return -EINVAL;
+-	else if (dma_fence_is_signaled(fence))
+-		return timeout_ms ? msecs_to_jiffies(timeout_ms) : 1;
+-
+-	rc = dma_fence_wait_timeout(fence, true,
+-				msecs_to_jiffies(timeout_ms));
+-	if (!rc || (rc == -EINVAL) || fence->error) {
++
++	/* A producer may have failed before this commit reached its wait. */
++	status = dma_fence_get_status(fence);
++	if (status) {
++		rc = timeout_ms ? msecs_to_jiffies(timeout_ms) : 1;
++	} else {
++		rc = dma_fence_wait_timeout(fence, true, msecs_to_jiffies(timeout_ms));
+ 		status = dma_fence_get_status(fence);
++	}
++	if (!rc || rc == -EINVAL || status < 0) {
+ 		if (test_bit(SPEC_FENCE_FLAG_FENCE_ARRAY, &fence->flags)) {
+ 			if (status == -EINVAL) {
+ 				SDE_INFO("spec fence bind failure status:%d\n", status);
+@@ -818,7 +822,7 @@
+ 	}
+ 
+ 	if (error_status)
+-		*error_status = fence->error;
++		*error_status = status < 0 ? status : 0;
+ 	return rc;
+ }
+ 
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -4050,7 +4050,7 @@
+ 	uint32_t wait_ms = 1;
+ 	struct msm_display_mode *msm_mode;
+ 	bool mode_switch;
+-	int i, status = 0, rc = 0;
++	int i, status, first_error = 0, rc;
+ 
+ 	msm_mode = sde_crtc_get_msm_mode(crtc->state);
+ 	mode_switch = msm_is_mode_seamless_poms(msm_mode);
+@@ -4061,34 +4061,24 @@
+ 
+ 	drm_atomic_crtc_for_each_plane(plane, crtc) {
+ 
+-		/* check if input-fences are hw fences and if they are, add them to the list */
+-		if (use_hw_fences && !mode_switch) {
+-
+-			dma_hw_fences[num_hw_fences] = _sde_plane_get_input_hw_fence(plane);
+-
+-			if (dma_hw_fences[num_hw_fences] && (num_hw_fences < max_hw_fences)) {
+-				bool repeated_fence = false;
+-
+-				/* check if this fence already in the hw-fences list */
+-				for (i = num_hw_fences - 1; i >= 0; i--) {
+-					if (dma_hw_fences[i] == dma_hw_fences[num_hw_fences]) {
+-						repeated_fence = true;
++		if (use_hw_fences && !mode_switch && max_hw_fences > 0) {
++			struct dma_fence *hw = _sde_plane_get_input_hw_fence(plane);
++
++			if (hw) {
++				for (i = 0; i < num_hw_fences; i++)
++					if (dma_hw_fences[i] == hw)
+ 						break;
+-					}
++				if (i < num_hw_fences)
++					continue;
++				if (num_hw_fences < max_hw_fences) {
++					dma_hw_fences[num_hw_fences++] = hw;
++					continue;
+ 				}
+-
+-				if (repeated_fence)
+-					dma_hw_fences[num_hw_fences] = NULL; /* cleanup from list */
+-				else
+-					num_hw_fences++; /* keep fence in the list */
+-
+-				/* go to next, to skip sw-wait */
+-				continue;
+ 			}
+ 		}
+ 
+ 		/*
+-		 * This was not a hw-fence, therefore, wait for this sw-fence to be signaled
++		 * Wait in software for unlisted fences, including hardware list overflow,
+ 		 * before proceed.
+ 		 *
+ 		 * Limit total wait time to INPUT_FENCE_TIMEOUT, but still call
+@@ -4104,11 +4094,16 @@
+ 			else
+ 				wait_ms = 0;
+ 
++			status = 0;
+ 			rc = sde_plane_wait_input_fence(plane, wait_ms, &status);
+ 		} while (wait_ms && rc == -ERESTARTSYS);
+-	}
+-
+-	sde_crtc_sw_fence_error_handle(crtc, status);
++
++		/* A later plane must not clear an earlier producer failure. */
++		if (!first_error && status < 0)
++			first_error = status;
++	}
++
++	sde_crtc_sw_fence_error_handle(crtc, first_error);
+ 
+ 	return num_hw_fences;
+ }
+diff --git a/msm/sde/sde_plane.c b/msm/sde/sde_plane.c
+--- a/msm/sde/sde_plane.c
++++ b/msm/sde/sde_plane.c
+@@ -674,7 +674,9 @@
+ 				SDE_ERROR_PLANE(psde,
+ 					"%ums wait interrupted on %08X\n",
+ 					wait_ms, prefix);
+-				psde->is_error = true;
++				/* The CRTC retries while the shared deadline permits. */
++				if (!wait_ms)
++					psde->is_error = true;
+ 				ret = -ERESTARTSYS;
+ 				break;
+ 			case -EINVAL:
