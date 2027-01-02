@@ -23,8 +23,12 @@ jobs:
           curl -fsSL --retry 3 "$url/+/$KERNEL_COMMIT/$f?format=TEXT" | base64 -d > "$f"
           echo "063359543c049fd7863346204106073cd3ea3a0a576fa869383772d19e080565  $f" | sha256sum -c -
           git apply --whitespace=error "$GITHUB_WORKSPACE/houji-7.3/vendor-integration/prm-reply.patch"
-      - name: 核对原始回放和相同输入的分离调度版本
+      - name: 使用 GCC 12、13、14 和 Clang 复核 PRM 回放
         run: |
           set -euo pipefail
           export UBSAN_OPTIONS=print_stacktrace=1
-          python3 -B houji-7.3/vendor-integration/compare-prm.py "$RUNNER_TEMP/k" "$RUNNER_TEMP"
+          for cc in gcc-12 gcc-13 gcc-14 clang; do
+            "$cc" --version | head -1
+            HOSTCC="$cc -fsanitize=undefined -fno-sanitize-recover=all" \
+              python3 -B houji-7.3/vendor-integration/test-prm-reply.py "$RUNNER_TEMP/k"
+          done
