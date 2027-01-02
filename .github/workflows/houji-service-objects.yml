@@ -2,7 +2,7 @@ name: 小米 14 / 7.3.6 服务依赖编译检查
 on:
   push:
     branches: [port/houji-7.3-service-build]
-    paths: ['houji-7.3/ci/service-objects.py', 'houji-7.3/ci/test-service-result.py', 'houji-7.3/ci/*service-pool.*', 'houji-7.3/ci/*service-owner.py', '.github/workflows/houji-service-objects.yml']
+    paths: ['houji-7.3/ci/*service-*.py', 'houji-7.3/ci/service-pool.c', '.github/workflows/houji-service-objects.yml']
 permissions:
   contents: read
 jobs:
@@ -76,6 +76,8 @@ jobs:
         run: python3 -B houji-7.3/ci/test-service-result.py "$RUNNER_TEMP/objects"
       - name: 独立编译内存归属相关的四个对象，检查真实外部依赖
         run: python3 -B houji-7.3/ci/service-owner.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/soc"
+      - name: 对照编译兼容驱动的直连和代理配置
+        run: python3 -B houji-7.3/ci/service-compat.py "$RUNNER_TEMP/k" "$RUNNER_TEMP/vendor" "$RUNNER_TEMP/soc"
       - name: 隔离编译消息池和桥接状态检查，回放分配失败与清理
         run: |
           set -euo pipefail
