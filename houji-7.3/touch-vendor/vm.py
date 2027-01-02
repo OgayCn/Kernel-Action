@@ -116,7 +116,8 @@ def run_guests(kernel, init, probe, modules, extra):
                   "synthetic peer bindings, N3 sysfs and evdev 263800000000003,",
                   "21 attributes at 0664 per binding, stale sysfs fd, all five mappings,",
                   "two readers over 10+23+1 frame, command and raw entries per binding,",
-                  binds, "DRM follower cycles and synthetic multitouch sequences")
+                  binds, "DRM follower cycles and synthetic multitouch sequences,",
+                  binds * 34, "full 24+1564 byte frames, two rejected inputs per frame")
     print("No phone, SPI traffic, physical touch input, Android services or vendor firmware.")
 
 

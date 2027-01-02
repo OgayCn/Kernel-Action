@@ -1,7 +1,7 @@
 name: 小米 14 / 7.3.6 N3 触摸模块编译与虚拟机验证
 on:
   push:
-    branches: [port/houji-7.3-touch-vendor, port/houji-7.3-touch-events, port/houji-7.3-touch-follower]
+    branches: [port/houji-7.3-touch-vendor, port/houji-7.3-touch-events, port/houji-7.3-touch-follower, port/houji-7.3-touch-frames]
     paths: ['houji-7.3/touch-vendor/**', '.github/workflows/houji-touch-vendor.yml']
 permissions:
   contents: read
@@ -93,6 +93,8 @@ jobs:
           mkdir "$T/peer"
           cp "$H/vm-panel.c" "$T/peer/houji_vm_panel.c"
           cp "$H/vm-follow.h" "$H/houji-panel.h" "$T/peer/"
+          cp "$H/vm-frame.h" "$T/peer/"
+          python3 -B "$H/vm-frame.py" "$T/probe" "$T/peer"
           {
             echo 'obj-m += houji_vm_panel.o'
             echo "ccflags-y += -I$T/probe/xiaomi -DTOUCH_KNOCK_SUPPORT -DTOUCH_FOD_SUPPORT -DTOUCH_THP_SUPPORT"

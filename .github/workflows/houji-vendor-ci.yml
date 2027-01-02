@@ -182,6 +182,8 @@ jobs:
           mkdir "$T/peer"
           cp "$H/vm-panel.c" "$T/peer/houji_vm_panel.c"
           cp "$H/vm-follow.h" "$H/houji-panel.h" "$T/peer/"
+          cp "$H/vm-frame.h" "$T/peer/"
+          python3 -B "$H/vm-frame.py" "$T/touch" "$T/peer"
           {
             echo 'obj-m += houji_vm_panel.o'
             echo "ccflags-y += -I$T/touch/xiaomi -DTOUCH_KNOCK_SUPPORT -DTOUCH_FOD_SUPPORT -DTOUCH_THP_SUPPORT"

@@ -264,6 +264,7 @@ struct view {
 };
 
 #include "vm-points.h"
+#include "vm-read-frame.h"
 
 #define FRAME_INDEX _IO('T', 4)
 #define NEXT_RAW _IOR('T', 5, int)
@@ -283,7 +284,7 @@ static void queue_mask(int fd, int mask)
 	CHECK(poll(&p, 1, 0) == !!mask && p.revents == mask);
 }
 
-static void drain(struct view *v, int fd, int end, int pending)
+static void drain(struct view *v, int fd, int end, int pending, int64_t begin, int64_t finish)
 {
 	struct command msg;
 	int count = pending > 10 ? 10 : pending;
@@ -291,11 +292,9 @@ static void drain(struct view *v, int fd, int end, int pending)
 	queue_mask(fd, ALL_QUEUES);
 	for (int i = end - count; i < end; i++) {
 		int slot = ioctl(fd, FRAME_INDEX, 0UL);
-		int value;
 
 		CHECK(slot == i % 10);
-		memcpy(&value, v->page[0] + slot * 4096, sizeof(value));
-		CHECK(value == i + 1);
+		begin = check_frame(v->page[0] + slot * 4096, i, begin, finish);
 	}
 	CHECK(ioctl(fd, FRAME_INDEX, 0UL) == -1 && errno == EPERM);
 	queue_mask(fd, POLLRDNORM | POLLRDBAND);
@@ -338,8 +337,10 @@ static void queue_test(struct view *v)
 		char text[16];
 		int fd = open("/sys/module/" PEER "/parameters/burst", O_WRONLY | O_CLOEXEC);
 		int len = snprintf(text, sizeof(text), "%d", bursts[j]);
+		int64_t begin = wall_ns(), finish;
 
 		CHECK(fd >= 0 && write(fd, text, len) == len && !close(fd));
+		finish = wall_ns();
 		for (int i = 0; i < bursts[j]; i++) {
 			int value = end + 1;
 
@@ -347,11 +348,11 @@ static void queue_test(struct view *v)
 			CHECK(!ioctl(v->touch, PUBLISH_RAW, 0UL));
 			end++;
 		}
-		drain(v, readers[0], end, bursts[j]);
+		drain(v, readers[0], end, bursts[j], begin, finish);
 		queue_mask(readers[1], ALL_QUEUES);
 		/* Hold the second reader over the first two bursts. */
 		if (j)
-			drain(v, readers[1], end, j == 1 ? end : bursts[j]);
+			drain(v, readers[1], end, j == 1 ? end : bursts[j], begin, finish);
 	}
 	CHECK(!close(readers[1]));
 	queue_checks++;
