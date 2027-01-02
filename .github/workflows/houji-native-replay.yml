@@ -2,7 +2,7 @@ name: 小米 14 / 首阶段快速回放
 # 只复用已经编译成功的上游内核进行离线验证。这里不打包、不上传产物。
 on:
   push:
-    branches: ['port/houji-7.3-android-display', 'port/houji-7.3-module-boot', 'port/houji-7.3-cma-replay']
+    branches: ['port/houji-7.3-android-display', 'port/houji-7.3-module-boot', 'port/houji-7.3-cma-replay', 'port/houji-7.3-binder-qos']
     paths: ['houji-7.3-sde/native/**', '.github/workflows/houji-native-replay.yml']
 permissions:
   actions: read
@@ -22,7 +22,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ github.ref_name == 'port/houji-7.3-cma-replay' && '53182910022' || '53088180519' }}
+          run-id: ${{ github.ref_name == 'port/houji-7.3-binder-qos' && '53245714276' || github.ref_name == 'port/houji-7.3-cma-replay' && '53182910022' || '53088180519' }}
           pattern: 'houji-{kernel,initramfs}'
           merge-multiple: true
           path: in
@@ -34,6 +34,21 @@ jobs:
           echo "c46f08c3e4aedbb89ebf53c4252b33f82d2c1a686d040c1ae3a1832dffddb5dc  initramfs.cpio.gz" | sha256sum -c -
           echo "fccbc235ec24389cc64630e787347ee1efd68cb7c38ffc5a7e323f15e536d1db  ci-only/native-rgb.dtb" | sha256sum -c -
           echo "13756af945935d9be97e2748a91008d3d9630f2301360a7bf8409a4849e2b392  modules.tar.zst" | sha256sum -c -
+      - if: github.ref_name == 'port/houji-7.3-binder-qos'
+        name: 核对 d4e959a 的内核、模块、配置和两份设备树
+        run: |
+          set -euo pipefail
+          cd in
+          sha256sum -c - <<'SHA'
+          2fc1fcc04710bf8a56d652c02376f53c771a058a14206f442e475804f840503b  Image
+          1117b043de36d778a57508221886c28b91544f454010ec3b0284bca9e71093b0  initramfs.cpio.gz
+          ab5d11b7279c62663bdf81217a45a24d37d1024295b9386859a34e0238402485  ci-only/native-rgb.dtb
+          2185ec5fb612f63a2ba168ccb84c4db7c76b6407922d2a4256ed7902a7ff4ea4  sm8650-xiaomi-houji-sde.dtb
+          f15b9b1a57a9a11e1901fe25f41b435c6a542d673530b5f90e7b18c06b8ef6e8  modules.tar.zst
+          69d6d9ba5b558e6a7adce0ed6ddba06d12b68c3b59e09baf49aa9c79e8c6e353  release.txt
+          031a0b2378bfea25ab063f048029d40ef6d53c4c24293d19c5b67dcba173e914  kernel.config
+          959448c8011542a0dabec4652315f03a35977a243731226259e79d14b2adb22a  Module.symvers
+          SHA
       - run: bash houji-7.3-sde/native/ci.sh in listed
   replay:
     if: github.ref_name == 'port/houji-7.3-android-display'

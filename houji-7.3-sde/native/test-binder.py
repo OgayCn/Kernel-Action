@@ -52,10 +52,12 @@ def main():
     markers = []
     for dev, heap in (("binder", "system"), ("hwbinder", "system-uncached"), ("vndbinder", "display")):
         markers.append(f"BINDER NICE /dev/{dev} sync=3 reply=9 oneway=9 floor=11 restored=9")
+        markers.append(f"BINDER CLAMP /dev/{dev} receiver=128:768 sender=512:896,640:960,64:512")
         markers.append(f"BINDER PASS /dev/{dev} /dev/dma_heap/qcom,{heap}")
     markers.append("END_BINDER")
-    joint["run"](args, "binderfs FD transfer, sync, oneway, node priority and restore on three devices",
-                 raw, markers, entry="/init", observed_prefix="BINDER ", display_pool=True)
+    for cpu in ("max", "cortex-a76"):
+        joint["run"](args, f"{cpu} binderfs FD transfer, sync, oneway, node priority and task clamps",
+                     raw, markers, entry="/init", observed_prefix="BINDER ", display_pool=True, cpu=cpu)
 
 
 if __name__ == "__main__":

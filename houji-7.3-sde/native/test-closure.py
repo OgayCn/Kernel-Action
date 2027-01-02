@@ -172,14 +172,14 @@ def joint(args, files, mode):
 
 
 def run(args, name, rd, expected, *, hold=False, entry="/houji/start", disk=None, observed_prefix=None,
-        missing=None, display_pool=False):
+        missing=None, display_pool=False, cpu="max"):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         (path / "rd").write_bytes(rd)
         output = path / "output"
         cmd = [args.qemu.resolve(), "-no-user-config", "-nodefaults", "-display", "none", "-monitor", "none",
                "-nic", "none", "-serial", "stdio", "-no-reboot", "-accel", "tcg", "-machine", "virt,gic-version=3",
-               "-cpu", "max", "-smp", "2", "-m", "2G", "-kernel", args.kernel.resolve(), "-initrd", "rd",
+               "-cpu", cpu, "-smp", "2", "-m", "2G", "-kernel", args.kernel.resolve(), "-initrd", "rd",
                "-append", "console=ttyAMA0 rdinit=" + entry + " panic=-1 bootconfig loglevel=3"]
         if display_pool:
             if disk:

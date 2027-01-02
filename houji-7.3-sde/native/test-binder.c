@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -117,13 +118,42 @@ struct message {
 // the receiving process default and a lower-priority node floor.
 enum { CLIENT_NICE = 3, SERVER_NICE = 9, NODE_NICE = 11, SLOW_NICE = 14 };
 
+// Linux sched_attr v1. Keep policy and parameters while assigning distinct
+// requests on either side. No vendor QoS node, other task or service involved.
+struct task_attr {
+	uint32_t size, policy;
+	uint64_t flags;
+	int32_t nice;
+	uint32_t priority;
+	uint64_t runtime, deadline, period;
+	uint32_t low, high;
+};
+_Static_assert(sizeof(struct task_attr) == 56, "sched_attr v1");
+static uint32_t local_low, local_high;
+
+static void set_clamps(uint32_t low, uint32_t high)
+{
+	enum { KEEP_ALL = 0x18, CLAMP_BOTH = 0x60 };
+	struct task_attr a = {
+		.size = sizeof(a), .flags = KEEP_ALL | CLAMP_BOTH, .low = low, .high = high,
+	};
+
+	TEST(syscall(SYS_sched_setattr, 0, &a, 0) == 0);
+	local_low = low;
+	local_high = high;
+}
+
 static void priority_is(int expected)
 {
+	struct task_attr a = {};
+
 	errno = 0;
 	int actual = getpriority(PRIO_PROCESS, 0);
 	if (actual != expected)
 		fprintf(stderr, "nice=%d expected=%d\n", actual, expected);
 	TEST(!errno && actual == expected);
+	TEST(syscall(SYS_sched_getattr, 0, &a, sizeof(a), 0) == 0);
+	TEST(a.policy == 0 && a.nice == expected && a.low == local_low && a.high == local_high);
 }
 
 static void producer(const char *path, const char *heap, int start)
@@ -138,6 +168,7 @@ static void producer(const char *path, const char *heap, int start)
 	alarm(12);
 	TEST(read(start, &ready, 1) == 1 && ready == 'Y');
 	TEST(setpriority(PRIO_PROCESS, 0, CLIENT_NICE) == 0);
+	set_clamps(512, 896);
 	priority_is(CLIENT_NICE);
 	int binder = endpoint(path, &map);
 	int allocator = open(heap, O_RDONLY | O_CLOEXEC);
@@ -162,13 +193,17 @@ static void producer(const char *path, const char *heap, int start)
 	priority_is(CLIENT_NICE);
 	// The receiver checks that BC_REPLY restored its nice before we proceed.
 	TEST(read(start, &ready, 1) == 1 && ready == 'A');
+	set_clamps(640, 960);
+	priority_is(CLIENT_NICE);
 	send = (struct binder_transaction_data) {
 		.target.handle = 0, .code = 43, .flags = TF_ONE_WAY,
 		.data_size = sizeof(result), .data.ptr.buffer = (uintptr_t)&result,
 	};
 	command(binder, BC_TRANSACTION, &send, sizeof(send));
 	TEST(read(start, &ready, 1) == 1 && ready == 'S');
+	priority_is(CLIENT_NICE);
 	TEST(setpriority(PRIO_PROCESS, 0, SLOW_NICE) == 0);
+	set_clamps(64, 512);
 	priority_is(SLOW_NICE);
 	send.code = 44;
 	send.flags = 0;
@@ -203,6 +238,7 @@ static void transfer(const char *path, const char *heap)
 	alarm(15);
 	close(pipefd[0]);
 	TEST(setpriority(PRIO_PROCESS, 0, SERVER_NICE) == 0);
+	set_clamps(128, 768);
 	priority_is(SERVER_NICE);
 	int binder = endpoint(path, &map);
 	TEST(ioctl(binder, BINDER_SET_CONTEXT_MGR_EXT, &manager) == 0);
@@ -251,6 +287,7 @@ static void transfer(const char *path, const char *heap)
 	TEST(munmap(map, MAP_LEN) == 0 && close(binder) == 0);
 	alarm(0);
 	printf("BINDER NICE %s sync=3 reply=9 oneway=9 floor=11 restored=9\n", path);
+	printf("BINDER CLAMP %s receiver=128:768 sender=512:896,640:960,64:512\n", path);
 	printf("BINDER PASS %s %s\n", path, heap);
 	fflush(stdout);
 }
