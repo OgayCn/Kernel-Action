@@ -18,6 +18,74 @@ external = {"qtee_shmbridge_allocate_shm", "qtee_shmbridge_free_shm", "provide_q
 missing = {"qcom_scm_assign_mem_notifier_register", "qcom_scm_assign_mem_regions"}
 
 
+def family(k, soc, source, root, vendor):
+    rm, span, owner = [root/d for d in ("pine", "span", "owner")]
+    for directory in (rm, span, owner):
+        directory.mkdir()
+    runpy.run_path(str(here/"service-pineapple.py"))["stage"](k, source, rm)
+    bridge = runpy.run_path(str(here/"transport-owner.py"))
+    bridge["replies"](rm)
+    bridge["stage"](k, soc, rm, owner)
+    runpy.run_path(str(here/"test-service-pineapple.py"))["test"](rm)
+    runpy.run_path(str(here/"test-transport-owner.py"))["test"](rm, owner)
+    runpy.run_path(str(here/"service-rm.py"))["stage"](k, soc, span)
+    for step in ("service-batches", "service-span"):
+        runpy.run_path(str(here/(step+".py")))["stage"](span)
+    runpy.run_path(str(here/"test-service-span.py"))["test"](span)
+    flags = (span/"Kbuild").read_text().splitlines()[0]
+    (span/"Kbuild").write_text(flags+"\nobj-m += secure_buffer.o\n")
+    caller = runpy.run_path(str(here/"service-n3.py"))["stage"](vendor, soc, root)
+    runpy.run_path(str(here/"service-binding.py"))["stage"](caller)
+    guard = runpy.run_path(str(here/"service-guard.py"))
+    guard["caller"](caller)
+    guard["change"](caller/"Kbuild", [("ccflags-y += ", f"ccflags-y += -I{rm}/include -I{k} ")])
+    runpy.run_path(str(here/"test-service-binding.py"))["test"](caller/"smcinvoke.c", owner)
+    (root/"Kbuild").write_text("obj-m += pine/ span/ owner/ compat/\n")
+
+
+def verify_family(k, root, release, versions, providers):
+    sp.run(["make", "-s", "-j2", "ARCH=arm64", "LLVM=1", "M="+str(root),
+            "KBUILD_EXTRA_SYMBOLS="+str(root.parent/"external/Module.symvers"), "modules"], cwd=k, check=True)
+    apis = {}
+    for row in (root/"Module.symvers").read_bytes().splitlines():
+        crc, name, provider, *_ = row.split()
+        assert name not in versions, name
+        versions[name] = int(crc, 16)
+        providers[name] = provider.decode()
+        apis.setdefault(Path(provider.decode()).name, set()).add(name.decode())
+    expected = {"gh_arm_drv": 5, "gh_rm_drv": 61, "gh_msgq": 7, "gh_dbl": 10,
+                "secure_buffer": 5, "mem_buf_dev": 79, "smcinvoke_dlkm": 2}
+    assert {tag: len(api) for tag, api in apis.items()} == expected, apis.keys()
+    deps = {"gh_rm_drv": {"gh_arm_drv", "gh_dbl", "gh_msgq"},
+            "mem_buf_dev": {"gh_rm_drv", "secure_buffer"},
+            "smcinvoke_dlkm": {"mem_buf_dev", "service-pool", "qseecom_proxy"}}
+    modules = sorted(root.rglob("*.ko"))
+    assert len(modules) == 7 and {m.stem for m in modules} == set(expected)
+    for mod in modules:
+        table = verify(mod, release, versions, providers=providers)
+        names = {key.decode() for key in table}
+        uses = {Path(providers[key]).name for key in table} & (set(expected) | {"service-pool", "qseecom_proxy"})
+        assert uses == deps.get(mod.stem, set()), (mod.name, uses)
+        assert not names & missing
+        if mod.stem == "mem_buf_dev":
+            owner = runpy.run_path(str(here/"service-owner.py"))
+            assert names & (apis["gh_rm_drv"] | apis["secure_buffer"]) == owner["required"]
+            assert owner["clients"] | {"mem_buf_bridge_hold", "mem_buf_bridge_drop"} <= apis[mod.stem]
+        if mod.stem == "gh_rm_drv":
+            assert {"gunyah_rm_call", "gunyah_rm_notifier_register", "gunyah_rm_notifier_unregister"} <= names
+        if mod.stem == "secure_buffer":
+            assert {"qcom_scm_assign_mem", "qcom_scm_is_available"} <= names
+        if mod.stem == "smcinvoke_dlkm":
+            assert apis[mod.stem] == {"firmware_request_from_smcinvoke", "get_client_env_object"}
+            assert {"qcom_scm_qtee_invoke_smc", "qcom_scm_qtee_callback_response", "mem_buf_bridge_hold",
+                    "mem_buf_bridge_drop", "mem_buf_dma_buf_exclusive_owner", "mem_buf_dma_buf_copy_vmperm",
+                    "qtee_shmbridge_allocate_shm", "qtee_shmbridge_free_shm", "provide_qseecom_kernel_fun_ops",
+                    "qcom_tzmem_shm_bridge_create", "qcom_scm_shm_bridge_delete"} <= names
+            assert not {"qcom_scm_invoke_smc_legacy", "qseecom_process_listener_from_smcinvoke"} & names
+    print("PASS seven more linked modules, shared Pineapple declarations, one-span provider and N3 caller.")
+    print("Listener and device operation remain untested. No modules installed or loaded.")
+
+
 def stage(k, soc, dest):
     for name, data in pool["edits"](k).items():
         (k/name).write_bytes(data)
@@ -63,6 +131,7 @@ def check(k, dest):
             assert not names & external
     print("PASS six linked modules, both CRC tables, provider dependencies, no hardware or firmware calls.")
     print("Missing SCM operations:", *sorted(missing))
+    verify_family(k, dest.parent/"family", release, versions, providers)
 
 
 if __name__ == "__main__":
@@ -73,6 +142,9 @@ if __name__ == "__main__":
     if sys.argv[1] == "stage":
         assert (k/".config").read_bytes() == before.read_bytes()
         stage(k, temp/"soc", dest)
+        root = temp/"family"
+        root.mkdir()
+        family(k, temp/"soc", temp/"pineapple", root, temp/"vendor")
     else:
         tee["wanted"]["GUNYAH_QCOM_PLATFORM"] = "m"
         tee["config"](tee["load"](before), tee["load"](k/".config"))

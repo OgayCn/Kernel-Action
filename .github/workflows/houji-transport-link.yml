@@ -2,7 +2,7 @@ name: 小米 14 / 7.3.6 Gunyah 与消息池隔离链接
 on:
   push:
     branches: [port/houji-7.3-transport-link]
-    paths: ['houji-7.3/ci/transport-link.py', '.github/workflows/houji-transport-link.yml']
+    paths: ['houji-7.3/ci/*transport-*.py', '.github/workflows/houji-transport-link.yml']
 permissions:
   contents: read
 jobs:
@@ -54,20 +54,27 @@ jobs:
           make rustavailable
           python3 "$board/ci/check-config.py" "$board/system-ci.config" .config
           grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
-      - name: 获取同版消息池和代理所需的头文件及代理源码
+      - name: 获取两份固定版本的驱动源码
         run: |
           set -euo pipefail
-          dest="$RUNNER_TEMP/soc"
-          ref=d08fc445800a9ed9466ffed45620a3e69cb43e36
-          git init -q "$dest"
-          git -C "$dest" remote add origin https://git.codelinaro.org/clo/la/kernel/qcom.git
-          git -C "$dest" config remote.origin.promisor true
-          git -C "$dest" config remote.origin.partialclonefilter blob:none
-          git -C "$dest" sparse-checkout set include/linux include/soc include/uapi drivers/misc
-          git -C "$dest" fetch -q --depth=1 --no-tags --filter=blob:none origin "$ref"
-          git -C "$dest" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$dest" rev-parse HEAD)" = "$ref"
-      - name: 仅在临时内核中构建六件模块，对照版本表和依赖，不加载或打包
+          sparse() {
+            local dest=$1 ref=$2
+            local repo=https://git.codelinaro.org/clo/la/kernel/qcom.git
+            if [[ "$dest" == "$RUNNER_TEMP/vendor" ]]; then repo=https://github.com/ninthcj/SM8650-houji; fi
+            shift 2
+            git init -q "$dest"
+            git -C "$dest" remote add origin "$repo"
+            git -C "$dest" config remote.origin.promisor true
+            git -C "$dest" config remote.origin.partialclonefilter blob:none
+            git -C "$dest" sparse-checkout set "$@"
+            git -C "$dest" fetch -q --depth=1 --no-tags --filter=blob:none origin "$ref"
+            git -C "$dest" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dest" rev-parse HEAD)" = "$ref"
+          }
+          sparse "$RUNNER_TEMP/soc" d08fc445800a9ed9466ffed45620a3e69cb43e36 include/linux include/soc include/uapi drivers/misc drivers/soc/qcom/mem_buf drivers/virt/gunyah
+          sparse "$RUNNER_TEMP/pineapple" 0b94cea753947904ed0c5919ecc45c930a4544b7 drivers/virt/gunyah arch/arm64/gunyah arch/arm64/include/asm/gunyah arch/arm64/configs/vendor include/linux/gunyah include/soc/qcom include/trace/events
+          sparse "$RUNNER_TEMP/vendor" 8b3804eeb81ff9fb5e3ffe1d811d5f5088ae8ff1 techpacks-conn/src/securemsm-kernel
+      - name: 临时内核链接十三件模块，检查版本表和依赖，不加载或打包
         run: |
           set -euo pipefail; cd "$RUNNER_TEMP/k"
           export ARCH=arm64 LLVM=1 CCACHE_MAXSIZE=4G CCACHE_COMPILERCHECK="%compiler% --version"
