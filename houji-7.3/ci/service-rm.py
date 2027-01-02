@@ -75,7 +75,7 @@ def stage(k, soc, out):
 
 def symbols(folder, tag):
     used, defs, exports = set(), set(), set()
-    for part in groups[tag]:
+    for part in groups["BUFFER" if tag == "SPAN" else tag]:
         obj = folder/(part+".o")
         assert obj.read_bytes()[16:20] == b"\x01\x00\xb7\x00"
         nm = subprocess.check_output(["llvm-nm", "--format=posix", obj], text=True)
@@ -113,6 +113,18 @@ def build(k, soc):
         assert {hyp, "hyp_assign_table"} <= bp and not bp & rp
         assert transport | {hyp, notify} <= rm and assign in buf
         assert not {notify, assign} & (bp | rp) and not list(out.rglob("*.ko"))
+        with tempfile.TemporaryDirectory() as directory:
+            variant = Path(directory)
+            stage(k, soc, variant)
+            for script in ("service-batches", "service-span"):
+                runpy.run_path(str(here/(script+".py")))["stage"](variant)
+            runpy.run_path(str(here/"test-service-span.py"))["test"](variant)
+            subprocess.run(["make", "-s", "ARCH=arm64", "LLVM=1", "M="+str(variant), "secure_buffer.o"],
+                           cwd=k, check=True)
+            uses, public = symbols(variant, "SPAN")
+            assert public == bp and assign not in uses and not list(variant.rglob("*.ko"))
+            assert {"qcom_scm_assign_mem", "qcom_scm_is_available"} <= uses
+            print("PASS separate contiguous span object, unchanged exports, no link or firmware calls.")
     assert sha256((k/".config").read_bytes()).hexdigest() == digest
     print("PASS seven RM operations and table provider, SCM imports still required. No link or firmware calls.")
 
