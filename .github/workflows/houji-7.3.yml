@@ -26,6 +26,12 @@ jobs:
           make -j"$(nproc)" DTC_FLAGS=-@ qcom/sm8650-xiaomi-houji.dtb qcom/sm8650-xiaomi-houji-kgsl.dtb
           cp arch/arm64/boot/dts/qcom/sm8650-xiaomi-houji{,-kgsl}.dtb "$GITHUB_WORKSPACE/"
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/test-cpu-map.py" --required "$GITHUB_WORKSPACE"/sm8650-xiaomi-houji{,-kgsl}.dtb
+          ci="$GITHUB_WORKSPACE/houji-7.3/ci"
+          HOSTCC='gcc -fsanitize=undefined -fno-sanitize-recover=all' python3 -B "$ci/test-ufs-mcq.py" .
+          for dtb in "$GITHUB_WORKSPACE"/sm8650-xiaomi-houji{,-kgsl}.dtb; do
+            python3 -B "$ci/rename-nodes.py" "$dtb" "$RUNNER_TEMP/native-ufs.dtb" soc@0=soc usb@a600000=dwc3@a600000
+            python3 -B "$ci/test-ufs-path.py" "$RUNNER_TEMP/native-ufs.dtb"
+          done
           python3 "$GITHUB_WORKSPACE/houji-7.3/kgsl/check-dt.py" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji.dtb" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji-kgsl.dtb"
           python3 "$GITHUB_WORKSPACE/houji-7.3/ci/check-reserved.py" "$GITHUB_WORKSPACE/sm8650-xiaomi-houji.dtb" "$GITHUB_WORKSPACE/houji-7.3/ci/reserved-OS4.0.2.0.XNCCN.txt"
       - name: 用原厂两版 SM8650 设备树核对 GPIO 保留范围和改名路径
@@ -109,6 +115,7 @@ jobs:
           test -d "$RUNNER_TEMP/m/lib/modules/$(cat "$O/release.txt")"
           python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/test-cpu-map.py" --required \
             "$O/sm8650-xiaomi-houji-sde.dtb" "$O/ci-only/native-rgb.dtb"
+          python3 -B "$GITHUB_WORKSPACE/houji-7.3/ci/test-ufs-path.py" "$O/ci-only/native-rgb.dtb"
       - uses: actions/cache/save@v5
         if: always()
         continue-on-error: true

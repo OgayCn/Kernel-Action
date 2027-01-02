@@ -1,0 +1,51 @@
+Subject: [PATCH] scsi: ufs: qcom: check Houji queue geometry before MCQ setup
+
+Base: Google android18-7.3-lts eeb97cbfb69f326d2a90a3de6db6b4c7a95b3bf7
+License: GPL-2.0-only
+
+The optional second SM8650 resource covers the HCI queue configuration,
+vendor interrupt summary and the queue doorbells. Check the controller's
+queue configuration pointer and the number of selected queues before
+mapping it. Only the Houji diagnostic tree uses this exact layout.
+
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -2329,6 +2329,17 @@
+ 	hba->clk_scaling.suspend_on_no_request = true;
+ }
+ 
++/* The Houji MCQ window ends after 32 queue doorbell blocks. */
++static bool ufs_qcom_houji_mcq_valid(u64 host_base, u64 host_size,
++				    u64 base, u64 size, u32 cap, unsigned int queues)
++{
++	return host_base == 0x01d84000 && host_size == 0x3000 &&
++	       MCQ_SQATTR_OFFSET(cap) == UFS_QCOM_MCQ_CONFIG_OFFSET &&
++	       base == host_base + UFS_QCOM_MCQ_CONFIG_OFFSET &&
++	       size == UFS_QCOM_MCQ_SQD_OFFSET + 32 * UFS_QCOM_MCQ_STRIDE &&
++	       queues && queues <= 32 && queues <= (cap & 0xff) + 1;
++}
++
+ static int ufs_qcom_mcq_config_resource(struct ufs_hba *hba)
+ {
+ 	struct platform_device *pdev = to_platform_device(hba->dev);
+@@ -2339,6 +2350,19 @@
+ 	if (!res) {
+ 		dev_err(hba->dev, "MCQ resource not found in device tree\n");
+ 		return -ENODEV;
++	}
++
++	if (of_machine_is_compatible("xiaomi,houji")) {
++		struct resource *std = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++
++		/* Let the core retain legacy mode on any layout mismatch. */
++		if (!std || !ufs_qcom_houji_mcq_valid(std->start, resource_size(std),
++						      res->start, resource_size(res),
++						      hba->mcq_capabilities,
++						      hba->nr_hw_queues)) {
++			dev_err(hba->dev, "Unexpected Houji MCQ layout or capacity\n");
++			return -EINVAL;
++		}
+ 	}
+ 
+ 	hba->mcq_base = devm_ioremap_resource(hba->dev, res);

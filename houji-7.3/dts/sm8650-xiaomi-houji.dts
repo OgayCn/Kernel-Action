@@ -384,6 +384,9 @@ arch_timer: &{/timer} {
 &pon_resin { status = "okay"; linux,code = <KEY_VOLUMEDOWN>; };
 
 &ufs_mem_hc {
+	/* SM8650 queue configuration, vendor summary and 32 doorbell blocks. */
+	reg = <0 0x01d84000 0 0x3000>, <0 0x01da0000 0 0x7000>;
+	reg-names = "std", "mcq";
 	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
 	vcc-supply = <&vreg_l17b>;
 	vcc-max-microamp = <1300000>;
