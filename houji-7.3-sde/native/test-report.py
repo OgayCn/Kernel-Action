@@ -13,6 +13,9 @@ wanted = """Houji 7.3.6 / native display
 Presence only. Missing markers are inconclusive.
 [current]
 stage=prior-attempt
+mention=gki-modprobe
+mention=vendor-modprobe
+mention=module-property
 [previous]
 stage=starter-unavailable
 stage=prompt-unavailable
@@ -22,6 +25,16 @@ stage=protected
 stage=handoff
 mention=first-stage
 mention=vendor-modprobe
+loader=system-insmod-failed
+loader=system-exit-zero
+mention=gki-modprobe
+loader=vendor-insmod-failed
+loader=vendor-exit-nonzero
+loader=post-fs-action
+loader=wait-returned
+mention=module-property
+loader=vendor-exit-zero
+loader=system-exit-nonzero
 mention=composer
 mention=direct-firmware-miss
 kgsl-first-bringup=ok
@@ -45,6 +58,15 @@ HOUJI-NATIVE: HOUJI-TOUCH: """ + touch + """ NEVER_COPY
 [    8.3] HOUJI-NATIVE: handoff
 init: init first stage started NEVER_COPY
 init: starting service 'vendor.modprobe'
+<4>[    3.012345][  T123] modprobe: Failed to insmod '/system_dlkm/lib/modules/7.3.6-x/kernel/NEVER_COPY.ko' with args '': NEVER_COPY
+[    3.123456][    T1] init: Service 'gki.modprobe' (pid 112) exited with status 0 waiting took 0.012000 seconds
+modprobe: Failed to insmod '/vendor/lib/modules/NEVER_COPY.ko' with args 'NEVER_COPY': NEVER_COPY
+modprobe: Failed to insmod '/vendor_dlkm/lib/modules/NEVER_COPY.ko' with args '': NEVER_COPY
+init: Service 'vendor.modprobe' (pid 214) exited with status 1 oneshot service took 0.100000 seconds in background
+init: processing action (post-fs) from (/vendor/etc/init/hw/init.qti.kernel.rc:62)
+init: Wait for property 'vendor.all.modules.ready=1' took 123ms
+init: Service 'vendor.modprobe' (pid 512) exited with status 0
+init: Service 'gki.modprobe' (pid 532) exited with status 255
 init: starting service 'vendor.qti.hardware.display.composer'
 Direct firmware load for gen70900_sqe.fw failed with error -2
 [  23.0] HOUJI-KGSL: first bringup OK
@@ -80,7 +102,21 @@ set -eu
 grep -q 'linux,dummy-virt' /sys/firmware/devicetree/base/compatible
 s=/dev/.houji-state
 mkdir "$s"
-echo "HOUJI-NATIVE: prior-attempt" > "$s/events"
+cat > "$s/events" <<'EOF'
+HOUJI-NATIVE: prior-attempt
+other: init: Service 'gki.modprobe' (pid 1) exited with status 0
+init: Service 'gki.modprobe' (pid 1) exited with status 0 NEVER_COPY
+init: Service 'gki.modprobe' (pid 1) exited with status 256
+init: Service 'vendor.modprobe' (pid 0) exited with status 1
+init: Service 'vendor.modprobe' (pid 22) exited with status 01
+init: Service 'vendor.modprobe' (pid 22) exited with status
+init: Wait for property 'vendor.all.modules.ready=1' took 12ms NEVER_COPY
+init: processing action (post-fs) from (/vendor/etc/init/hw/init.qti.kernel.rc:63)
+other: modprobe: Failed to insmod '/vendor/lib/modules/private.ko' with args '': NEVER_COPY
+modprobe: Failed to insmod '/vendor/lib/modules/../private.ko' with args '': NEVER_COPY
+modprobe: Failed to insmod '/system/lib/modules/private.ko' with args '': NEVER_COPY
+modprobe: Failed to insmod '/system_dlkm/lib/modules/private.ko' with args '':
+EOF
 ln -s /untrusted /fixtures/dmesg-link
 if sh /houji/report.sh; then exit 1; fi
 echo NO_UDC_REFUSED

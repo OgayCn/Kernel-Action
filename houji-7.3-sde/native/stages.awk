@@ -4,6 +4,26 @@ function mark(label) {
     if (!seen[label]++)
         print label
 }
+# Android init exit codes and modprobe failures are independent evidence.
+# Match whole records only. Do not export names, arguments, PIDs or timings.
+function loader(line,   side,code) {
+    if (length(line)>1024) return
+    sub(/^<[0-7]>/,"",line)
+    sub(/^\[ *[0-9]+\.[0-9]+\](\[ *[TC][0-9]+\])? +/,"",line)
+    if (line ~ /^init: Service '(gki|vendor)\.modprobe' \(pid [1-9][0-9]*\) exited with status (0|[1-9][0-9]?[0-9]?)( (waiting|oneshot service) took [0-9]+\.[0-9]+ seconds( in background)?)?$/) {
+        side=(line ~ /'gki\./ ? "system" : "vendor")
+        sub(/^.*exited with status /,"",line)
+        code=line+0
+        if (code<=255) mark("loader=" side (code ? "-exit-nonzero" : "-exit-zero"))
+    } else if (line ~ /^modprobe: Failed to insmod '\/(system_dlkm|vendor_dlkm|vendor)\/lib\/modules\/([A-Za-z0-9_+-][A-Za-z0-9_.+-]*\/)*[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\.ko' with args '[^']*': .+$/) {
+        side=(line ~ /^modprobe: Failed to insmod '\/system_dlkm\// ? "system" : "vendor")
+        mark("loader=" side "-insmod-failed")
+    } else if (line=="init: processing action (post-fs) from (/vendor/etc/init/hw/init.qti.kernel.rc:62)") {
+        mark("loader=post-fs-action")
+    } else if (line ~ /^init: Wait for property 'vendor\.all\.modules\.ready=1' took [0-9]+ms$/) {
+        mark("loader=wait-returned")
+    }
+}
 function n3(sample,   a,i,v,k,n) {
     if (length(sample)>175 || sample !~ /^fb=(1|32|256|1024|4096|16384) changed=[0-9]+ start=[0-9]+ wr=[0-9]+ done=[0-9]+ valid=[01] release=[0-9]+ retire=[0-9]+ flags=[0-9]+$/)
         return
@@ -40,11 +60,13 @@ function n3(sample,   a,i,v,k,n) {
         next
     }
     # Coarse hints only, never an assertion that the corresponding service ran.
+    if (/init: |modprobe: /) loader($0)
     if (/Kernel panic - not syncing:/) mark("mention=panic")
     if (/Internal error: Oops:|BUG: unable to handle/) mark("mention=oops")
     if (/init: init first stage started/) mark("mention=first-stage")
     if (/init: init second stage started/) mark("mention=second-stage")
     if (/init: .*vendor\.all\.modules\.ready/) mark("mention=module-property")
+    if (/init: .*gki\.modprobe/) mark("mention=gki-modprobe")
     if (/init: .*vendor\.modprobe/) mark("mention=vendor-modprobe")
     if (/init: .*vendor\.qti\.hardware\.display\.allocator/) mark("mention=allocator")
     if (/init: .*vendor\.qti\.hardware\.display\.composer/) mark("mention=composer")

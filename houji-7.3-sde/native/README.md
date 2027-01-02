@@ -164,3 +164,17 @@ bash houji-7.3-sde/native/ci.sh in replay
 | flags | 各位分别表示有过时间线错误 1、时间线复位 2、中断超时 4、补发或空闲判定 8、显示复位或路由改变 16 |
 
 每次注册 KGSL 只记录首次有效设备打开和首次硬件启动两个结果。并发时这两次尝试可能来自不同的调用。两者都成功也不能证明已渲染。状态盘不输出客户端名称或原始日志。系统日志级别、缓冲区覆盖及重启方式可能使样本丢失。原厂内核和本分支的 ramoops 地址不同，不能假设恢复原厂系统后还能取得这些记录。
+
+### 读取模块加载报告
+
+按 `[current]` 与 `[previous]` 分开看。每个区段内同一标签只显示一次，前次记录可能来自多个文件，不能据此推算时序、次数或确认属于同一次启动。
+
+| 标签 | 能确认的内容 |
+|---|---|
+| `mention=gki-modprobe`、`mention=vendor-modprobe` | init 日志提及服务 |
+| `loader=system-insmod-failed`、`loader=vendor-insmod-failed` | modprobe 报告对应目录下至少一个模块插入失败 |
+| `loader=system-exit-zero`、`loader=vendor-exit-nonzero` 等 | init 记录对应脚本以 0 或非零状态退出。即使退出 0 也要独立检查插入失败 |
+| `loader=post-fs-action` | 当前系统版本的 init.qti.kernel.rc 第 62 行动作出现 |
+| `loader=wait-returned` | init 报告等待模块属性的耗时。无法确认谁写入属性或驱动是否可用 |
+
+例如 B2、B3 都能同时看到系统侧装入失败和脚本退出 0，厂商侧装入失败和脚本退出非零。仅 B3 出现等待返回，该轮存在旧诊断程序干预。日志截断、前缀或格式变化时，未命中不代表成功。报告只读日志，不访问属性或控制服务。
