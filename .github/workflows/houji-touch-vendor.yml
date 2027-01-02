@@ -48,11 +48,13 @@ jobs:
           clang --version | head -1; rustc --version; rustc --version | grep -q "$(. "$GITHUB_WORKSPACE/houji-7.3/PINS.env"; echo "$RUST_REVISION")"; bindgen --version; pahole --version
           make -s gki_defconfig
           board="$GITHUB_WORKSPACE/houji-7.3"
-          cat "$board/houji.config" "$board/mobile.config" > "$RUNNER_TEMP/touch.config"
-          scripts/kconfig/merge_config.sh -m .config "$RUNNER_TEMP/touch.config" >/dev/null
+          # check-config resolves the ACK pin relative to the fragment.
+          test -s "$board/PINS.env"
+          cat "$board/houji.config" "$board/mobile.config" > "$board/system-ci.config"
+          scripts/kconfig/merge_config.sh -m .config "$board/system-ci.config" >/dev/null
           make -s olddefconfig
           make rustavailable
-          python3 "$board/ci/check-config.py" "$RUNNER_TEMP/touch.config" .config
+          python3 "$board/ci/check-config.py" "$board/system-ci.config" .config
           grep -qx 'CONFIG_RUST=y' .config; grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config
           sha256sum .config
           # Same configuration as system validation run 53282130927.
