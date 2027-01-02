@@ -38,6 +38,17 @@ def adapt(si, soc):
     edit("si_core_async.c", "\nvoid prepare_objects(", "\nstatic void prepare_objects(")
     edit("xts/mem-object.c", "\nint op_supported(", "\nstatic int op_supported(", 2)
     edit("si_core.c", "MODULE_IMPORT_NS(DMA_BUF);", 'MODULE_IMPORT_NS("DMA_BUF");')
+    if si.name == "si_proxy":
+        # The API carries the same 32 result bits through an unsigned pointer.
+        edit("si_core.c", "ret = qseecom_process_listener_from_smcinvoke(result,",
+             "ret = qseecom_process_listener_from_smcinvoke((uint32_t *)result,")
+        marker = "\n#endif\n\n\t\t\tif (!*result) {\n\t\t\t\tret = update_args(u, oic);"
+        edit("si_core.c", marker,
+             "\n\t\t\t/* Ownership has transferred. Do not retry or publish incomplete output. */"
+             "\n\t\t\tif (ret) {"
+             "\n\t\t\t\tret = -ENODEV;"
+             "\n\t\t\t\tbreak;"
+             "\n\t\t\t}"+marker)
     # Compile against the two original provider declarations only. Never shadow
     # the ACK SCM header, define substitute functions or claim link support.
     vendor = (soc/"include/linux/firmware/qcom/qcom_scm.h").read_text()

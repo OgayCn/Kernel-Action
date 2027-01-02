@@ -2,7 +2,7 @@ name: 小米 14 / 7.3.6 服务依赖编译检查
 on:
   push:
     branches: [port/houji-7.3-service-build]
-    paths: ['houji-7.3/ci/service-objects.py', '.github/workflows/houji-service-objects.yml']
+    paths: ['houji-7.3/ci/service-objects.py', 'houji-7.3/ci/test-service-result.py', '.github/workflows/houji-service-objects.yml']
 permissions:
   contents: read
 jobs:
@@ -72,3 +72,5 @@ jobs:
           T="$RUNNER_TEMP"
           make -s -C "$T/k" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
           python3 -B houji-7.3/ci/service-objects.py "$T/vendor" "$T/soc" "$T/objects" --kernel "$T/k"
+      - name: 在主机回放监听回调失败和输出清理
+        run: python3 -B houji-7.3/ci/test-service-result.py "$RUNNER_TEMP/objects"
