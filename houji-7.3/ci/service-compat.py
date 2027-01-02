@@ -50,6 +50,7 @@ def stage(vendor, soc, root, proxy):
             edit("extern "+root_decl+"\n", "")
             edit("&smcinvoke[i], thread_name[i]);", '&smcinvoke[i], "%s", thread_name[i]);')
             edit("\nint smcinvoke_release_filp(", "\nstatic int smcinvoke_release_filp(")
+            text = runpy.run_path(str(Path(__file__).with_name("service-compat-fixes.py")))["adjust"](text)
         else:
             for func in ("getObjectFromHandle", "getHandleFromObject"):
                 edit("\nint "+func+"(", "\nstatic int "+func+"(")
@@ -94,6 +95,11 @@ def build(k, vendor, soc, proxy):
         assert provider <= need and not list(dest.rglob("*.ko"))
         assert exports == (api if proxy else api | extra)
         assert (listen in need) == (registration in need) == proxy
+        assert "kthread_stop_put" in need and "kthread_stop" not in need
+        runpy.run_path(str(Path(__file__).with_name("test-service-workers.py")))["test"](
+            dest/"smcinvoke.c", proxy)
+        if proxy:
+            runpy.run_path(str(Path(__file__).with_name("test-service-compat.py")))["test"](dest)
         print("COMPAT_EXPORTS", mode, *sorted(exports))
         print("COMPAT_EXTERNAL", mode, *sorted(need))
         return need
