@@ -14,8 +14,10 @@ compare_inputs() {
     cmp "$kernel/arch/arm64/boot/Image" "$bundle/Image"
 }
 compare_inputs
-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -UNDEBUG "$here/test-core.c" -o "$tmp/core"
-"$tmp/core"
+for case_name in core spi power; do
+    gcc -std=gnu11 -O2 -Wall -Wextra -Werror -UNDEBUG "$here/test-$case_name.c" -o "$tmp/$case_name"
+    "$tmp/$case_name"
+done
 git init -q "$tmp/vendor"
 (
     cd "$tmp/vendor"

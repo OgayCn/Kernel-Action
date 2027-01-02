@@ -1,0 +1,46 @@
+diff --git a/drivers/input/touchscreen/houji_tcm.c b/drivers/input/touchscreen/houji_tcm.c
+index 165352f..3c8308f 100644
+--- a/drivers/input/touchscreen/houji_tcm.c
++++ b/drivers/input/touchscreen/houji_tcm.c
+@@ -786,6 +786,12 @@ static int houji_tcm_probe(struct spi_device *spi)
+ 	struct houji_tcm_probe *t;
+ 	int ret;
+ 
++	if (spi->controller->flags & (SPI_CONTROLLER_HALF_DUPLEX |
++				      SPI_CONTROLLER_NO_RX | SPI_CONTROLLER_NO_TX))
++		return dev_err_probe(dev, -EOPNOTSUPP, "N3 needs full duplex SPI\n");
++	if (spi->mode != SPI_MODE_0 || spi->max_speed_hz != 15000000)
++		return dev_err_probe(dev, -EINVAL, "unexpected N3 SPI configuration\n");
++
+ 	t = kzalloc(sizeof(*t), GFP_KERNEL);
+ 	if (!t)
+ 		return -ENOMEM;
+@@ -801,19 +807,24 @@ static int houji_tcm_probe(struct spi_device *spi)
+ 	ret = kfifo_alloc(&t->stream_fifo, 64, GFP_KERNEL);
+ 	if (ret)
+ 		return ret;
+-	t->avdd = devm_regulator_get(dev, "avdd");
++	/* Both rails are required. Refuse dummy supplies on a missing lookup. */
++	t->avdd = devm_regulator_get_optional(dev, "avdd");
+ 	if (IS_ERR(t->avdd))
+ 		return dev_err_probe(dev, PTR_ERR(t->avdd), "avdd supply\n");
+-	t->iovdd = devm_regulator_get(dev, "iovdd");
++	t->iovdd = devm_regulator_get_optional(dev, "iovdd");
+ 	if (IS_ERR(t->iovdd))
+ 		return dev_err_probe(dev, PTR_ERR(t->iovdd), "iovdd supply\n");
+-	t->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	t->reset = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
+ 	if (IS_ERR(t->reset))
+ 		return dev_err_probe(dev, PTR_ERR(t->reset), "reset GPIO\n");
+ 	t->irq = devm_gpiod_get(dev, "irq", GPIOD_IN);
+ 	if (IS_ERR(t->irq))
+ 		return dev_err_probe(dev, PTR_ERR(t->irq), "irq GPIO\n");
+-	spi->mode = SPI_MODE_0;
++	if (!gpiod_is_active_low(t->reset) || !gpiod_is_active_low(t->irq))
++		return dev_err_probe(dev, -EINVAL, "expected active-low N3 GPIOs\n");
++	ret = gpiod_direction_output(t->reset, 1);
++	if (ret)
++		return dev_err_probe(dev, ret, "assert reset\n");
+ 	spi->bits_per_word = 8;
+ 	ret = spi_setup(spi);
+ 	if (ret)

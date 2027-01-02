@@ -11,6 +11,7 @@ cp "$here/dsp/houji_dsp_boot.h" drivers/remoteproc/
 git diff --exit-code "$KERNEL_COMMIT" -- arch/arm64/configs/gki_defconfig
 python3 -B "$here/ci/test-config.py"
 python3 -B "$here/ci/test-module-set.py"
+python3 -B "$here/ci/test-touch-bus.py" .
 python3 -B "$here/ci/test-touch-lifetime.py" .
 python3 -B "$here/ci/test-touch-report.py" .
 python3 -B "$here/ci/test-touch-snapshots.py" .

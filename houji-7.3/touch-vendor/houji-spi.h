@@ -22,8 +22,12 @@ static int syna_spi_probe(struct spi_device *spi)
 	if (!of_machine_is_compatible("xiaomi,houji") ||
 	    !of_device_is_compatible(dev->of_node, "xiaomi,houji-n3-tcm"))
 		return -ENODEV;
-	if (spi->controller->flags & SPI_CONTROLLER_HALF_DUPLEX)
+	if (spi->controller->flags & (SPI_CONTROLLER_HALF_DUPLEX |
+				      SPI_CONTROLLER_NO_RX | SPI_CONTROLLER_NO_TX))
 		return -EOPNOTSUPP;
+	/* The vendor DT field is independent of the SPI core's parsed mode. */
+	if (spi->mode != SPI_MODE_0 || spi->max_speed_hz != 15000000)
+		return -EINVAL;
 	if (atomic_cmpxchg(&houji_spi_claimed, 0, 1))
 		return -EBUSY;
 	ret = devm_add_action_or_reset(dev, houji_spi_unclaim, NULL);
@@ -43,8 +47,7 @@ static int syna_spi_probe(struct spi_device *spi)
 	    !gpiod_is_active_low(hw->bdata_rst.reset_gpiod) ||
 	    !gpiod_is_active_low(hw->bdata_attn.irq_gpiod) ||
 	    hw->bdata_rst.reset_on_state || hw->bdata_attn.irq_on_state ||
-	    hw->bdata_pwr.psu != PSU_REGULATOR || hw->bdata_io.spi_mode ||
-	    spi->max_speed_hz != 15000000)
+	    hw->bdata_pwr.psu != PSU_REGULATOR || hw->bdata_io.spi_mode)
 		return -EINVAL;
 	spi->bits_per_word = 8;
 	ret = spi_setup(spi);
