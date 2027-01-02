@@ -25,6 +25,8 @@ attribute() {
             if (kind=="status" && (v=="connected" || v=="disconnected")) print v
             else if (kind=="enabled" && (v=="enabled" || v=="disabled")) print v
             else if (kind=="card" && v==("226:" n)) print "registered"
+            else if (kind=="misc" && v~/^10:(0|[1-9][0-9]*)$/ &&
+                     split(v,a,":")==2 && a[2]+0<1048576) print "registered"
             else if (kind=="dev" && v~/^[1-9][0-9]*:(0|[1-9][0-9]*)$/ &&
                      split(v,a,":")==2 && a[1]+0<4096 && a[2]+0<1048576) print "registered"
             else exit 1
@@ -61,6 +63,25 @@ done
 heap=$(attribute "$sys/class/dma_heap/qcom,system/dev" dev) || heap=unknown
 printf 'HOUJI-OBSERVE: drm=%s panel=%s enabled=%s gpu=%s gmu=%s heap=%s\n' \
     "$drm" "$panel" "$enabled" "$kgsl" "$gmu" "$heap"
+
+# The early hypervisor banner does not imply RM probe success. Never open
+# the misc device or inspect the transport, capabilities or guest state.
+rm_state=unknown aux=unknown client=unknown
+parent=$sys/devices/virtual/misc/gunyah
+bus=$sys/bus/auxiliary
+name=gunyah_rsc_mgr.gh_rm_core.0
+if [ -d "$parent" ] && [ "$sys/class/misc/gunyah" -ef "$parent" ]; then
+    rm_state=$(attribute "$parent/dev" misc) || rm_state=unknown
+    if [ "$rm_state" = registered ] && [ -d "$parent/$name" ] &&
+       [ "$bus/devices/$name" -ef "$parent/$name" ]; then
+        aux=present
+        if [ -d "$parent/$name/driver" ] &&
+           [ "$parent/$name/driver/$name" -ef "$parent/$name" ]; then
+            client=attached
+        fi
+    fi
+fi
+printf 'HOUJI-OBSERVE: rm=%s aux=%s client=%s\n' "$rm_state" "$aux" "$client"
 
 # Consume only one invocation. Do not emit the two input rows, route, device
 # numbers, timestamps or absolute counters. Mirror check-progress.py v1.

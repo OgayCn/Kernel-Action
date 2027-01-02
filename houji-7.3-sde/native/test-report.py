@@ -21,7 +21,7 @@ stage=starter-unavailable
 stage=prompt-unavailable
 stage=attempt
 stage=protected
-""" + graphics + "\ncounters=unknown\n" + touch + """
+""" + graphics + "\nrm=registered aux=present client=attached\ncounters=unknown\n" + touch + """
 stage=handoff
 mention=first-stage
 mention=vendor-modprobe
@@ -52,6 +52,10 @@ HOUJI-NATIVE: protected
 HOUJI-NATIVE: stopped NEVER_COPY
 HOUJI-NATIVE: HOUJI-OBSERVE: drm=registered NEVER_COPY
 HOUJI-NATIVE: HOUJI-OBSERVE: """ + graphics + """
+HOUJI-NATIVE: HOUJI-OBSERVE: rm=unknown aux=present client=attached
+HOUJI-NATIVE: HOUJI-OBSERVE: rm=registered aux=unknown client=attached
+HOUJI-NATIVE: HOUJI-OBSERVE: rm=registered aux=present client=attached NEVER_COPY
+HOUJI-NATIVE: HOUJI-OBSERVE: rm=registered aux=present client=attached
 HOUJI-NATIVE: HOUJI-OBSERVE: counters=unknown
 HOUJI-NATIVE: HOUJI-TOUCH: """ + touch + """
 HOUJI-NATIVE: HOUJI-TOUCH: """ + touch + """ NEVER_COPY

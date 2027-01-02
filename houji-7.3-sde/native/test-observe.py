@@ -28,6 +28,8 @@ cases = {
     "bad_gmu": dict(gmu="unknown"), "no_gmu": dict(gmu="unknown"),
     "bad_heap": dict(heap="unknown"), "heap_extra": dict(heap="unknown"),
     "heap_block": dict(heap="unknown"), "no_heap": dict(heap="unknown"),
+    "rm_misc": {}, "rm_aux": {}, "rm_bound": {}, "rm_parent": {}, "rm_wrong_bus": {},
+    "rm_driver": {}, "rm_major": {}, "rm_minor": {}, "rm_extra": {}, "rm_pipe": {}, "rm_legacy": {},
     "normal": dict(counters="matching"),
     "card0": dict(counters="matching"), "extended": dict(counters="matching"),
     "wrapped": dict(counters="matching"),
@@ -114,6 +116,35 @@ for case_id in CASES; do
         malformed) exec_path=/other/observe.sh ;;
     esac
     echo "BEGIN $case_id"
+    case "$case_id" in
+        rm_*)
+            p=$PWD/sys/devices/virtual/misc/gunyah
+            bus=$PWD/sys/bus/auxiliary
+            node=gunyah_rsc_mgr.gh_rm_core.0
+            [ "$case_id" != rm_legacy ] || node=gunyah.gh_rm_core.0
+            mkdir -p "$p" "$bus/devices" sys/class/misc "$bus/drivers/example" "$bus/other"
+            dest=$p
+            [ "$case_id" != rm_parent ] || dest=$bus/other
+            ln -s "$dest" sys/class/misc/gunyah
+            case "$case_id" in
+                rm_major) echo 11:1 > "$p/dev" ;;
+                rm_minor) echo 10:1048576 > "$p/dev" ;;
+                rm_extra) printf '10:1\nNEVER_COPY\n' > "$p/dev" ;;
+                rm_pipe) mkfifo "$p/dev" ;;
+                *) echo 10:127 > "$p/dev" ;;
+            esac
+            if [ "$case_id" != rm_misc ]; then
+                dest=$p/$node
+                mkdir -p "$dest"
+                [ "$case_id" != rm_wrong_bus ] || dest=$bus/other
+                ln -s "$dest" "$bus/devices/$node"
+                if [ "$case_id" != rm_aux ]; then
+                    ln -s "$bus/drivers/example" "$p/$node/driver"
+                    [ "$case_id" != rm_driver ] || dest=$bus/other
+                    ln -s "$dest" "$bus/drivers/example/$node"
+                fi
+            fi ;;
+    esac
     if [ "$case_id" != empty ]; then
         mkdir -p sys/class/drm
         if [ "$case_id" != wrong_class ]; then
@@ -179,7 +210,14 @@ def verify(log):
     for case, changes in cases.items():
         want = dict(default, **changes)
         first = " ".join(f"{k}={v}" for k, v in want.items() if k != "counters")
-        expected = f"HOUJI-OBSERVE: {first}\nHOUJI-OBSERVE: counters={want['counters']}\n"
+        state = "unknown aux=unknown client=unknown"
+        if case in ("rm_misc", "rm_wrong_bus", "rm_legacy"):
+            state = "registered aux=unknown client=unknown"
+        if case in ("rm_aux", "rm_driver"):
+            state = "registered aux=present client=unknown"
+        if case == "rm_bound":
+            state = "registered aux=present client=attached"
+        expected = f"HOUJI-OBSERVE: {first}\nHOUJI-OBSERVE: rm={state}\nHOUJI-OBSERVE: counters={want['counters']}\n"
         block = f"BEGIN {case}\n{expected}END {case} 0\n"
         if log.count(block) != 1:
             got = log.split(f"BEGIN {case}\n")[-1].split("END ")[0]

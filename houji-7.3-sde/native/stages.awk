@@ -55,6 +55,8 @@ function n3(sample,   a,i,v,k,n) {
             mark(substr(s, length("HOUJI-OBSERVE: ")+1))
         if (s ~ /^HOUJI-OBSERVE: counters=(matching|quiet|different|exception|unknown)$/)
             mark(substr(s, length("HOUJI-OBSERVE: ")+1))
+        if (s ~ /^HOUJI-OBSERVE: rm=(unknown aux=unknown client=unknown|registered aux=(unknown client=unknown|present client=(attached|unknown)))$/)
+            mark(substr(s, length("HOUJI-OBSERVE: ")+1))
         if (s ~ /^HOUJI-TOUCH: passive bound=(yes|no|unknown) input=(yes|no|unknown) c0=(yes|no|unknown) native_11=(yes|no|unknown) errors=(yes|no|unknown)$/)
             mark(substr(s, length("HOUJI-TOUCH: ")+1))
         next
