@@ -33,9 +33,14 @@ def main():
         messages = markers(combined)
         # Keep space for diagnostics within the default ten-message burst.
         assert len(messages) <= 7
-        lines = ["Linux version 7.3.6-android18-houji-test", *messages, "reboot: Power down"]
+        # The peer logs in kernel context, outside the userspace kmsg budget.
+        follow = "HOUJI-FOLLOW: defer on off on reattach off released"
+        lines = ["Linux version 7.3.6-android18-houji-test", *messages,
+                 *([follow] * (6 if combined else 4)), "reboot: Power down"]
         log = "\n".join(lines)
         verify(log, combined)
+        reject(log.replace(follow, "", 1), combined)
+        reject(log + "\n" + follow, combined)
         reject(log, not combined)
         for line in lines:
             reject(log.replace(line, ""), combined)

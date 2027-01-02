@@ -6,6 +6,7 @@
 #include <linux/platform_device.h>
 #include <linux/of_platform.h>
 #include <linux/power_supply.h>
+#include "vm-follow.h"
 #include "xiaomi_touch.h"
 
 static struct platform_device *core;
@@ -86,6 +87,9 @@ static int __init guest_start(void)
 	of_node_put(np);
 	if (!peer)
 		return -ENODEV;
+	ret = vm_follow_test(&peer->dev);
+	if (ret)
+		goto put;
 
 	core = platform_device_register_simple("houji-touch-core", PLATFORM_DEVID_NONE, NULL, 0);
 	if (IS_ERR(core)) {
